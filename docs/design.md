@@ -8,10 +8,8 @@
 3. Keep the Microsoft-supplied printing components (UniDrv) where they are
    not Rongta code.
 
-Version note: "v0.2.0" in this document means the release tagged `v0.2.0`.
-The workspace version is still 0.2.0, so current builds also report 0.2.0
-(`rongta-tool --version`); behaviour described as "v0.2.0 and earlier" is
-that of the tagged release, not of these builds.
+Version note: "v0.2.0 and earlier" in this document means the releases
+tagged `v0.2.0` and before; this document describes v0.3.0.
 
 ## Why a port monitor and not a kernel driver
 

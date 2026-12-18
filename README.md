@@ -726,8 +726,7 @@ Ports tab of the printer's properties.
 v0.2.0 and earlier named every port after the printer's USB instance with
 `&` written as `_` (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`): they never read
 serial numbers. This version names the same printer `ID-5&2a5d1e1&0&2` or
-`SN-<serial>`. The workspace version number is still 0.2.0, so builds cannot
-be told apart by version; use the release tag or the checksums.
+`SN-<serial>`.
 
 1. Close `rongta-gui`.
 2. Run the new `rongta-tool install` elevated, with the printers connected
@@ -916,7 +915,6 @@ Known limitations:
 * Queues are created only for printers connected during `install`.
 * The monitor ignores the spooler's `SetPortTimeOuts`; the port's registry
   `Timeout` (100-120000 ms, default 3000) is used, and `install` resets it.
-* The workspace version is still 0.2.0, the same as the previous release.
 
 ## What was reimplemented
 
