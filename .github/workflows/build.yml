@@ -1,0 +1,111 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (host)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  build:
+    name: Build ${{ matrix.arch }} (${{ matrix.target }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-gnu
+            arch: x64
+          - target: i686-pc-windows-gnu
+            arch: x86
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # x86/x64 use the mingw-w64 import libraries
+      - name: Install mingw-w64
+        if: endsWith(matrix.target, 'windows-gnu')
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      # ARM64 uses the MSVC target; cargo-xwin downloads the MSVC CRT/SDK
+      - name: Install cargo-xwin
+        if: endsWith(matrix.target, 'windows-msvc')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin
+
+      - name: Build
+        shell: bash
+        run: |
+          if [[ "${{ matrix.target }}" == *windows-msvc ]]; then
+            cargo xwin build --workspace --release --target "${{ matrix.target }}"
+          else
+            cargo build --workspace --release --target "${{ matrix.target }}"
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME}"
+          name="rongta-${version}-${{ matrix.arch }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/rongta-tool.exe" "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/rongta_mon.dll" "dist/${name}/"
+          cp README.md "dist/${name}/"
+          (cd dist && zip -r "${name}.zip" "${name}")
+          rm -rf "dist/${name}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rongta-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rongta-*
+          path: dist
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -la dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true
