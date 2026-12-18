@@ -6,8 +6,12 @@
 //!
 //! 1. The serial number from the IEEE-1284 device ID string (`SN:`), when the
 //!    firmware exposes one. This survives re-plugging into another USB port.
-//! 2. Otherwise the USB instance path (`5&2a5d1e1&0&2`), which is unique per
-//!    physical device while it stays in the same port.
+//! 2. Otherwise the USB instance path. For a device without a USB
+//!    serial-number descriptor Windows derives it from the location
+//!    (`5&2a5d1e1&0&2`): unique per USB port, and it changes when the device
+//!    moves. For a device with one, Windows uses that USB serial instead,
+//!    which follows the device across ports and can collide between clones
+//!    that share it (Windows behaviour, not verified with these printers).
 //!
 //! The identity is also embedded in the port name so every printer gets its
 //! own port and its own open handle.
@@ -21,9 +25,16 @@
 //! * A value made only of `[A-Za-z0-9-_.&]` and at most `max` characters long
 //!   is kept unchanged.
 //! * Anything else has every other character replaced by `_`, is truncated,
-//!   and gets `~` plus a 16-digit hash of the original value appended. `~`
-//!   never appears in an unchanged value, so two different raw values cannot
-//!   map to the same sanitized form unless their hashes collide.
+//!   and gets `~` plus a 16-digit hash of the original value appended.
+//! * A value that already has that sanitized shape (`<token chars>~<16
+//!   lowercase hex>`) is kept unchanged, so the mapping is idempotent.
+//!
+//! The mapping is therefore *not* strictly injective: a raw value that is
+//! literally the sanitized form of another value (`A_~<hash of "A:">`) maps
+//! to the same token as that value. Different raw values without `~` never
+//! collide unless their hashes do. A collision between connected devices is
+//! caught by the serial-conflict check, which then addresses both by USB
+//! instance.
 //!
 //! Identities are compared exactly (case-sensitively) on that form.
 
@@ -68,8 +79,9 @@ impl Ieee1284Id {
     /// Parse a 1284 ID string such as `MFG:Rongta;MDL:RP80;CMD:ESC/POS;SN:42;`.
     ///
     /// Keys are case-insensitive, accept the long IEEE 1284 spellings
-    /// (`MANUFACTURER`, `MODEL`, ...) and may repeat; the last value wins,
-    /// which is what Windows' own parser does. Values are taken literally:
+    /// (`MANUFACTURER`, `MODEL`, ...) and may repeat; the last value wins.
+    /// (How Windows' own parsers treat repeated keys has not been
+    /// checked.) Values are taken literally:
     /// IEEE 1284 defines no hex encoding of values, so none is applied.
     pub fn parse(raw: &str) -> Self {
         let mut id = Ieee1284Id::default();
@@ -100,10 +112,14 @@ impl Ieee1284Id {
     /// usbprint.sys returns the USB printer-class `GET_DEVICE_ID` response:
     /// a 2-byte big-endian length followed by the ID string. IEEE 1284 says
     /// the length includes the two length bytes; some firmware counts only
-    /// the string. Both are accepted by clamping the declared length to the
-    /// bytes actually returned. Bytes after the declared end are ignored.
+    /// the string. Both are accepted: the declared length is counted from
+    /// after the prefix and clamped to the bytes actually returned. With the
+    /// IEEE 1284 convention this can take up to 2 bytes past the ID's end
+    /// when more bytes were returned; NULs and control characters there are
+    /// stripped, but other bytes can reach the last field.
     ///
-    /// Like CUPS, a big-endian length that exceeds the bytes returned is
+    /// Similar to CUPS (which swaps when the length exceeds its buffer or is
+    /// below 14), a big-endian length that exceeds the whole response is
     /// re-read as little-endian (some firmware sends it that way). Only when
     /// neither reading fits and the buffer starts like `KEY:` is the
     /// response taken to have no length prefix at all.
@@ -299,7 +315,8 @@ pub(crate) fn sanitize_component(raw: &str, max: usize) -> String {
     format!("{body}~{:016x}", fnv1a64(raw.as_bytes()))
 }
 
-/// Token mapping used by versions before 0.2: every character outside
+/// Token mapping used by the tagged v0.2.0 release and earlier (current
+/// builds still report version 0.2.0): every character outside
 /// `[A-Za-z0-9-_.]` became `_`, without a length bound or hash. Several
 /// values can map to one token (`5&2&0` and `5_2_0`), so this is only used to
 /// recognize ports and files that those versions created.
@@ -316,8 +333,8 @@ pub fn legacy_token(value: &str) -> String {
         .collect()
 }
 
-/// Port name that versions before 0.2 gave a device identified by its USB
-/// instance path (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). Those versions never
+/// Port name that the tagged v0.2.0 release and earlier gave a device
+/// identified by its USB instance path (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). Those versions never
 /// obtained serial numbers, so every port they created has this form.
 pub fn legacy_instance_port_name(instance: &str) -> String {
     format!("{PORT_PREFIX}ID-{}", legacy_token(instance))

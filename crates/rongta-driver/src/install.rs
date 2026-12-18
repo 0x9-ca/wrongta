@@ -11,12 +11,15 @@
 //!   monitor is replaced by renaming the old DLL aside (deleted at reboot);
 //!   the new one is loaded at the next spooler start.
 //! * `%ProgramFiles%\Rongta`: `rongta-gui.exe` (started by the OEM property
-//!   page through the `ToolPath` registry value), `rongta_ui.dll`,
+//!   page, which finds it through the known-folder API; the `ToolPath`
+//!   registry value is still written but nothing reads it), `rongta_ui.dll`,
 //!   `rongta_mon.dll` and `rongta-tool.exe`. The folder gets a protected
 //!   DACL: only Administrators and SYSTEM can write to it.
-//! * Driver files are staged in a fresh, randomly named sub folder of it,
-//!   handed to `AddPrinterDriverExW` (which copies them into the spooler's
-//!   driver directory) and deleted afterwards.
+//! * Driver files are staged in a fresh sub folder of it named
+//!   `staging-<pid>-<nanoseconds>` (predictable, not random: creation fails
+//!   if it already exists, and only administrators can create folders
+//!   there), handed to `AddPrinterDriverExW` (which copies them into the
+//!   spooler's driver directory) and deleted afterwards.
 //!
 //! # UniDrv core files
 //!
@@ -29,7 +32,15 @@
 //! is installed), and finally from `System32` (older Windows). A
 //! package-aware install (an INF with `Include=ntprint.inf` /
 //! `Needs=UNIDRV.OEM`) would let the spooler resolve them itself, but it
-//! requires a signed driver package, which this project does not ship.
+//! requires a signed catalog (Authenticode with a certificate the machine
+//! trusts, or Microsoft/WHQL signing for Windows Update), which this project
+//! does not ship; neither variant has been tested. The non-package install
+//! used here (`AddPrinterDriverExW`, `DRIVER_INFO_3`) needs no signature at
+//! all, which is why code signing is optional. Its costs: the driver cannot
+//! be distributed through Windows Update and Point and Print cannot install
+//! it as a package. (Point and Print needs an administrator for any driver
+//! under the default `RestrictDriverInstallationToAdministrators=1`, and
+//! Windows Protected Print Mode excludes every third-party driver.)
 
 use std::ffi::OsString;
 use std::io;
@@ -183,8 +194,10 @@ pub fn install_dir() -> Result<PathBuf, String> {
 }
 
 /// The copy of `rongta_mon.dll` in the admin-only [`install_dir`], placed
-/// there by [`install_program_files`]. Front ends register the monitor from
-/// this path (never from a path the user typed or a user-writable folder).
+/// there by [`install_program_files`]. The GUI registers the monitor from
+/// this path only. `rongta-tool install` and `monitor install` instead
+/// register the copy next to the tool or the `--dll` path given, which must
+/// therefore be in an administrator-only folder.
 pub fn installed_monitor_dll() -> Result<PathBuf, String> {
     Ok(install_dir()?.join(MONITOR_DLL))
 }
@@ -762,10 +775,13 @@ fn stage_and_install(
 // -- Program files ---------------------------------------------------------------------
 
 /// Copy the GUI, the OEM UI DLL, the monitor DLL and the tool into
-/// `%ProgramFiles%\Rongta` and record the GUI's path (`ToolPath`) for the
-/// OEM property page. Files are taken from the folder of the running
-/// program; a file that is already the installed copy (the GUI started from
-/// the install folder) is left alone.
+/// `%ProgramFiles%\Rongta` and record the GUI's path (`ToolPath`, kept for
+/// compatibility; the OEM property page does not read it). Files are taken
+/// from the folder of the running program; a file that is already the
+/// installed copy (the GUI started from the install folder) is left alone.
+/// A file in use is renamed aside to `<name>.<pid>-<ns>.old` (deleted at
+/// reboot when that can be scheduled) and the running program keeps the old
+/// version until it is restarted.
 pub fn install_program_files(report: &mut InstallReport) {
     let result = (|| -> Result<(), String> {
         let machine = check_architecture()?;

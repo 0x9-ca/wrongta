@@ -2,8 +2,13 @@
 //!
 //! The original GUI app (PrinterTool.exe + ToolUseDll.dll) combined USB/COM/
 //! LPT/network device access with ESC/POS configuration dialogs and logo or
-//! firmware downloads. This tool keeps the device and protocol core as
-//! scriptable subcommands.
+//! firmware downloads. This tool keeps the USB device and protocol core as
+//! scriptable subcommands. COM, LPT and network printers, firmware download,
+//! PDF417 and page mode were not carried over; barcode, QR, logo and
+//! formatted-text printing are only in `rongta-gui`.
+//!
+//! Exit status: 0 on success, 1 on any error (`error: ...` on stderr), 2 for
+//! a command-line usage error (from clap).
 //!
 //! Examples:
 //!
@@ -41,17 +46,26 @@ const MAX_TIMEOUT_MS: u64 = 3_600_000;
 #[command(
     name = "rongta-tool",
     version,
-    about = "Configure and test Rongta receipt printers"
+    about = "Configure and test Rongta receipt printers",
+    after_help = "--port, --id and --timeout are used by info, status, test, init, cut, send, \
+id and settings (--timeout only for device I/O: status, test, init, cut, send, settings \
+apply, settings set --apply). Every other command ignores them.\n\n\
+Exit status: 0 on success, 1 on error (message on stderr), 2 on a usage error."
 )]
 struct Cli {
-    /// Target port name, exactly as listed, e.g. "RongtaUSB PORT:SN-ABC123".
+    /// Target port name, exactly as listed (case-sensitive), e.g.
+    /// "RongtaUSB PORT:SN-ABC123". Only device and settings commands use it.
     #[arg(long, global = true, conflicts_with = "id")]
     port: Option<String>,
     /// Target device identity, e.g. "serial:ABC123", "instance:5&1&0" or a
-    /// port token such as "SN-ABC123".
+    /// port token such as "SN-ABC123" or "ID-5&1&0" (case-sensitive; quote
+    /// values with `&`). Only device and settings commands use it.
     #[arg(long, global = true)]
     id: Option<String>,
-    /// I/O and device-lock timeout in milliseconds (1 to 3600000).
+    /// I/O and device-lock timeout in milliseconds (1 to 3600000). Used by
+    /// the commands that talk to the printer; `status` may take several
+    /// times this long (4 registers; a timeout fails a register at once, an
+    /// invalid answer is retried once).
     #[arg(
         long,
         global = true,
@@ -81,27 +95,35 @@ enum Command {
     List,
     /// Show detailed information for one printer.
     Info,
-    /// Query printer status.
+    /// Query printer status (DLE EOT 1-4); exits 1 unless all four answer.
     Status,
-    /// Print a self-test receipt.
+    /// Print a short ESC/POS test receipt and cut (not the printer's
+    /// built-in self test, which only the GUI sends).
     Test,
-    /// Initialize the printer.
+    /// Initialize the printer (ESC @).
     Init,
     /// Feed paper and cut.
     Cut {
+        /// Lines to feed before the cut (0-255).
         #[arg(long, default_value_t = 1)]
         feed: u8,
+        /// Cut type.
         #[arg(long, value_enum, default_value_t = CutArg::Partial)]
         mode: CutArg,
     },
     /// Send raw bytes: hex ("1b 40 0a") or text.
     Send {
+        /// Bytes as two-digit hex pairs; spaces and commas are ignored, no
+        /// "0x" prefixes (e.g. "1b 40 0a" or "1B400A").
         #[arg(long, conflicts_with = "text", required_unless_present = "text")]
         hex: Option<String>,
+        /// Text sent as its raw UTF-8 bytes, without code-page conversion
+        /// and without a trailing line feed.
         #[arg(long)]
         text: Option<String>,
     },
-    /// Show the printer's IEEE-1284 identity.
+    /// Show the printer's manufacturer, model and serial (parsed from its
+    /// IEEE-1284 ID), VID/PID, device path and port.
     Id,
     /// Manage the port monitor registration (Windows, administrator).
     Monitor {
@@ -114,22 +136,29 @@ enum Command {
         #[command(subcommand)]
         action: Option<PortsAction>,
     },
-    /// Launch the graphical version of the tool.
+    /// Launch the graphical version of the tool (rongta-gui next to this
+    /// program, else in %ProgramFiles%\Rongta). Exits once it has started.
     Gui {
-        /// Use simulated printers (no hardware needed).
+        /// Use simulated printers (no hardware needed). Saved settings and
+        /// the Windows page still act on the real system.
         #[arg(long)]
         demo: bool,
     },
-    /// Install the port monitor, driver and one queue per printer (Windows, administrator).
+    /// Copy the program files to %ProgramFiles%\Rongta, install the port
+    /// monitor and the driver, and create one queue per connected printer
+    /// (Windows, run elevated).
     Install {
-        /// Path to rongta_mon.dll. Defaults to the copy next to rongta-tool.exe;
-        /// needed the first time when there is none.
+        /// Path to rongta_mon.dll, copied into System32 and loaded by the
+        /// spooler as SYSTEM: use only a file in an administrator-only
+        /// folder. Defaults to the copy next to rongta-tool.exe; needed only
+        /// when there is none and the monitor is not registered yet.
         #[arg(long)]
         dll: Option<String>,
     },
-    /// Remove the Rongta print queues (Windows, administrator).
+    /// Remove the print queues that use a Rongta driver (Windows, run
+    /// elevated; no confirmation). Drivers, program files and settings stay.
     Uninstall {
-        /// Also remove the port monitor registration.
+        /// Also remove the port monitor registration and System32\rongta_mon.dll.
         #[arg(long)]
         monitor: bool,
     },
@@ -151,8 +180,10 @@ enum Command {
 enum DriverAction {
     /// Print or write the generated GPD for a paper width and resolution.
     Gpd {
+        /// Paper width in mm (58, 76 or 80; see `driver models`).
         #[arg(long, default_value_t = 80)]
         paper: u32,
+        /// Resolution in dpi (203, or 180 for 80 mm).
         #[arg(long, default_value_t = 203)]
         dpi: u32,
         /// Destination file; stdout when omitted.
@@ -167,20 +198,24 @@ enum DriverAction {
 enum SettingsAction {
     /// Show every setting and its current value.
     List,
-    /// Send the settings to the selected printer.
+    /// Send the settings to the selected printer (configuration only; the
+    /// Windows port settings are not updated).
     Apply,
     /// Store the settings for the selected port (or the default profile).
     Save,
     /// Show where the selected port's settings are stored, and their values.
     Load,
-    /// Write settings to an INI file (includes the Wi-Fi key).
+    /// Write settings to an INI file (includes the Wi-Fi key in plain
+    /// text).
     Export {
+        /// Destination INI file (overwritten).
         #[arg(long)]
         file: String,
     },
     /// Read settings from an INI file and store them for the selected port
-    /// (or as the default profile).
+    /// (or as the default profile), including the port monitor settings.
     Import {
+        /// INI file to read (as written by `settings export`).
         #[arg(long)]
         file: String,
     },
@@ -189,7 +224,9 @@ enum SettingsAction {
         /// Setting id, e.g. "density" (see `settings list`).
         #[arg(value_name = "ID")]
         setting: String,
-        /// New value, e.g. "12", "on" or an option label.
+        /// New value: a bare integer ("12", no unit), on/off/true/false/
+        /// yes/no/1/0 for toggles, or an option label (case-insensitive) or
+        /// number for choices.
         value: String,
         /// Also send the settings to the printer.
         #[arg(long)]
@@ -218,13 +255,16 @@ enum PortsAction {
 enum MonitorAction {
     /// Register the port monitor DLL with the spooler.
     Install {
-        /// Path to rongta_mon.dll; copied into the system directory.
+        /// Path to rongta_mon.dll; copied into System32 and loaded by the
+        /// spooler as SYSTEM, so use only a file in an administrator-only
+        /// folder.
         #[arg(long)]
         dll: String,
     },
     /// Remove the port monitor registration and its DLL.
     Uninstall,
-    /// Show whether the monitor is registered.
+    /// Show whether a monitor named "RongtaUSB Printer Monitor" is
+    /// registered (always exits 0; the vendor's monitor has the same name).
     Status,
 }
 

@@ -12,7 +12,10 @@ on:
 #   trailing comment). Bump them deliberately, re-resolving the SHA with
 #   `git ls-remote https://github.com/OWNER/REPO refs/tags/TAG`.
 # - The Rust toolchain and cargo-xwin are pinned; every cargo invocation uses
-#   --locked so Cargo.lock is authoritative.
+#   --locked so Cargo.lock is authoritative. Not pinned: osslsigncode in the
+#   sign job (Ubuntu apt package), the runner images themselves, and the MSVC
+#   CRT/SDK versions (XWIN_VERSION only picks the VS 2022 manifest; cargo-xwin
+#   takes its latest CRT/SDK unless XWIN_CRT_VERSION/XWIN_SDK_VERSION are set).
 # - No ${{ }} expression is expanded inside a `run:` script; values reach the
 #   shell through `env:` only.
 # - Do not set RUSTFLAGS here: it would replace the hardening flags in
@@ -22,8 +25,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100.1"
   CARGO_XWIN_VERSION: "0.25.0"
-  # MSVC CRT/SDK family that cargo-xwin downloads (xwin verifies payload
-  # hashes against Microsoft's manifest).
+  # Visual Studio manifest (17 = VS 2022, cargo-xwin's default) that
+  # cargo-xwin downloads the MSVC CRT/SDK from; xwin verifies payload hashes
+  # against that manifest. The CRT/SDK versions inside it are not pinned.
   XWIN_VERSION: "17"
 
 permissions:
@@ -68,13 +72,19 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             arch: x64
+            xwin_arch: x86_64
           - target: i686-pc-windows-msvc
             arch: x86
+            xwin_arch: x86
           - target: aarch64-pc-windows-msvc
             arch: arm64
+            xwin_arch: aarch64
     env:
       TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.arch }}
+      # cargo-xwin only downloads x86_64 and aarch64 CRT/SDK libraries by
+      # default; name the one architecture this job links for.
+      XWIN_ARCH: ${{ matrix.xwin_arch }}
     # No secret is available to this job: it runs build scripts, proc macros
     # and (for pull requests) unreviewed code. Signing happens in the `sign`
     # job, which never checks out or builds anything.
@@ -197,12 +207,17 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  # Optional Authenticode signing, for release tags only. The certificate
-  # lives in the protected `release-signing` environment (configure required
-  # reviewers there and store WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 -
-  # and, if the key is protected, WINDOWS_SIGNING_PFX_PASSWORD as environment
-  # secrets, not repository secrets). Without the secret the packages are
-  # passed on unsigned.
+  # Optional Authenticode signing, for release tags only (see "Code signing"
+  # in README.md). The certificate lives in the protected `release-signing`
+  # environment (configure required reviewers there, restrict its deployment
+  # branches and tags to `v*`, protect `v*` tags with a ruleset, and store
+  # WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 - and, if the key is
+  # protected, WINDOWS_SIGNING_PFX_PASSWORD as environment secrets, not
+  # repository secrets). Without the secret the packages are passed on
+  # unsigned, but this job still runs in the environment, so its protection
+  # rules (required reviewers) gate every tagged release. A PFX can only hold
+  # a self-signed, enterprise-CA or legacy key: publicly trusted code-signing
+  # keys must live on an HSM since June 2023, which needs a different signer.
   #
   # This job never checks out or builds code, and it treats the packages as
   # hostile: the build job ran every dependency's build script and proc
@@ -213,7 +228,10 @@ jobs:
   #   must hold exactly the expected files (no links, no other names, sizes
   #   bounded), whose bytes are written to fresh regular files;
   # - the secrets are only in the environment of the step that decodes them
-  #   into files; no later command (osslsigncode, Python) inherits them;
+  #   into files; no later command (osslsigncode, Python) inherits them.
+  #   The decoded key file does stay on disk until "Remove signing key", so
+  #   the root-run `apt-get install osslsigncode` (package scripts included)
+  #   and osslsigncode itself run while it exists;
   # - the output zips are written from the fixed file list, so nothing but
   #   the signed binaries, README.md and a regenerated SHA256SUMS.txt ships.
   sign:

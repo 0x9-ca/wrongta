@@ -28,10 +28,14 @@ pub use gpd::{generate_gpd, GpdConfig};
 /// install the driver (`rongta-tool` and `rongta-gui`) call this first
 /// thing in `main`.
 ///
+/// Failures of `SetDllDirectoryW`/`SetDefaultDllDirectories` are ignored
+/// (the default search order then stays in effect).
+///
 /// This runs after the loader has resolved the static imports. Those are
 /// protected only by the linker's `/DEPENDENTLOADFLAG:0x800`, which
-/// `.cargo/config.toml` sets for MSVC targets; every release is built for
-/// an MSVC target and CI rejects binaries without the flag. A build for a
+/// `.cargo/config.toml` sets for MSVC targets (the loader honours it on
+/// Windows 10 1607 and later); every release is built for an MSVC target
+/// and CI rejects binaries without the flag. A build for a
 /// `windows-gnu` target lacks it and loads non-KnownDLL imports (such as
 /// `dwmapi.dll` or `uxtheme.dll`) from its own folder first, so such a
 /// build must never be run elevated from a folder other users can write.

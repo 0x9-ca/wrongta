@@ -1061,7 +1061,7 @@ unsafe fn load_selected(hwnd: HWND, state: &PageState) {
     };
     let help = if secret {
         format!(
-            "{} This value is never stored in the port settings. Use \"Open full tool\" to send it to the printer.",
+            "{} This value is never stored in the port settings. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
             setting.help
         )
     } else {
@@ -1104,7 +1104,7 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
         unsafe {
             message(
                 hwnd,
-                "This setting is secret and is never stored in the port settings, which every user can read. Use \"Open full tool\" to send it to the printer.",
+                "This setting is secret and is never stored in the port settings, which every user can read. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
                 "Rongta",
                 MB_OK | MB_ICONWARNING,
             )
@@ -1360,8 +1360,10 @@ fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), Stri
 /// the folder and the executable are real files (no links), owned by and
 /// writable only by administrators/SYSTEM. The folder and the executable
 /// stay open (see [`open_for_check`]) until the process has been created,
-/// so neither can be written, renamed or replaced between the check and the
-/// launch.
+/// so between the check and the launch the executable cannot be written,
+/// renamed or deleted and the folder cannot be renamed or deleted. The
+/// folder handle shares writing: changes inside the folder are excluded
+/// only by the verified DACL, not by the open handle.
 fn launch_gui() -> Result<(), String> {
     let base = program_files().map_err(|e| e.to_string())?;
     let (dir, exe) = policy::gui_location(&base)

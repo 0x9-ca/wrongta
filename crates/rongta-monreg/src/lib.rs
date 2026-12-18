@@ -12,7 +12,8 @@
 //!
 //! ```text
 //! HKLM\SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor
-//!     ToolPath       REG_SZ    path of rongta-gui.exe (used by the OEM UI)
+//!     ToolPath       REG_SZ    path of rongta-gui.exe (written by install;
+//!                              nothing in this project reads it)
 //!     Ports\<port>
 //!         Identity   REG_SZ    stable device identity (`serial:...` / `instance:...`)
 //!         DevicePath REG_SZ    device interface path recorded at install time

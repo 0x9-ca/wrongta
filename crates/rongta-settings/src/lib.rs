@@ -4,7 +4,7 @@
 //! dialogs and then pushed ESC/POS commands through `ToolUseDll.dll`. This
 //! crate describes those settings once, as data:
 //!
-//! * the GUI renders every setting from [`setting_defs`],
+//! * the GUI renders every setting from [`SETTING_DEFS`],
 //! * [`PrinterSettings::to_escpos`] turns them into printer commands,
 //! * the Windows driver generator turns the same table into GPD features so
 //!   the settings also appear in the normal Windows printer property sheets,
@@ -142,7 +142,13 @@ pub enum Apply {
     EscPos,
     /// Part of a command that needs more than one setting (handled together).
     Composite,
-    /// Only stored/forwarded to the Windows driver, not sent as ESC/POS.
+    /// Stored only (INI profile and port registry). There is no ESC/POS
+    /// encoder for these settings, so nothing in this version sends them to
+    /// the printer. (`auto_cut` gates the cut in
+    /// [`PrinterSettings::action_escpos`] and the GPD's default cut option,
+    /// but `action_escpos` has no caller outside tests in this version and
+    /// the GPD is generated from the built-in defaults, so a stored
+    /// `auto_cut` value has no effect.)
     Stored,
 }
 
@@ -1253,7 +1259,8 @@ impl PrinterSettings {
     /// `drawer_kick` is on, then beep as configured by `buzzer`.
     ///
     /// This physically moves paper; callers send it explicitly at the end
-    /// of a job, never as part of applying settings.
+    /// of a job, never as part of applying settings. Nothing in this version
+    /// calls it outside tests: the GUI, CLI and monitor never send it.
     pub fn action_escpos(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut push = |id: &str| {

@@ -1,8 +1,10 @@
 //! USB VID/PID pairs recognized as receipt printers.
 //!
-//! Recovered from the string/pointer table in the original `ToolUseDll.dll`
-//! (data at VA 0x1000c028, 32 entries). The list covers Rongta's own IDs and
-//! the common USB-serial bridges used by many receipt printers.
+//! 33 entries: the 32 recovered from the string/pointer table in the
+//! original `ToolUseDll.dll` (data at VA 0x1000c028), plus `0DD4:F10D`,
+//! which the ARM64 build of the original `RongtaUSBMon.dll` additionally
+//! recognizes. The list covers Rongta's own IDs and some IDs of other
+//! vendors' devices (for example `04B8:0202`, `0A5F:00DC`).
 
 /// `(vid, pid)` pairs recognized by the original driver stack.
 pub const KNOWN_USB_PRINTER_IDS: &[(u16, u16)] = &[

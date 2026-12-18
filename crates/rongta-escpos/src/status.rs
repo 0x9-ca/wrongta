@@ -9,7 +9,9 @@
 //!
 //! The bit layout follows the ESC/POS specification. In every answer bit 0
 //! and bit 7 are fixed to 0 and bits 1 and 4 are fixed to 1, so an idle,
-//! healthy printer answers `0x12` to all four requests. A byte that does not
+//! healthy printer typically answers `0x12` to all four requests. That is
+//! not guaranteed for `DLE EOT 1`, whose bit 2 follows the drawer-kick
+//! connector (pin 3), so a healthy printer can answer `0x16` there. A byte that does not
 //! have that fixed pattern is not a status answer (for example a stray byte
 //! from an earlier command); use the `parse` constructors to reject it.
 //!

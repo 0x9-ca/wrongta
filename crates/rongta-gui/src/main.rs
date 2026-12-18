@@ -1,4 +1,9 @@
 //! `rongta-gui` - graphical replacement for Rongta's `PrinterTool.exe`.
+//!
+//! Options: `--demo` (simulated printers; settings files and the Windows
+//! page still act on the real system) and `--self-check` (render every page
+//! headlessly, then exit 0; a rendering failure panics and exits 101). An
+//! unknown argument exits with status 1.
 
 mod gui;
 mod logo;
@@ -19,8 +24,14 @@ fn main() -> ExitCode {
             "--self-check" => self_check = true,
             "-h" | "--help" => {
                 println!("rongta-gui [--demo] [--self-check]");
-                println!("  --demo        use simulated printers (no hardware needed)");
-                println!("  --self-check  render one UI frame headlessly and exit");
+                println!(
+                    "  --demo        use simulated printers (no hardware needed); saving and \
+                     the Windows page still change the real system"
+                );
+                println!(
+                    "  --self-check  render every page and dialog headlessly once and exit \
+                     (exit status 0; a rendering failure panics, exit status 101)"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {

@@ -545,8 +545,8 @@ unsafe extern "system" fn write_port(
         match result {
             Ok(()) => Ok(()),
             // Report the partial transfer as progress so the spooler resumes
-            // after the bytes the printer already has; the next call
-            // reports the error if the printer is still stuck.
+            // after the bytes the printer already has. The error is dropped;
+            // the next call fails on its own if the printer is still stuck.
             Err(_) if sent > 0 => Ok(()),
             Err(e) => Err(io_error_code(&e)),
         }

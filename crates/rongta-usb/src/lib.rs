@@ -1,17 +1,27 @@
 //! USB receipt-printer discovery and I/O.
 //!
-//! This crate replaces the device layer of the original Rongta `ToolUseDll.dll`
-//! (`USBDevice`, `ComDevice`, `LPTDevice`, `ENetDevice`, `PrinterDevice` and
-//! `DeviceFactory`). Its most important difference is that devices are
-//! addressed by a stable identity instead of "the first device with this
-//! VID/PID", so several identical printers can be used at the same time.
+//! This crate replaces the USB part of the device layer of the original
+//! Rongta `ToolUseDll.dll` (`USBDevice`, `PrinterDevice`, `DeviceFactory`).
+//! The serial, parallel and network transports (`ComDevice`, `LPTDevice`,
+//! `ENetDevice`), the UDP printer search and firmware download were not
+//! carried over: only `usbprint` devices whose VID/PID is in
+//! [`usb_ids::KNOWN_USB_PRINTER_IDS`] are enumerated (that table, taken from
+//! the original `ToolUseDll.dll` plus one ID from the original ARM64 port
+//! monitor, also lists some IDs of other vendors). Its most important
+//! difference is that devices are addressed by a stable identity instead of
+//! "the first device with this VID/PID", so several identical printers can
+//! be used at the same time.
+//!
+//! Every [`enumerate`] call queries the IEEE-1284 ID of every matching
+//! device (bounded at 1.5 s, retried once), so a silent device can make one
+//! enumeration take about 3 s longer.
 //!
 //! # Concurrency
 //!
 //! The usbprint device interface does not give one opener exclusive access:
 //! the spooler (through the port monitor), the GUI and the CLI can all open
-//! the same printer at once. Writes from different handles are interleaved by
-//! the driver in arrival order. Every party that talks to a device must
+//! the same printer at once, so writes from different handles can
+//! interleave (how usbprint.sys orders them has not been observed). Every party that talks to a device must
 //! therefore hold a [`DeviceLock`] for that device around each logical
 //! operation (the monitor from `StartDocPort` to `EndDocPort`). Nothing in
 //! this crate assumes any other exclusivity.
@@ -115,8 +125,8 @@ impl UsbPrinter {
         DeviceId::instance(&self.instance)
     }
 
-    /// Port name that versions before 0.2 gave this device (see
-    /// [`legacy_instance_port_name`]).
+    /// Port name that the tagged v0.2.0 release and earlier gave this device
+    /// (see [`legacy_instance_port_name`]).
     pub fn legacy_port_name(&self) -> String {
         legacy_instance_port_name(&self.instance)
     }
@@ -319,8 +329,9 @@ impl Connection {
     ///
     /// Returns the number of bytes the device accepted. When the request
     /// transferred some bytes and then timed out or failed, this returns
-    /// `Ok(n)` with `n > 0`; the error is reported by the next call. `Err` is
-    /// returned only when nothing was transferred.
+    /// `Ok(n)` with `n > 0` and the error is dropped (it is not stored): a
+    /// next call issues a new request, which fails only if the device is
+    /// still stuck. `Err` is returned only when nothing was transferred.
     pub fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);

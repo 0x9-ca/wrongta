@@ -1,8 +1,9 @@
 //! Deciding what to do with existing print queues when a printer is
 //! installed (platform-independent, so it is tested on the host).
 //!
-//! Versions before 0.2 named every port after the printer's USB instance
-//! with `&` written as `_` (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). The same
+//! The tagged v0.2.0 release and earlier (current builds still report
+//! version 0.2.0) named every port after the printer's USB instance with
+//! `&` written as `_` (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). The same
 //! printer now has a different port name (`ID-5&2a5d1e1&0&2`, or `SN-<serial>`
 //! now that serial numbers are read), so a queue created by such a version
 //! must be moved to the new port instead of getting a second queue next to
