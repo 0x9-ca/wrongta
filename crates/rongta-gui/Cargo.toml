@@ -8,7 +8,6 @@ description = "Graphical replacement for Rongta's PrinterTool"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
-rongta-mon = { path = "../rongta-mon" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Printing",
@@ -23,5 +22,6 @@ rongta-app = { path = "../rongta-app" }
 rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-driver = { path = "../rongta-driver" }
+rongta-monreg = { path = "../rongta-monreg" }
 rongta-usb = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }

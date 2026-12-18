@@ -3,36 +3,56 @@
 //! The original code opened devices by VID/PID and kept a single global
 //! handle. This implementation enumerates every USB print interface, gives
 //! each device an identity, and keeps independent handles per connection.
+//!
+//! Every overlapped request issued here is reaped before the function that
+//! issued it returns: on timeout the request is cancelled with `CancelIoEx`
+//! and then waited for with `GetOverlappedResult(.., TRUE)`, so the kernel
+//! never writes into an `OVERLAPPED` or a buffer that has gone out of scope.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::sync::{mpsc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows_sys::core::GUID;
+use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE,
+    DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SP_DEVINFO_DATA,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_LastArrivalDate, DEVPROPTYPE, DEVPROP_TYPE_FILETIME,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+    ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexExW, ReleaseMutex, ResetEvent, Sleep, WaitForSingleObject, INFINITE,
+    MUTEX_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::{
-    CancelIo, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::identity::{instance_from_path, vid_pid_from_path, DeviceId, Ieee1284Id};
+use crate::identity::{instance_from_path, vid_pid_from_path, Ieee1284Id};
 use crate::usb_ids::is_known_printer;
-use crate::UsbPrinter;
+use crate::{normalize_device_key, timeout_to_ms, UsbPrinter};
 
 /// `GUID_DEVINTERFACE_USBPRINT` = {28d78fad-5a12-11d1-ae5b-0000f803a8c2}
 pub const GUID_DEVINTERFACE_USBPRINT: GUID = GUID {
@@ -42,23 +62,29 @@ pub const GUID_DEVINTERFACE_USBPRINT: GUID = GUID {
     data4: [0xae, 0x5b, 0x00, 0x00, 0xf8, 0x03, 0xa8, 0xc2],
 };
 
-/// `IOCTL_USBPRINT_GET_1284_ID`:
-/// CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-pub const IOCTL_USBPRINT_GET_1284_ID: u32 = 0x0022_2000;
+/// `IOCTL_USBPRINT_GET_1284_ID` from the SDK's `usbprint.h`:
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN, USBPRINT_IOCTL_INDEX + 13, METHOD_BUFFERED,
+/// FILE_ANY_ACCESS)` with `USBPRINT_IOCTL_INDEX == 0`.
+pub const IOCTL_USBPRINT_GET_1284_ID: u32 = 0x0022_0034;
+
+/// Bound for one 1284 ID request. The query is retried once, so a device
+/// that never answers delays enumeration by at most about twice this.
+const ID_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Output buffer for the 1284 ID (2-byte length + string).
+const ID_BUFFER_LEN: usize = 4096;
+
+/// DACL of the per-device lock mutex: full access for SYSTEM and
+/// Administrators, `SYNCHRONIZE | MUTEX_MODIFY_STATE` (0x00100001) for
+/// Interactive and Authenticated users. `P` blocks inherited ACEs.
+const LOCK_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)(A;;0x00100001;;;AU)";
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
-    let mut len = 0;
-    while *ptr.add(len) != 0 {
-        len += 1;
-    }
-    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-}
-
 fn last_error() -> io::Error {
+    // SAFETY: GetLastError has no preconditions.
     io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
 }
 
@@ -66,145 +92,393 @@ fn os_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
+/// Owned kernel handle, closed on drop.
+#[derive(Debug)]
+struct OwnedHandle(HANDLE);
+
+// SAFETY: kernel handles are process-wide values; nothing here is tied to the
+// creating thread (mutex ownership is handled by `DeviceLock`'s own thread).
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    /// Wrap a handle returned by `CreateFileW` (failure: INVALID_HANDLE_VALUE).
+    fn from_file(handle: HANDLE) -> io::Result<Self> {
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            Err(last_error())
+        } else {
+            Ok(OwnedHandle(handle))
+        }
+    }
+
+    /// Wrap a handle returned by `CreateEventW`/`CreateMutexExW` (failure: NULL).
+    fn from_object(handle: HANDLE) -> io::Result<Self> {
+        if handle.is_null() {
+            Err(last_error())
+        } else {
+            Ok(OwnedHandle(handle))
+        }
+    }
+
+    /// New unnamed manual-reset event, initially non-signalled.
+    fn manual_event() -> io::Result<Self> {
+        // SAFETY: no security attributes, no name; manual reset (TRUE).
+        Self::from_object(unsafe { CreateEventW(null(), 1, 0, null()) })
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid and owned exclusively by this value.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Device information set, destroyed on drop.
+struct DevInfoList(HDEVINFO);
+
+impl Drop for DevInfoList {
+    fn drop(&mut self) {
+        // SAFETY: the set was returned by SetupDiGetClassDevsW and is owned here.
+        unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+    }
+}
+
+/// Issue one overlapped request and wait until the kernel is done with it.
+///
+/// `start` receives the `OVERLAPPED` and must issue exactly one request on
+/// `handle` with it. On return the request has completed (successfully,
+/// with an error, or cancelled), so the `OVERLAPPED` (a local here) and the
+/// buffer the request uses (borrowed by the caller for the whole call) are
+/// no longer referenced by the kernel.
+///
+/// Returns the number of bytes transferred, which may be non-zero even when
+/// the result is an error (partial transfer before a timeout).
+///
+/// # Safety
+///
+/// `handle` must be a handle opened with `FILE_FLAG_OVERLAPPED`, `event` a
+/// manual-reset event, and any buffer `start` hands to the kernel must stay
+/// valid until this function returns.
+unsafe fn overlapped_request(
+    handle: HANDLE,
+    event: HANDLE,
+    timeout: Duration,
+    what: &str,
+    start: impl FnOnce(*mut OVERLAPPED) -> BOOL,
+) -> (usize, io::Result<()>) {
+    // SAFETY: `event` is a valid event handle (caller contract).
+    if unsafe { ResetEvent(event) } == 0 {
+        return (0, Err(last_error()));
+    }
+    // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
+    let mut ov: OVERLAPPED = unsafe { zeroed() };
+    ov.hEvent = event;
+
+    // Why the request was cancelled, if it was.
+    let mut cancelled: Option<io::Error> = None;
+    if start(&mut ov) == 0 {
+        // SAFETY: no preconditions.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            // The request was never queued; nothing to reap.
+            return (0, Err(os_error(err)));
+        }
+        // SAFETY: valid event handle.
+        let wait = unsafe { WaitForSingleObject(event, timeout_to_ms(timeout)) };
+        if wait != WAIT_OBJECT_0 {
+            cancelled = Some(if wait == WAIT_TIMEOUT {
+                io::Error::new(io::ErrorKind::TimedOut, format!("timed out {what}"))
+            } else {
+                last_error()
+            });
+            // SAFETY: `ov` identifies our own pending request. ERROR_NOT_FOUND
+            // (already completed) is fine: the request is reaped below either way.
+            unsafe { CancelIoEx(handle, &ov) };
+        }
+    }
+
+    // Reap: wait for the (possibly cancelled) request to finish. This is the
+    // step that makes returning safe.
+    let mut transferred = 0u32;
+    // SAFETY: `ov` is the OVERLAPPED of a request queued on `handle`.
+    let ok = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 1) };
+    let reap_error = if ok == 0 {
+        // SAFETY: no preconditions.
+        Some(unsafe { GetLastError() })
+    } else {
+        None
+    };
+    // GetOverlappedResult can only fail to wait if waiting on the event
+    // itself fails. Never leave with the request in flight, even then.
+    loop {
+        // SAFETY: `ov.Internal` is written by the kernel on completion; a
+        // volatile read is the documented way to poll it
+        // (HasOverlappedIoCompleted).
+        let status = unsafe { std::ptr::read_volatile(&ov.Internal) };
+        if status != STATUS_PENDING as usize {
+            break;
+        }
+        // SAFETY: no preconditions.
+        unsafe { Sleep(1) };
+    }
+
+    let n = transferred as usize;
+    match (reap_error, cancelled) {
+        // Completed (possibly just before the cancel took effect).
+        (None, _) => (n, Ok(())),
+        // Cancelled (normally ERROR_OPERATION_ABORTED): report why.
+        (Some(_), Some(why)) => (n, Err(why)),
+        (Some(code), None) => (n, Err(os_error(code))),
+    }
+}
+
+/// Clamp a buffer length to what one Win32 request can carry.
+fn request_len(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// Last known 1284 IDs, keyed by normalized interface path, tagged with the
+/// device's last arrival time so a different device plugged into the same
+/// port never inherits a stale entry.
+static ID_CACHE: Mutex<Option<HashMap<String, (u64, Ieee1284Id)>>> = Mutex::new(None);
+
+fn with_id_cache<R>(f: impl FnOnce(&mut HashMap<String, (u64, Ieee1284Id)>) -> R) -> R {
+    let mut guard = ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
 /// Enumerate all connected USB printers, each with a stable identity.
+///
+/// Serial conflicts are resolved by the caller (`crate::enumerate`).
 pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
-    let mut result = Vec::new();
-    unsafe {
-        let hdev = SetupDiGetClassDevsW(
+    // SAFETY: valid GUID pointer, no enumerator, no parent window.
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
             &GUID_DEVINTERFACE_USBPRINT,
             null(),
             null_mut(),
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        );
-        if hdev == -1 {
-            return Err(last_error());
-        }
-        let mut index = 0;
-        loop {
-            let mut did: SP_DEVICE_INTERFACE_DATA = zeroed();
-            did.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-            if SetupDiEnumDeviceInterfaces(
-                hdev,
-                null_mut(),
+        )
+    };
+    if hdev == INVALID_HANDLE_VALUE as HDEVINFO {
+        return Err(last_error());
+    }
+    let list = DevInfoList(hdev);
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut index = 0;
+    loop {
+        // SAFETY: plain data; cbSize is set below.
+        let mut did: SP_DEVICE_INTERFACE_DATA = unsafe { zeroed() };
+        did.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        // SAFETY: valid set and output struct.
+        let ok = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                list.0,
+                null(),
                 &GUID_DEVINTERFACE_USBPRINT,
                 index,
                 &mut did,
-            ) == 0
-            {
-                let err = GetLastError();
-                if err == ERROR_NO_MORE_ITEMS {
-                    break;
-                }
-                SetupDiDestroyDeviceInfoList(hdev);
-                return Err(os_error(err));
+            )
+        };
+        if ok == 0 {
+            // SAFETY: no preconditions.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_ITEMS {
+                break;
             }
-            index += 1;
-            if let Some(printer) = inspect_interface(hdev, &did) {
-                result.push(printer);
-            }
+            return Err(os_error(err));
         }
-        SetupDiDestroyDeviceInfoList(hdev);
+        index += 1;
+        if let Some(printer) = inspect_interface(&list, &did) {
+            seen.insert(normalize_device_key(&printer.path));
+            result.push(printer);
+        }
     }
+    // Forget devices that are gone, so a re-plugged device is queried afresh.
+    with_id_cache(|cache| cache.retain(|k, _| seen.contains(k)));
     Ok(result)
 }
 
-unsafe fn inspect_interface(
-    hdev: windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+/// Read the device interface path of one interface.
+fn interface_path(
+    list: &DevInfoList,
     did: &SP_DEVICE_INTERFACE_DATA,
-) -> Option<UsbPrinter> {
+    devinfo: &mut SP_DEVINFO_DATA,
+) -> Option<String> {
+    let header = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+    let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
     let mut needed = 0u32;
-    SetupDiGetDeviceInterfaceDetailW(hdev, did, null_mut(), 0, &mut needed, null_mut());
-    if needed == 0 {
+    // SAFETY: size query with no output buffer.
+    let ok = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(list.0, did, null_mut(), 0, &mut needed, null_mut())
+    };
+    // SAFETY: no preconditions.
+    if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
-    let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-    // The documented cbSize is 6 on 32-bit and 8 on 64-bit Windows.
-    (*detail).cbSize = if size_of::<usize>() == 8 { 8 } else { 6 };
-    let mut devinfo: SP_DEVINFO_DATA = zeroed();
+    let needed_bytes = needed as usize;
+    if needed_bytes < header || needed_bytes > 64 * 1024 {
+        return None;
+    }
+    // u32 storage gives the 4-byte alignment the structure needs on 64-bit.
+    let mut buf = vec![0u32; needed_bytes.div_ceil(4)];
+    let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+    // SAFETY: `buf` holds at least `header` bytes. cbSize is the size of the
+    // fixed part (6 on x86, 8 on 64-bit), which is what size_of reports for
+    // the windows-sys definitions. write_unaligned because the x86 struct is
+    // packed.
+    unsafe { std::ptr::addr_of_mut!((*detail).cbSize).write_unaligned(header as u32) };
+    let buf_bytes = (buf.len() * 4) as u32;
+    // SAFETY: `detail` points to `buf_bytes` writable bytes.
+    let ok = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(list.0, did, detail, buf_bytes, null_mut(), devinfo)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let chars = (needed_bytes - path_offset) / 2;
+    // SAFETY: `path_offset` is 4 (2-byte aligned) and `chars` u16 values fit
+    // inside the `needed_bytes` written by SetupAPI.
+    let wide = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr().cast::<u8>().add(path_offset).cast::<u16>(),
+            chars,
+        )
+    };
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    Some(String::from_utf16_lossy(&wide[..len]))
+}
+
+/// `DEVPKEY_Device_LastArrivalDate` of a device, as a raw FILETIME.
+fn last_arrival(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u64> {
+    let mut ty: DEVPROPTYPE = 0;
+    let mut value = [0u8; 8];
+    // SAFETY: valid set/device element and an 8-byte output buffer.
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            list.0,
+            devinfo,
+            &DEVPKEY_Device_LastArrivalDate,
+            &mut ty,
+            value.as_mut_ptr(),
+            value.len() as u32,
+            null_mut(),
+            0,
+        )
+    };
+    (ok != 0 && ty == DEVPROP_TYPE_FILETIME).then(|| u64::from_le_bytes(value))
+}
+
+fn inspect_interface(list: &DevInfoList, did: &SP_DEVICE_INTERFACE_DATA) -> Option<UsbPrinter> {
+    // SAFETY: plain data; cbSize is set below.
+    let mut devinfo: SP_DEVINFO_DATA = unsafe { zeroed() };
     devinfo.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
-    if SetupDiGetDeviceInterfaceDetailW(hdev, did, detail, needed, &mut needed, &mut devinfo) == 0 {
-        return None;
-    }
-    let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
-    let path = wide_ptr_to_string(path_ptr);
+    let path = interface_path(list, did, &mut devinfo)?;
     let (vid, pid) = vid_pid_from_path(&path)?;
     if !is_known_printer(vid, pid) {
         return None;
     }
-    let instance = instance_from_path(&path).unwrap_or_default();
-    let id = query_1284_id(&path);
-    let serial = id.as_ref().and_then(|i| i.serial().map(str::to_string));
-    let device_id = DeviceId::from_parts(serial.as_deref(), &instance);
-    Some(UsbPrinter {
-        port_name: device_id.port_name(),
-        id: device_id,
-        path,
-        instance,
-        vid,
-        pid,
-        manufacturer: id.as_ref().and_then(|i| i.manufacturer.clone()),
-        model: id.as_ref().and_then(|i| i.model.clone()),
-        serial,
-    })
+    // A path without an instance segment is malformed; the whole path is
+    // still a unique key for the device.
+    let instance = instance_from_path(&path).unwrap_or_else(|| path.clone());
+    let id1284 = cached_1284_id(&path, last_arrival(list, &devinfo));
+    Some(UsbPrinter::new(path, instance, vid, pid, id1284.as_ref()))
 }
 
-/// Ask usbprint.sys for the IEEE-1284 device ID string.
-unsafe fn query_1284_id(path: &str) -> Option<Ieee1284Id> {
+/// Query the 1284 ID, falling back to the last good answer for the same
+/// device arrival so a transient failure does not change the identity.
+fn cached_1284_id(path: &str, arrival: Option<u64>) -> Option<Ieee1284Id> {
+    let key = normalize_device_key(path);
+    match query_1284_id(path) {
+        Some(id) => {
+            if let Some(arrival) = arrival {
+                with_id_cache(|cache| cache.insert(key, (arrival, id.clone())));
+            }
+            Some(id)
+        }
+        None => {
+            let arrival = arrival?;
+            with_id_cache(|cache| match cache.get(&key) {
+                Some((cached_arrival, id)) if *cached_arrival == arrival => Some(id.clone()),
+                _ => None,
+            })
+        }
+    }
+}
+
+/// Ask usbprint.sys for the IEEE-1284 device ID string (one retry).
+fn query_1284_id(path: &str) -> Option<Ieee1284Id> {
+    (0..2).find_map(|_| query_1284_id_once(path).ok())
+}
+
+fn query_1284_id_once(path: &str) -> io::Result<Ieee1284Id> {
     let path_w = wide(path);
-    // A synchronous handle is enough for the control request.
-    let handle = CreateFileW(
-        path_w.as_ptr(),
-        0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        null(),
-        OPEN_EXISTING,
-        0,
-        null_mut(),
-    );
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut buf = [0u8; 1024];
-    let mut returned = 0u32;
-    let ok = DeviceIoControl(
-        handle,
-        IOCTL_USBPRINT_GET_1284_ID,
-        null_mut(),
-        0,
-        buf.as_mut_ptr() as *mut _,
-        buf.len() as u32,
-        &mut returned,
-        null_mut(),
-    );
-    CloseHandle(handle);
-    if ok == 0 || returned == 0 {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&buf[..returned as usize])
-        .trim_end_matches('\0')
-        .to_string();
-    Some(Ieee1284Id::parse(&raw))
+    // Access 0 is enough for a FILE_ANY_ACCESS control code and never
+    // conflicts with the handle a print job holds.
+    // SAFETY: NUL-terminated path, no security attributes, no template.
+    let handle = OwnedHandle::from_file(unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            null_mut(),
+        )
+    })?;
+    let event = OwnedHandle::manual_event()?;
+    let mut buf = vec![0u8; ID_BUFFER_LEN];
+    let out = buf.as_mut_ptr();
+    let out_len = request_len(buf.len());
+    let start = |ov: *mut OVERLAPPED| {
+        // SAFETY: METHOD_BUFFERED IOCTL with no input and `out_len` writable
+        // output bytes; lpBytesReturned may be NULL when an OVERLAPPED is given.
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_USBPRINT_GET_1284_ID,
+                null(),
+                0,
+                out.cast(),
+                out_len,
+                null_mut(),
+                ov,
+            )
+        }
+    };
+    // SAFETY: overlapped handle and manual-reset event; `buf` lives until
+    // after overlapped_request has reaped the request.
+    let (n, result) = unsafe {
+        overlapped_request(
+            handle.0,
+            event.0,
+            ID_QUERY_TIMEOUT,
+            "querying the device ID",
+            start,
+        )
+    };
+    result?;
+    Ieee1284Id::from_device_response(&buf[..n.min(buf.len())])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty IEEE-1284 device ID"))
 }
 
 /// One open printer handle with overlapped I/O and bounded waits.
 pub struct Connection {
-    handle: HANDLE,
-    event: HANDLE,
+    handle: OwnedHandle,
+    /// Manual-reset event, reset before every request.
+    event: OwnedHandle,
     path: String,
     timeout: Duration,
 }
 
-// The handle is owned by the connection; sharing across threads is safe as
-// long as the connection itself is only used from one thread at a time, which
-// Rust's &mut rules enforce.
-unsafe impl Send for Connection {}
-
 impl Connection {
     pub fn open(path: &str) -> io::Result<Self> {
         let path_w = wide(path);
-        unsafe {
-            let handle = CreateFileW(
+        // SAFETY: NUL-terminated path, no security attributes, no template.
+        let handle = OwnedHandle::from_file(unsafe {
+            CreateFileW(
                 path_w.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -212,23 +486,15 @@ impl Connection {
                 OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED,
                 null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(last_error());
-            }
-            let event = CreateEventW(null_mut(), 0, 0, null());
-            if event.is_null() {
-                let err = last_error();
-                CloseHandle(handle);
-                return Err(err);
-            }
-            Ok(Connection {
-                handle,
-                event,
-                path: path.to_string(),
-                timeout: crate::DEFAULT_TIMEOUT,
-            })
-        }
+            )
+        })?;
+        let event = OwnedHandle::manual_event()?;
+        Ok(Connection {
+            handle,
+            event,
+            path: path.to_string(),
+            timeout: crate::DEFAULT_TIMEOUT,
+        })
     }
 
     pub fn device_path(&self) -> &str {
@@ -239,101 +505,167 @@ impl Connection {
         self.timeout = timeout;
     }
 
-    fn write_once(&mut self, data: &[u8]) -> io::Result<usize> {
+    /// One `WriteFile` request; returns bytes transferred and the outcome.
+    pub fn write_request(&mut self, data: &[u8]) -> (usize, io::Result<()>) {
+        let handle = self.handle.0;
+        let len = request_len(data.len());
+        let start = |ov: *mut OVERLAPPED| {
+            // SAFETY: `data` has at least `len` readable bytes.
+            unsafe { WriteFile(handle, data.as_ptr(), len, null_mut(), ov) }
+        };
+        // SAFETY: overlapped handle, manual-reset event, and `data` is
+        // borrowed for the whole call, which reaps the request.
         unsafe {
-            let mut ov: OVERLAPPED = zeroed();
-            ov.hEvent = self.event;
-            let mut written = 0u32;
-            let ok = WriteFile(
-                self.handle,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut written,
-                &mut ov,
-            );
-            if ok != 0 {
-                return Ok(written as usize);
-            }
-            let err = GetLastError();
-            if err != ERROR_IO_PENDING {
-                return Err(os_error(err));
-            }
-            let wait = WaitForSingleObject(self.event, self.timeout.as_millis() as u32);
-            if wait != WAIT_OBJECT_0 {
-                CancelIo(self.handle);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out writing to printer",
-                ));
-            }
-            if GetOverlappedResult(self.handle, &mut ov, &mut written, 0) == 0 {
-                return Err(last_error());
-            }
-            Ok(written as usize)
+            overlapped_request(
+                handle,
+                self.event.0,
+                self.timeout,
+                "writing to printer",
+                start,
+            )
         }
     }
 
-    pub fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
-        while !data.is_empty() {
-            let n = self.write_once(data)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "printer accepted 0 bytes",
-                ));
-            }
-            data = &data[n..];
-        }
-        Ok(())
+    /// One `ReadFile` request; returns bytes transferred and the outcome.
+    pub fn read_request(&mut self, buf: &mut [u8], timeout: Duration) -> (usize, io::Result<()>) {
+        let handle = self.handle.0;
+        let len = request_len(buf.len());
+        let ptr = buf.as_mut_ptr();
+        let start = |ov: *mut OVERLAPPED| {
+            // SAFETY: `ptr` has at least `len` writable bytes.
+            unsafe { ReadFile(handle, ptr, len, null_mut(), ov) }
+        };
+        // SAFETY: overlapped handle, manual-reset event, and `buf` is
+        // mutably borrowed for the whole call, which reaps the request.
+        let (n, result) = unsafe {
+            overlapped_request(handle, self.event.0, timeout, "reading from printer", start)
+        };
+        (n.min(buf.len()), result)
     }
+}
 
-    pub fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
+/// Security descriptor built from SDDL, freed with `LocalFree`.
+struct SddlDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SddlDescriptor {
+    fn new(sddl: &str) -> io::Result<Self> {
+        let sddl_w = wide(sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: NUL-terminated SDDL and a valid out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(last_error());
         }
-        unsafe {
-            let mut ov: OVERLAPPED = zeroed();
-            ov.hEvent = self.event;
-            let mut read = 0u32;
-            let ok = ReadFile(
-                self.handle,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read,
-                &mut ov,
-            );
-            if ok != 0 {
-                return Ok(read as usize);
+        Ok(SddlDescriptor(sd))
+    }
+}
+
+impl Drop for SddlDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+        // with LocalAlloc and owned here.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Named-mutex device lock (see `crate::DeviceLock`).
+///
+/// A mutex is owned by the thread that acquired it and can only be released
+/// by that thread. The guard may be dropped on another thread, so a helper
+/// thread acquires, holds and releases the mutex; dropping the guard tells it
+/// to release and joins it.
+#[derive(Debug)]
+pub struct DeviceLock {
+    release: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeviceLock {
+    pub fn acquire(name: &str, timeout: Duration) -> io::Result<Self> {
+        // Zero means "try once"; never INFINITE.
+        let wait_ms = u32::try_from(timeout.as_millis())
+            .unwrap_or(INFINITE - 1)
+            .min(INFINITE - 1);
+        let sd = SddlDescriptor::new(LOCK_SDDL)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let name_w = wide(name);
+        // CreateMutexExW (unlike CreateMutexW) opens an existing mutex with
+        // only the rights requested, which the DACL grants to normal users.
+        // SAFETY: valid attributes and NUL-terminated name; not initially owned.
+        let mutex = OwnedHandle::from_object(unsafe {
+            CreateMutexExW(
+                &sa,
+                name_w.as_ptr(),
+                0,
+                SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+            )
+        })
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open device lock {name}: {e}")))?;
+        drop(sd);
+
+        let (acquired_tx, acquired_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("rongta-device-lock".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mutex = mutex;
+                // SAFETY: valid mutex handle with SYNCHRONIZE access.
+                let wait = unsafe { WaitForSingleObject(mutex.0, wait_ms) };
+                let result = match wait {
+                    // An abandoned mutex is owned by us now; its previous
+                    // holder died, which ends its device operation too.
+                    WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(()),
+                    WAIT_TIMEOUT => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "printer is busy: another program holds the device lock",
+                    )),
+                    _ => Err(last_error()),
+                };
+                let owned = result.is_ok();
+                let delivered = acquired_tx.send(result).is_ok();
+                if owned {
+                    if delivered {
+                        // Returns when the guard is dropped (sender gone).
+                        let _ = release_rx.recv();
+                    }
+                    // SAFETY: this thread owns the mutex; MUTEX_MODIFY_STATE held.
+                    unsafe { ReleaseMutex(mutex.0) };
+                }
+            })?;
+        match acquired_rx.recv() {
+            Ok(Ok(())) => Ok(DeviceLock {
+                release: Some(release_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
             }
-            let err = GetLastError();
-            if err != ERROR_IO_PENDING {
-                return Err(os_error(err));
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other("device lock thread exited unexpectedly"))
             }
-            let wait = WaitForSingleObject(self.event, timeout.as_millis() as u32);
-            if wait != WAIT_OBJECT_0 {
-                CancelIo(self.handle);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out reading from printer",
-                ));
-            }
-            if GetOverlappedResult(self.handle, &mut ov, &mut read, 0) == 0 {
-                return Err(last_error());
-            }
-            Ok(read as usize)
         }
     }
 }
 
-impl Drop for Connection {
+impl Drop for DeviceLock {
     fn drop(&mut self) {
-        unsafe {
-            if !self.event.is_null() {
-                CloseHandle(self.event);
-            }
-            if self.handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.handle);
-            }
+        drop(self.release.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

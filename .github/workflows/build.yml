@@ -7,8 +7,24 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Supply-chain notes:
+# - Every third-party action is pinned to a full commit SHA (tag in the
+#   trailing comment). Bump them deliberately, re-resolving the SHA with
+#   `git ls-remote https://github.com/OWNER/REPO refs/tags/TAG`.
+# - The Rust toolchain and cargo-xwin are pinned; every cargo invocation uses
+#   --locked so Cargo.lock is authoritative.
+# - No ${{ }} expression is expanded inside a `run:` script; values reach the
+#   shell through `env:` only.
+# - Do not set RUSTFLAGS here: it would replace the hardening flags in
+#   .cargo/config.toml (static CRT, Control Flow Guard, System32-only imports).
+
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_XWIN_VERSION: "0.25.0"
+  # MSVC CRT/SDK family that cargo-xwin downloads (xwin verifies payload
+  # hashes against Microsoft's manifest).
+  XWIN_VERSION: "17"
 
 permissions:
   contents: read
@@ -17,97 +33,395 @@ jobs:
   test:
     name: Test (host)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      # Never restore a cache into a tag (release) build; only main saves.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo test --workspace --locked
 
   build:
     name: Build ${{ matrix.arch }} (${{ matrix.target }})
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        # Every release target is an MSVC target built with cargo-xwin, so
+        # .cargo/config.toml applies to all of them: static CRT, Control Flow
+        # Guard and /DEPENDENTLOADFLAG:0x800 (static imports resolved from
+        # System32 only, which protects the elevated GUI/CLI from DLLs
+        # planted next to them). The GNU toolchain cannot set that flag.
         include:
-          - target: x86_64-pc-windows-gnu
+          - target: x86_64-pc-windows-msvc
             arch: x64
-          - target: i686-pc-windows-gnu
+          - target: i686-pc-windows-msvc
             arch: x86
           - target: aarch64-pc-windows-msvc
             arch: arm64
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    # No secret is available to this job: it runs build scripts, proc macros
+    # and (for pull requests) unreviewed code. Signing happens in the `sign`
+    # job, which never checks out or builds anything.
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          targets: ${{ matrix.target }}
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # x86/x64 use the mingw-w64 import libraries
-      - name: Install mingw-w64
-        if: endsWith(matrix.target, 'windows-gnu')
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64
-
-      # ARM64 uses the MSVC target; cargo-xwin downloads the MSVC CRT/SDK
+      # cargo-xwin downloads the MSVC CRT/SDK for the target architecture
       - name: Install cargo-xwin
-        if: endsWith(matrix.target, 'windows-msvc')
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-xwin
+          tool: cargo-xwin@${{ env.CARGO_XWIN_VERSION }}
 
       - name: Build
-        shell: bash
+        run: cargo xwin build --workspace --release --locked --target "$TARGET"
+
+      # Fail if a shipped binary depends on a non-OS runtime DLL (VC++
+      # redistributable, UCRT forwarders, mingw runtime): those are not on a
+      # clean Windows install and, when absent from System32, are searched
+      # for on %PATH% inside spoolsv.exe. Every binary must also carry CFG
+      # and System32-only dependent loading.
+      - name: Check PE imports and hardening
         run: |
-          if [[ "${{ matrix.target }}" == *windows-msvc ]]; then
-            cargo xwin build --workspace --release --target "${{ matrix.target }}"
-          else
-            cargo build --workspace --release --target "${{ matrix.target }}"
-          fi
+          python3 -I - target/"$TARGET"/release/{rongta-tool.exe,rongta-gui.exe,rongta_mon.dll,rongta_ui.dll} <<'PY'
+          import os, re, struct, sys
+
+          DENY = re.compile(r"^(vcruntime\d+.*|msvcp\d+.*|api-ms-win-crt-.*|ucrtbase.*|"
+                            r"libgcc_s.*|libstdc\+\+.*|libwinpthread.*|concrt\d+.*)\.dll$", re.I)
+          GUARD_CF = 0x4000
+          if not os.environ["TARGET"].endswith("-msvc"):
+              sys.exit("release binaries must be built for an MSVC target")
+          bad = False
+          for path in sys.argv[1:]:
+              d = open(path, "rb").read()
+              pe = struct.unpack_from("<I", d, 0x3C)[0]
+              if d[pe:pe + 4] != b"PE\0\0":
+                  sys.exit(f"{path}: not a PE image")
+              nsec, = struct.unpack_from("<H", d, pe + 6)
+              optsz, = struct.unpack_from("<H", d, pe + 20)
+              opt = pe + 24
+              magic, = struct.unpack_from("<H", d, opt)
+              dllch, = struct.unpack_from("<H", d, opt + 70)
+              dirs = opt + (96 if magic == 0x10B else 112)
+              secs = [struct.unpack_from("<8sIIII", d, opt + optsz + 40 * i) for i in range(nsec)]
+
+              def off(rva):
+                  for _, vs, va, rs, ra in secs:
+                      if va <= rva < va + max(vs, rs):
+                          return rva - va + ra
+                  sys.exit(f"{path}: RVA {rva:#x} outside sections")
+
+              def cstr(rva):
+                  o = off(rva)
+                  return d[o:d.index(b"\0", o)].decode("ascii", "replace")
+
+              imports = []
+              irva, = struct.unpack_from("<I", d, dirs + 8)
+              if irva:
+                  o = off(irva)
+                  while True:
+                      desc = struct.unpack_from("<5I", d, o)
+                      if desc[3] == 0:
+                          break
+                      imports.append(cstr(desc[3]))
+                      o += 20
+              print(f"{path}: DllCharacteristics={dllch:#06x} imports={imports}")
+              for name in imports:
+                  if DENY.match(name):
+                      print(f"::error file={path}::imports non-OS runtime DLL {name}")
+                      bad = True
+              if not dllch & GUARD_CF:
+                  print(f"::error file={path}::built without Control Flow Guard")
+                  bad = True
+              lc_rva, = struct.unpack_from("<I", d, dirs + 8 * 10)
+              dlf_off = 0x4E if magic == 0x20B else 0x36
+              dlf = struct.unpack_from("<H", d, off(lc_rva) + dlf_off)[0] if lc_rva else 0
+              if not dlf & 0x800:
+                  print(f"::error file={path}::DependentLoadFlags lacks LOAD_LIBRARY_SEARCH_SYSTEM32")
+                  bad = True
+          sys.exit(1 if bad else 0)
+          PY
 
       - name: Package
-        shell: bash
         run: |
-          version="${GITHUB_REF_NAME}"
-          name="rongta-${version}-${{ matrix.arch }}"
+          set -euo pipefail
+          # Tag builds are named after the tag; everything else (branches,
+          # pull requests whose ref name is "<N>/merge") after the commit.
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="${GITHUB_SHA:0:12}"
+          fi
+          version="${version//[^A-Za-z0-9._-]/_}"
+          name="rongta-${version}-${ARCH}"
           mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/rongta-tool.exe" "dist/${name}/"
-          cp "target/${{ matrix.target }}/release/rongta-gui.exe" "dist/${name}/"
-          cp "target/${{ matrix.target }}/release/rongta_mon.dll" "dist/${name}/"
-          cp "target/${{ matrix.target }}/release/rongta_ui.dll" "dist/${name}/"
+          for f in rongta-tool.exe rongta-gui.exe rongta_mon.dll rongta_ui.dll; do
+            cp "target/${TARGET}/release/${f}" "dist/${name}/"
+          done
           cp README.md "dist/${name}/"
-          (cd dist && zip -r "${name}.zip" "${name}")
+          (cd "dist/${name}" && sha256sum -- * > SHA256SUMS.txt)
+          (cd dist && zip -X -r "${name}.zip" "${name}")
           rm -rf "dist/${name}"
+          ls -la dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rongta-${{ matrix.arch }}
           path: dist/*.zip
           if-no-files-found: error
 
-  release:
-    name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+  # Optional Authenticode signing, for release tags only. The certificate
+  # lives in the protected `release-signing` environment (configure required
+  # reviewers there and store WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 -
+  # and, if the key is protected, WINDOWS_SIGNING_PFX_PASSWORD as environment
+  # secrets, not repository secrets). Without the secret the packages are
+  # passed on unsigned.
+  #
+  # This job never checks out or builds code, and it treats the packages as
+  # hostile: the build job ran every dependency's build script and proc
+  # macros, which could have put anything into them (a symlink to the key
+  # file or to /proc/self/environ would otherwise be packed into the
+  # published release). So:
+  # - each zip is read with Python's zipfile, never extracted by unzip; it
+  #   must hold exactly the expected files (no links, no other names, sizes
+  #   bounded), whose bytes are written to fresh regular files;
+  # - the secrets are only in the environment of the step that decodes them
+  #   into files; no later command (osslsigncode, Python) inherits them;
+  # - the output zips are written from the fixed file list, so nothing but
+  #   the signed binaries, README.md and a regenerated SHA256SUMS.txt ships.
+  sign:
+    name: Sign packages
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 20
+    environment: release-signing
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: rongta-*
-          path: dist
+          path: unsigned
           merge-multiple: true
 
-      - name: List release files
-        run: ls -la dist
+      - name: Check and unpack packages
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/pkg"
+          mkdir -m 700 "$RUNNER_TEMP/pkg"
+          python3 -I - unsigned "$RUNNER_TEMP/pkg" <<'PY'
+          import hashlib, os, re, stat, sys, zipfile
 
-      - uses: softprops/action-gh-release@v2
+          src, dst = sys.argv[1], sys.argv[2]
+          FILES = ["README.md", "rongta-gui.exe", "rongta-tool.exe",
+                   "rongta_mon.dll", "rongta_ui.dll", "SHA256SUMS.txt"]
+          ARCHES = {"x86", "x64", "arm64"}
+          MAX_SIZE = 64 << 20
+          version = re.sub(r"[^A-Za-z0-9._-]", "_", os.environ["GITHUB_REF_NAME"])
+
+          def fail(msg):
+              sys.exit(f"::error::{msg}")
+
+          seen = set()
+          for entry in sorted(os.scandir(src), key=lambda e: e.name):
+              if not entry.is_file(follow_symlinks=False):
+                  fail(f"unexpected artifact entry {entry.name!r}")
+              m = re.fullmatch(r"rongta-(.+)-(x86|x64|arm64)\.zip", entry.name)
+              if not m or m.group(1) != version:
+                  fail(f"unexpected package name {entry.name!r}")
+              name = entry.name[:-4]
+              seen.add(m.group(2))
+              with zipfile.ZipFile(entry.path) as z:
+                  members = {}
+                  for info in z.infolist():
+                      mode = info.external_attr >> 16
+                      kind = stat.S_IFMT(mode)
+                      if info.filename == f"{name}/":
+                          if kind not in (0, stat.S_IFDIR):
+                              fail(f"{entry.name}: {info.filename} is not a directory")
+                          continue
+                      base = info.filename[len(name) + 1:]
+                      if (not info.filename.startswith(f"{name}/") or base not in FILES
+                              or base in members):
+                          fail(f"{entry.name}: unexpected entry {info.filename!r}")
+                      if kind not in (0, stat.S_IFREG) or info.is_dir():
+                          fail(f"{entry.name}: {info.filename} is not a regular file")
+                      if info.file_size > MAX_SIZE:
+                          fail(f"{entry.name}: {info.filename} is too large")
+                      members[base] = info
+                  if set(members) != set(FILES):
+                      fail(f"{entry.name}: missing {sorted(set(FILES) - set(members))}")
+                  data = {}
+                  for base, info in members.items():
+                      with z.open(info) as f:
+                          data[base] = f.read(MAX_SIZE + 1)
+                      if len(data[base]) > MAX_SIZE:
+                          fail(f"{entry.name}: {info.filename} is too large")
+              # The build job's checksums must describe exactly these files.
+              listed = {}
+              for line in data.pop("SHA256SUMS.txt").decode("ascii").splitlines():
+                  digest, _, fname = line.partition("  ")
+                  listed[fname] = digest
+              actual = {k: hashlib.sha256(v).hexdigest() for k, v in data.items()}
+              if listed != actual:
+                  fail(f"{entry.name}: SHA256SUMS.txt does not match the files")
+              out = os.path.join(dst, name)
+              os.mkdir(out, 0o700)
+              for base, content in data.items():
+                  fd = os.open(os.path.join(out, base),
+                               os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                  with os.fdopen(fd, "wb") as f:
+                      f.write(content)
+              print(f"{entry.name}: ok")
+          if seen != ARCHES:
+              fail(f"expected packages for {sorted(ARCHES)}, got {sorted(seen)}")
+          PY
+
+      # The only step that sees the secrets: it decodes them into files and
+      # runs nothing else.
+      - name: Decode signing key
+        id: key
+        env:
+          SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGN_PFX_B64" ]]; then
+            echo "::notice::no signing certificate configured; the release is unsigned"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keydir="$RUNNER_TEMP/signing-key"
+          rm -rf "$keydir"
+          mkdir "$keydir"
+          printf '%s' "$SIGN_PFX_B64" | base64 -d > "$keydir/cert.pfx"
+          printf '%s' "$SIGN_PFX_PASSWORD" > "$keydir/pass"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Sign
+        if: steps.key.outputs.enabled == 'true'
+        env:
+          SIGN_TIMESTAMP_URL: ${{ vars.SIGNING_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y osslsigncode
+          keydir="$RUNNER_TEMP/signing-key"
+          for dir in "$RUNNER_TEMP"/pkg/*/; do
+            for f in rongta-tool.exe rongta-gui.exe rongta_mon.dll rongta_ui.dll; do
+              osslsigncode sign -pkcs12 "$keydir/cert.pfx" -readpass "$keydir/pass" \
+                -h sha256 -n "Rongta receipt printer driver" -ts "$SIGN_TIMESTAMP_URL" \
+                -in "${dir}${f}" -out "${dir}${f}.signed"
+              mv -f -- "${dir}${f}.signed" "${dir}${f}"
+            done
+          done
+
+      - name: Remove signing key
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/signing-key"
+
+      - name: Repack packages
+        run: |
+          set -euo pipefail
+          mkdir -p signed
+          python3 -I - "$RUNNER_TEMP/pkg" signed <<'PY'
+          import hashlib, os, stat, sys, zipfile
+
+          src, dst = sys.argv[1], sys.argv[2]
+          FILES = ["README.md", "rongta-gui.exe", "rongta-tool.exe",
+                   "rongta_mon.dll", "rongta_ui.dll"]
+          for name in sorted(os.listdir(src)):
+              sums = []
+              with zipfile.ZipFile(os.path.join(dst, f"{name}.zip"), "x",
+                                   zipfile.ZIP_DEFLATED) as z:
+                  for base in FILES:
+                      fd = os.open(os.path.join(src, name, base), os.O_RDONLY | os.O_NOFOLLOW)
+                      with os.fdopen(fd, "rb") as f:
+                          if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                              sys.exit(f"::error::{name}/{base} is not a regular file")
+                          content = f.read()
+                      sums.append(f"{hashlib.sha256(content).hexdigest()}  {base}\n")
+                      info = zipfile.ZipInfo(f"{name}/{base}")
+                      info.external_attr = (stat.S_IFREG | 0o644) << 16
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      z.writestr(info, content)
+                  info = zipfile.ZipInfo(f"{name}/SHA256SUMS.txt")
+                  info.external_attr = (stat.S_IFREG | 0o644) << 16
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  z.writestr(info, "".join(sums))
+              print(f"{name}.zip")
+          PY
+          ls -la signed
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          files: dist/*.zip
+          name: signed-packages
+          path: signed/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-packages
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- *.zip > SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+
+      # Build provenance (verify with `gh attestation verify <zip> -R OWNER/REPO`).
+      # Attestations are unavailable for private repositories on some plans,
+      # so a failure here does not block the release; SHA256SUMS.txt still
+      # ships.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        continue-on-error: true
+        with:
+          subject-path: dist/*.zip
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

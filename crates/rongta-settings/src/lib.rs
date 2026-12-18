@@ -100,7 +100,26 @@ pub enum Kind {
         unit: &'static str,
     },
     /// Free text (network names, keys, ...).
-    Text { max_len: usize, secret: bool },
+    ///
+    /// `max_len` is in UTF-8 bytes. Secret values are never written to the
+    /// registry (see [`PrinterSettings::port_values`]).
+    Text {
+        max_len: usize,
+        secret: bool,
+        format: TextFormat,
+    },
+}
+
+/// Accepted content of a [`Kind::Text`] setting. Control characters
+/// (including NUL) are rejected for every format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFormat {
+    /// Any text without control characters.
+    Free,
+    /// A dotted-quad IPv4 address.
+    Ipv4,
+    /// Printable ASCII (0x20..=0x7E) only, e.g. WPA passphrases.
+    PrintableAscii,
 }
 
 /// Where a setting is exposed to Windows.
@@ -117,7 +136,9 @@ pub enum Gpd {
 /// How a setting reaches the printer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Apply {
-    /// Encoded as ESC/POS by [`PrinterSettings::to_escpos`].
+    /// Has an ESC/POS encoding. Mode settings are sent by
+    /// [`PrinterSettings::to_escpos`]; one-shot physical actions
+    /// ([`SettingDef::action`]) only by [`PrinterSettings::action_escpos`].
     EscPos,
     /// Part of a command that needs more than one setting (handled together).
     Composite,
@@ -183,6 +204,20 @@ pub struct SettingDef {
     pub apply: Apply,
     /// GPD feature name; required when `gpd != Hidden`.
     pub gpd_feature: &'static str,
+    /// The command is a one-shot physical action (cut, feed, beep, drawer
+    /// kick) rather than a printer mode. Actions are never part of
+    /// [`PrinterSettings::to_escpos`] or [`PrinterSettings::gpd_features`]
+    /// (which Unidrv sends at `DOC_SETUP`); they are only emitted by
+    /// [`PrinterSettings::action_escpos`] and
+    /// [`PrinterSettings::action_gpd_features`].
+    pub action: bool,
+}
+
+impl SettingDef {
+    /// True for secret text settings (Wi-Fi key, ...).
+    pub fn is_secret(&self) -> bool {
+        matches!(self.kind, Kind::Text { secret: true, .. })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +450,14 @@ const PRINT_MODE_CHOICES: &[Choice] = &[
 macro_rules! def {
     ($id:literal, $section:ident, $label:literal, $help:literal, $kind:expr, $default:literal,
      $gpd:ident, $apply:ident, $feature:literal) => {
+        def!(@build $id, $section, $label, $help, $kind, $default, $gpd, $apply, $feature, false)
+    };
+    ($id:literal, $section:ident, $label:literal, $help:literal, $kind:expr, $default:literal,
+     $gpd:ident, $apply:ident, $feature:literal, action) => {
+        def!(@build $id, $section, $label, $help, $kind, $default, $gpd, $apply, $feature, true)
+    };
+    (@build $id:literal, $section:ident, $label:literal, $help:literal, $kind:expr,
+     $default:literal, $gpd:ident, $apply:ident, $feature:literal, $action:literal) => {
         SettingDef {
             id: $id,
             section: Section::$section,
@@ -425,6 +468,7 @@ macro_rules! def {
             gpd: Gpd::$gpd,
             apply: Apply::$apply,
             gpd_feature: $feature,
+            action: $action,
         }
     };
 }
@@ -528,7 +572,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "3",
         DocumentProperty,
         EscPos,
-        "FeedLines"
+        "FeedLines",
+        action
     ),
     def!(
         "paper_save",
@@ -572,7 +617,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "1",
         DocumentProperty,
         EscPos,
-        "CutMode"
+        "CutMode",
+        action
     ),
     def!(
         "auto_cut",
@@ -595,7 +641,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "0",
         DocumentProperty,
         EscPos,
-        "Buzzer"
+        "Buzzer",
+        action
     ),
     def!(
         "drawer_kick",
@@ -606,7 +653,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "off",
         PrinterProperty,
         EscPos,
-        "CashDrawer"
+        "CashDrawer",
+        action
     ),
     def!(
         "panel_buttons",
@@ -857,7 +905,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "Static IPv4 address.",
         Kind::Text {
             max_len: 15,
-            secret: false
+            secret: false,
+            format: TextFormat::Ipv4
         },
         "192.168.1.100",
         Hidden,
@@ -871,7 +920,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "Static IPv4 subnet mask.",
         Kind::Text {
             max_len: 15,
-            secret: false
+            secret: false,
+            format: TextFormat::Ipv4
         },
         "255.255.255.0",
         Hidden,
@@ -885,7 +935,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "Static IPv4 gateway.",
         Kind::Text {
             max_len: 15,
-            secret: false
+            secret: false,
+            format: TextFormat::Ipv4
         },
         "192.168.1.1",
         Hidden,
@@ -926,7 +977,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "Network name.",
         Kind::Text {
             max_len: 32,
-            secret: false
+            secret: false,
+            format: TextFormat::Free
         },
         "",
         Hidden,
@@ -940,7 +992,8 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "WPA/WEP key.",
         Kind::Text {
             max_len: 64,
-            secret: true
+            secret: true,
+            format: TextFormat::PrintableAscii
         },
         "",
         Hidden,
@@ -969,6 +1022,18 @@ pub const SETTING_DEFS: &[SettingDef] = &[
 /// Look up a setting definition by id.
 pub fn def(id: &str) -> Option<&'static SettingDef> {
     SETTING_DEFS.iter().find(|d| d.id == id)
+}
+
+/// True when `id` names a secret setting. Secret values are excluded from
+/// [`PrinterSettings::port_values`] and must never be persisted to the
+/// registry or logged.
+pub fn is_secret(id: &str) -> bool {
+    def(id).is_some_and(SettingDef::is_secret)
+}
+
+/// True when `id` names a one-shot action setting (see [`SettingDef::action`]).
+pub fn is_action(id: &str) -> bool {
+    def(id).is_some_and(|d| d.action)
 }
 
 /// All definitions of one section, in table order.
@@ -1029,9 +1094,12 @@ impl PrinterSettings {
     }
 
     /// Set a value after checking it against the definition.
+    ///
+    /// The value is stored in the canonical type of the setting (toggles as
+    /// [`SettingValue::Bool`], numbers and enums as [`SettingValue::Number`]).
     pub fn set(&mut self, id: &str, value: SettingValue) -> Result<(), String> {
         let def = def(id).ok_or_else(|| format!("unknown setting {id}"))?;
-        validate(def, &value)?;
+        let value = validate(def, value)?;
         self.values.insert(def.id, value);
         Ok(())
     }
@@ -1095,10 +1163,25 @@ impl PrinterSettings {
     // -- Windows driver -------------------------------------------------
 
     /// GPD features generated from this configuration.
+    ///
+    /// Unidrv sends the selected option's command at `DOC_SETUP`, so only
+    /// mode settings are included; action settings (cut, feed, buzzer, drawer
+    /// kick) are available from [`PrinterSettings::action_gpd_features`].
     pub fn gpd_features(&self) -> Vec<GpdFeature> {
+        self.collect_gpd_features(false)
+    }
+
+    /// GPD features for the action settings. Their commands must be placed at
+    /// the end of a document or job (for example `DOC_FINISH`), never at
+    /// `DOC_SETUP`.
+    pub fn action_gpd_features(&self) -> Vec<GpdFeature> {
+        self.collect_gpd_features(true)
+    }
+
+    fn collect_gpd_features(&self, actions: bool) -> Vec<GpdFeature> {
         let mut out = Vec::new();
         for def in SETTING_DEFS {
-            if def.gpd == Gpd::Hidden || def.apply != Apply::EscPos {
+            if def.gpd == Gpd::Hidden || def.apply != Apply::EscPos || def.action != actions {
                 continue;
             }
             let Some(selected) = self.get(def.id).and_then(SettingValue::as_u32) else {
@@ -1129,23 +1212,30 @@ impl PrinterSettings {
     }
 
     /// Per-port settings written to the port monitor's registry key.
+    ///
+    /// Secret settings (see [`is_secret`]) are excluded: neither the spooler
+    /// nor the port monitor needs them, and the key is readable by users.
     pub fn port_values(&self) -> Vec<(&'static str, SettingValue)> {
         SETTING_DEFS
             .iter()
+            .filter(|d| !d.is_secret())
             .filter_map(|d| self.get(d.id).map(|v| (d.id, v.clone())))
             .collect()
     }
 
     // -- ESC/POS --------------------------------------------------------
 
-    /// Build the command stream that applies these settings.
+    /// Build the command stream that applies the printer *mode* settings.
+    ///
+    /// One-shot actions (feed, cut, buzzer, drawer kick) are never part of
+    /// this stream, so applying settings does not move paper or open the
+    /// drawer; use [`PrinterSettings::action_escpos`] for those.
     pub fn to_escpos(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        // Start from a known state, but do not reset paper width and cut mode
-        // afterwards in an unexpected order: the table order is intentional.
+        // Start from a known state; the table order is intentional.
         out.extend_from_slice(&[rongta_escpos::ESC, b'@']);
         for def in SETTING_DEFS {
-            if def.apply != Apply::EscPos {
+            if def.apply != Apply::EscPos || def.action {
                 continue;
             }
             let Some(value) = self.get(def.id).and_then(SettingValue::as_u32) else {
@@ -1158,6 +1248,30 @@ impl PrinterSettings {
         out
     }
 
+    /// End-of-job action sequence for these settings: feed `feed_lines`,
+    /// cut with `cut_mode` when `auto_cut` is on, kick the drawer when
+    /// `drawer_kick` is on, then beep as configured by `buzzer`.
+    ///
+    /// This physically moves paper; callers send it explicitly at the end
+    /// of a job, never as part of applying settings.
+    pub fn action_escpos(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut push = |id: &str| {
+            if let Some(cmd) = escpos_command(id, self.get_u32(id), self) {
+                out.extend_from_slice(&cmd);
+            }
+        };
+        if self.get_u32("feed_lines") > 0 {
+            push("feed_lines");
+        }
+        if self.get_bool("auto_cut") {
+            push("cut_mode");
+        }
+        push("drawer_kick");
+        push("buzzer");
+        out
+    }
+
     /// Settings that are stored but cannot be sent as plain ESC/POS.
     pub fn stored_only(&self) -> Vec<&'static str> {
         SETTING_DEFS
@@ -1167,33 +1281,51 @@ impl PrinterSettings {
             .collect()
     }
 
+    /// Serialize as INI, including secret values (for the user's own files).
     pub fn to_ini(&self) -> String {
         ini::encode(self)
     }
 
+    /// Serialize as INI without secret values (for files that are shared or
+    /// stored where other users can read them).
+    pub fn to_ini_without_secrets(&self) -> String {
+        ini::encode_without_secrets(self)
+    }
+
+    /// Parse an INI file strictly (see [`ini::decode`]).
     pub fn from_ini(text: &str) -> Result<Self, String> {
         ini::decode(text)
+    }
+
+    /// Parse an INI file, skipping values that cannot be used; returns one
+    /// message per skipped line (see [`ini::decode_lenient`]).
+    pub fn from_ini_lenient(text: &str) -> (Self, Vec<String>) {
+        ini::decode_lenient(text)
     }
 }
 
 /// Parse a user supplied value for a setting.
 ///
 /// Enumerated settings accept either the numeric value or the option label
-/// (case-insensitive); toggles accept on/off/true/false/1/0.
+/// (case-insensitive); toggles accept on/off/true/false/yes/no/1/0. Numeric
+/// input is trimmed; text is taken verbatim (leading and trailing spaces are
+/// significant in SSIDs and keys).
 pub fn parse_value(id: &str, text: &str) -> Result<SettingValue, String> {
     let def = def(id).ok_or_else(|| format!("unknown setting {id}"))?;
-    let text = text.trim();
     let value = match def.kind {
-        Kind::Toggle => match text.to_ascii_lowercase().as_str() {
+        Kind::Text { .. } => SettingValue::Text(text.to_string()),
+        Kind::Toggle => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "true" | "yes" | "1" => SettingValue::Bool(true),
             "off" | "false" | "no" | "0" => SettingValue::Bool(false),
             _ => return Err(format!("{id} expects on/off")),
         },
-        Kind::Text { .. } => SettingValue::Text(text.to_string()),
-        Kind::Number { .. } => {
-            SettingValue::Number(text.parse().map_err(|_| format!("{id} expects a number"))?)
-        }
+        Kind::Number { .. } => SettingValue::Number(
+            text.trim()
+                .parse()
+                .map_err(|_| format!("{id} expects a number"))?,
+        ),
         Kind::Enum(choices) => {
+            let text = text.trim();
             if let Ok(n) = text.parse::<u32>() {
                 SettingValue::Number(n)
             } else if let Some(choice) = choices.iter().find(|c| c.label.eq_ignore_ascii_case(text))
@@ -1204,47 +1336,72 @@ pub fn parse_value(id: &str, text: &str) -> Result<SettingValue, String> {
             }
         }
     };
-    validate(def, &value)?;
-    Ok(value)
+    validate(def, value)
 }
 
-fn validate(def: &SettingDef, value: &SettingValue) -> Result<(), String> {
+/// Check `value` against `def` and return it in the canonical type.
+fn validate(def: &SettingDef, value: SettingValue) -> Result<SettingValue, String> {
     match def.kind {
         Kind::Toggle => match value {
-            SettingValue::Bool(_) => Ok(()),
-            SettingValue::Number(n) if *n <= 1 => Ok(()),
+            SettingValue::Bool(b) => Ok(SettingValue::Bool(b)),
+            SettingValue::Number(n) if n <= 1 => Ok(SettingValue::Bool(n == 1)),
             _ => Err(format!("{} expects on/off", def.id)),
         },
         Kind::Enum(choices) => {
-            let v = value
-                .as_u32()
-                .ok_or_else(|| format!("{} expects a number", def.id))?;
+            let v = match value {
+                SettingValue::Number(n) => n,
+                _ => return Err(format!("{} expects a number", def.id)),
+            };
             if choices.iter().any(|c| c.value == v) {
-                Ok(())
+                Ok(SettingValue::Number(v))
             } else {
                 Err(format!("{} has no option {v}", def.id))
             }
         }
         Kind::Number { min, max, .. } => {
-            let v = value
-                .as_u32()
-                .ok_or_else(|| format!("{} expects a number", def.id))?;
-            if v >= min && v <= max {
-                Ok(())
+            let v = match value {
+                SettingValue::Number(n) => n,
+                _ => return Err(format!("{} expects a number", def.id)),
+            };
+            if (min..=max).contains(&v) {
+                Ok(SettingValue::Number(v))
             } else {
                 Err(format!("{} must be between {min} and {max}", def.id))
             }
         }
-        Kind::Text { max_len, .. } => {
-            let s = value
-                .as_str()
-                .ok_or_else(|| format!("{} expects text", def.id))?;
-            if s.chars().count() <= max_len {
+        Kind::Text {
+            max_len, format, ..
+        } => {
+            let s = match value {
+                SettingValue::Text(s) => s,
+                _ => return Err(format!("{} expects text", def.id)),
+            };
+            validate_text(def.id, &s, max_len, format)?;
+            Ok(SettingValue::Text(s))
+        }
+    }
+}
+
+fn validate_text(id: &str, s: &str, max_len: usize, format: TextFormat) -> Result<(), String> {
+    if s.len() > max_len {
+        return Err(format!("{id} is limited to {max_len} bytes"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("{id} must not contain control characters"));
+    }
+    match format {
+        TextFormat::Free => Ok(()),
+        TextFormat::PrintableAscii => {
+            if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
                 Ok(())
             } else {
-                Err(format!("{} is limited to {max_len} characters", def.id))
+                Err(format!("{id} accepts printable ASCII characters only"))
             }
         }
+        TextFormat::Ipv4 => s
+            .parse::<std::net::Ipv4Addr>()
+            .map(|_| ())
+            .map_err(|_| format!("{id} must be an IPv4 address such as 192.168.1.100")),
     }
 }
 
@@ -1255,10 +1412,10 @@ pub fn option_values(def: &SettingDef) -> Vec<u32> {
         Kind::Toggle => vec![0, 1],
         Kind::Number { min, max, step, .. } => {
             let mut values = Vec::new();
-            let mut v = min;
-            while v <= max {
-                values.push(v);
-                v += step.max(1);
+            let mut v = Some(min);
+            while let Some(current) = v.filter(|v| *v <= max) {
+                values.push(current);
+                v = current.checked_add(step.max(1));
             }
             values
         }
@@ -1299,7 +1456,12 @@ pub fn option_label(def: &SettingDef, value: u32) -> String {
 ///
 /// `current` supplies the other settings for commands that carry more than
 /// one value.
+///
+/// Returns `None` for unknown settings, settings without a command and values
+/// that the setting's definition does not allow.
 pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option<Vec<u8>> {
+    let def = def(id)?;
+    validate(def, SettingValue::Number(value)).ok()?;
     let mut out = Vec::new();
     match id {
         "density" => out.extend_from_slice(&[0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, value as u8]),
@@ -1325,10 +1487,11 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
         "left_margin" => {
             out.extend_from_slice(&[0x1D, 0x4C, (value & 0xFF) as u8, (value >> 8) as u8])
         }
-        "cut_mode" => out.extend_from_slice(&[0x1D, 0x56, value as u8]),
+        "cut_mode" => out.extend_from_slice(&[0x1D, 0x56, u8::from(value != 0)]),
         "buzzer" => {
+            // 0 = off: no command at all rather than "beep 0 times".
             let (times, duration) = match value {
-                0 => (0, 0),
+                0 => return Some(out),
                 1 => (1, 50),
                 _ => (3, 120),
             };
@@ -1343,9 +1506,6 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
         "alignment" => out.extend_from_slice(&[0x1B, 0x61, value as u8]),
         "inverse" => out.extend_from_slice(&[0x1D, 0x42, u8::from(value != 0)]),
         "line_spacing" => out.extend_from_slice(&[0x1B, 0x33, value as u8]),
-        // Composite settings are emitted once with the current value of both
-        // fields; they do not have an independent command.
-        "buzzer_times" | "buzzer_duration" => return None,
         _ => return None,
     }
     let _ = current;
@@ -1384,7 +1544,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for def in SETTING_DEFS {
             assert!(seen.insert(def.id), "duplicate setting {}", def.id);
-            validate(def, &default_value(def)).unwrap_or_else(|e| panic!("{e}"));
+            validate(def, default_value(def)).unwrap_or_else(|e| panic!("{e}"));
             if def.gpd != Gpd::Hidden {
                 assert!(
                     !def.gpd_feature.is_empty(),
@@ -1425,15 +1585,151 @@ mod tests {
     fn gpd_features_cover_every_printable_setting() {
         let settings = PrinterSettings::default();
         let features = settings.gpd_features();
+        let actions = settings.action_gpd_features();
         for def in SETTING_DEFS {
             if def.apply == Apply::EscPos && def.gpd != Gpd::Hidden {
+                let (wanted, other) = if def.action {
+                    (&actions, &features)
+                } else {
+                    (&features, &actions)
+                };
                 assert!(
-                    features.iter().any(|f| f.name == def.gpd_feature),
+                    wanted.iter().any(|f| f.name == def.gpd_feature),
                     "missing GPD feature for {}",
+                    def.id
+                );
+                assert!(
+                    !other.iter().any(|f| f.name == def.gpd_feature),
+                    "{} listed in the wrong GPD feature set",
                     def.id
                 );
             }
         }
+    }
+
+    /// Byte sequences of the one-shot action commands.
+    fn contains_action_command(bytes: &[u8]) -> bool {
+        bytes.windows(2).any(|w| {
+            w == [0x1B, 0x64] // ESC d (feed)
+                || w == [0x1D, 0x56] // GS V (cut)
+                || w == [0x1B, 0x42] // ESC B (buzzer)
+                || w == [0x1B, 0x70] // ESC p (drawer)
+        })
+    }
+
+    #[test]
+    fn doc_setup_features_and_apply_stream_contain_no_actions() {
+        let mut settings = PrinterSettings::default();
+        settings.set_bool("drawer_kick", true).unwrap();
+        settings.set_u32("buzzer", 2).unwrap();
+        settings.set_u32("feed_lines", 5).unwrap();
+        for feature in settings.gpd_features() {
+            for option in &feature.options {
+                assert!(
+                    !contains_action_command(&option.command),
+                    "{} sends an action at DOC_SETUP",
+                    feature.name
+                );
+            }
+        }
+        assert!(!contains_action_command(&settings.to_escpos()));
+        for id in ["cut_mode", "feed_lines", "buzzer", "drawer_kick"] {
+            assert!(is_action(id), "{id}");
+        }
+        assert!(!is_action("density"));
+    }
+
+    #[test]
+    fn action_stream_follows_settings() {
+        let mut settings = PrinterSettings::default();
+        // defaults: feed 3, partial cut, auto cut on, no drawer, no buzzer
+        assert_eq!(settings.action_escpos(), vec![0x1B, 0x64, 3, 0x1D, 0x56, 1]);
+        settings.set_bool("auto_cut", false).unwrap();
+        settings.set_u32("feed_lines", 0).unwrap();
+        assert!(settings.action_escpos().is_empty());
+        settings.set_bool("drawer_kick", true).unwrap();
+        settings.set_u32("buzzer", 1).unwrap();
+        assert_eq!(
+            settings.action_escpos(),
+            vec![0x1B, 0x70, 0x00, 0x19, 0xFF, 0x1B, 0x42, 1, 50]
+        );
+    }
+
+    #[test]
+    fn secrets_are_not_port_values() {
+        let mut settings = PrinterSettings::default();
+        settings.set_text("wifi_key", "hunter22").unwrap();
+        assert!(is_secret("wifi_key"));
+        assert!(!is_secret("wifi_ssid"));
+        assert!(!is_secret("no_such_setting"));
+        let values = settings.port_values();
+        assert!(values.iter().all(|(id, _)| !is_secret(id)));
+        assert!(values.iter().any(|(id, _)| *id == "wifi_ssid"));
+        assert!(!settings.to_ini_without_secrets().contains("hunter22"));
+        assert!(settings.to_ini().contains("wifi_key=hunter22"));
+    }
+
+    #[test]
+    fn text_settings_are_validated() {
+        let mut s = PrinterSettings::default();
+        assert!(s.set_text("network_ip", "abc").is_err());
+        assert!(s.set_text("network_ip", "1.2.3.4\0junk").is_err());
+        assert!(s.set_text("network_ip", "1.2.3.256").is_err());
+        assert!(s.set_text("network_ip", "").is_err());
+        s.set_text("network_ip", "10.0.0.7").unwrap();
+        s.set_text("network_mask", "255.255.0.0").unwrap();
+        assert!(s.set_text("wifi_ssid", "shop\nfloor").is_err());
+        assert!(s.set_text("wifi_ssid", "caf\u{e9}").is_ok());
+        // 32-byte limit is in bytes, not characters
+        assert!(s.set_text("wifi_ssid", "\u{e9}".repeat(17)).is_err());
+        assert!(s.set_text("wifi_key", "p\u{e4}ss word").is_err());
+        assert!(s.set_text("wifi_key", " pass word ").is_ok());
+        assert!(s.set_text("wifi_key", "\u{7f}").is_err());
+    }
+
+    #[test]
+    fn values_are_stored_canonically() {
+        let mut s = PrinterSettings::default();
+        s.set("inverse", SettingValue::Number(1)).unwrap();
+        assert_eq!(s.get("inverse"), Some(&SettingValue::Bool(true)));
+        assert!(s.set("density", SettingValue::Bool(true)).is_err());
+        assert_eq!(PrinterSettings::from_ini(&s.to_ini()).unwrap(), s);
+    }
+
+    #[test]
+    fn escpos_command_rejects_out_of_range_values() {
+        let s = PrinterSettings::default();
+        assert!(escpos_command("feed_lines", 300, &s).is_none());
+        assert!(escpos_command("density", 16, &s).is_none());
+        assert!(escpos_command("unknown", 0, &s).is_none());
+        assert_eq!(escpos_command("buzzer", 0, &s), Some(Vec::new()));
+    }
+
+    #[test]
+    fn option_values_do_not_overflow() {
+        let d = SettingDef {
+            kind: Kind::Number {
+                min: u32::MAX - 2,
+                max: u32::MAX,
+                step: 2,
+                unit: "",
+            },
+            ..*def("density").unwrap()
+        };
+        assert_eq!(option_values(&d), vec![u32::MAX - 2, u32::MAX]);
+    }
+
+    #[test]
+    fn parse_value_keeps_text_verbatim() {
+        assert_eq!(
+            parse_value("wifi_ssid", " my shop ").unwrap(),
+            SettingValue::Text(" my shop ".into())
+        );
+        assert_eq!(
+            parse_value("density", " 4 ").unwrap(),
+            SettingValue::Number(4)
+        );
+        assert!(parse_value("inverse", "enable").is_err());
     }
 
     #[test]

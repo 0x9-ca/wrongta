@@ -12,12 +12,7 @@ rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-app = { path = "../rongta-app" }
 rongta-driver = { path = "../rongta-driver" }
+# Registry layout and setting validation shared with the port monitor; the
+# registry module itself is Windows-only.
+rongta-monreg = { path = "../rongta-monreg" }
 clap = { version = "4", features = ["derive"] }
-
-[target.'cfg(windows)'.dependencies]
-rongta-mon = { path = "../rongta-mon" }
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Printing",
-    "Win32_System_SystemInformation",
-] }

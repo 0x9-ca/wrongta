@@ -1,0 +1,664 @@
+//! File-system helpers for the elevated installer.
+//!
+//! Every directory the installer writes to is either a system directory
+//! (`System32`) or a directory below `%ProgramFiles%` that this module
+//! creates (or re-secures) with an explicit, protected DACL:
+//!
+//! * `SYSTEM` and `Administrators`: full control,
+//! * `Users` and `ALL APPLICATION PACKAGES`: read and execute only.
+//!
+//! An existing directory is only reused when it is not a reparse point and is
+//! owned by `Administrators`, `SYSTEM`, `TrustedInstaller` or the installing
+//! (elevated) user; its owner and DACL are then reset. Files are never
+//! written in place: a new copy is written next to the target (so it
+//! inherits the directory's DACL), given the `Administrators` owner and
+//! renamed over it.
+//!
+//! The owner is always set to `Administrators` explicitly instead of taking
+//! the token's default owner: with the "Default owner for objects created by
+//! members of the Administrators group = Object creator" policy, that would
+//! be the installing user, whose implicit owner rights (`WRITE_DAC`) make the
+//! folder untrusted. The OEM UI (`rongta-ui`) refuses to launch the GUI from
+//! a folder or exe not owned by `SYSTEM`, `Administrators` or
+//! `TrustedInstaller`. A target that is in use (a loaded
+//! DLL or a running exe) is first renamed aside and scheduled for deletion
+//! at the next reboot.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Read};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION,
+    ERROR_USER_MAPPED_FILE, HANDLE, HLOCAL,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    EqualSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
+    IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+use crate::arch::{check_pe_machine, Machine};
+
+/// Owner and DACL of installer-owned directories (see the module
+/// documentation). `0x1200a9` is `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`.
+const INSTALL_DIR_SDDL: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AC)";
+
+/// SID of the `NT SERVICE\TrustedInstaller` account.
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+/// NUL-terminated UTF-16 form of a path.
+pub(crate) fn path_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn last_os_error() -> io::Error {
+    io::Error::last_os_error()
+}
+
+/// `%ProgramFiles%`, resolved through the shell's known-folder database
+/// (never from environment variables, which the caller controls).
+pub(crate) fn program_files_dir() -> Result<PathBuf, String> {
+    let mut raw: *mut u16 = null_mut();
+    // SAFETY: valid GUID pointer and out pointer; a null token means the
+    // current user. On success `raw` is a NUL-terminated string allocated
+    // with CoTaskMemAlloc, freed below on every path.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_ProgramFiles,
+            KF_FLAG_DEFAULT as u32,
+            null_mut(),
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        if !raw.is_null() {
+            // SAFETY: allocated by SHGetKnownFolderPath.
+            unsafe { CoTaskMemFree(raw as *const _) };
+        }
+        return Err(format!(
+            "cannot locate the Program Files folder (HRESULT 0x{:08X})",
+            hr as u32
+        ));
+    }
+    // SAFETY: `raw` is a valid NUL-terminated UTF-16 string.
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len))
+    };
+    // SAFETY: allocated by SHGetKnownFolderPath and not used afterwards.
+    unsafe { CoTaskMemFree(raw as *const _) };
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(format!(
+            "the Program Files folder {} is not an absolute path",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Memory returned by an API that must be released with `LocalFree`.
+struct LocalBox(HLOCAL);
+
+impl Drop for LocalBox {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the pointer was allocated with LocalAlloc by the API
+            // that returned it and is freed exactly once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+/// The security descriptor for installer-owned directories.
+fn install_dir_security() -> io::Result<LocalBox> {
+    let sddl = wide(INSTALL_DIR_SDDL);
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: NUL-terminated SDDL and a valid out pointer; the descriptor
+    // is owned by the returned LocalBox.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error());
+    }
+    Ok(LocalBox(sd))
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Fail when `path` is a reparse point (symbolic link, junction, mount
+/// point, ...). `NotFound` is passed through.
+fn refuse_reparse_point(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_point(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a reparse point (link or junction)", path.display()),
+        ));
+    }
+    Ok(meta)
+}
+
+/// Owner check for a directory that already exists.
+fn owner_is_trusted(path: &Path) -> io::Result<bool> {
+    let name = path_wide(path);
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: NUL-terminated path, valid out pointers; `owner` points into
+    // `sd`, which is freed by the LocalBox after the last use of `owner`.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _sd = LocalBox(sd);
+    if owner.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: `owner` is a valid SID inside `sd`.
+    unsafe {
+        if IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+        {
+            return Ok(true);
+        }
+        let ti_text = wide(TRUSTED_INSTALLER_SID);
+        let mut ti: PSID = null_mut();
+        if ConvertStringSidToSidW(ti_text.as_ptr(), &mut ti) != 0 {
+            let _ti = LocalBox(ti);
+            if EqualSid(owner, ti) != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(current_user_sid_equals(owner).unwrap_or(false))
+}
+
+/// True when `sid` is the user of the current process token (the elevated
+/// administrator running the installer).
+fn current_user_sid_equals(sid: PSID) -> io::Result<bool> {
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: handle opened by OpenProcessToken, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let mut handle: HANDLE = null_mut();
+    // SAFETY: pseudo handle of the current process and a valid out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+        return Err(last_os_error());
+    }
+    let token = Token(handle);
+    // 8-byte aligned buffer for TOKEN_USER and the SID that follows it.
+    let mut buf = vec![0u64; 64];
+    let mut needed = 0u32;
+    // SAFETY: the buffer is writable for the given size; the result is a
+    // TOKEN_USER whose SID pointer points into the buffer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error());
+    }
+    // SAFETY: GetTokenInformation(TokenUser) succeeded, so the buffer
+    // starts with an initialized, suitably aligned TOKEN_USER.
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    // SAFETY: both SIDs are valid for the duration of the call.
+    Ok(unsafe { EqualSid(user.User.Sid, sid) } != 0)
+}
+
+/// The owner SID (`Administrators`) inside the installer security
+/// descriptor. The pointer is valid while `security` is alive.
+fn installer_owner(security: &LocalBox) -> io::Result<PSID> {
+    let mut owner: PSID = null_mut();
+    let mut defaulted = 0;
+    // SAFETY: valid security descriptor from install_dir_security; `owner`
+    // points into it.
+    let ok = unsafe { GetSecurityDescriptorOwner(security.0, &mut owner, &mut defaulted) };
+    if ok == 0 {
+        return Err(last_os_error());
+    }
+    if owner.is_null() {
+        return Err(io::Error::other(
+            "the installer security descriptor has no owner",
+        ));
+    }
+    Ok(owner)
+}
+
+/// Make `Administrators` the owner of `path` (a file or directory).
+///
+/// The installer runs elevated (or as SYSTEM), whose token carries the
+/// `Administrators` group with `SE_GROUP_OWNER`, so this needs no privilege.
+pub(crate) fn set_owner_administrators(path: &Path) -> io::Result<()> {
+    let security = install_dir_security()?;
+    let owner = installer_owner(&security)?;
+    let name = path_wide(path);
+    // SAFETY: NUL-terminated path and a valid SID that lives in `security`
+    // for the duration of the call.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            owner,
+            null_mut(),
+            null(),
+            null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+/// Apply the installer owner and DACL (protected, so nothing is inherited
+/// from the parent) to an existing directory; the DACL propagates to
+/// everything below it.
+fn reset_security(path: &Path, security: &LocalBox) -> io::Result<()> {
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: valid security descriptor from install_dir_security; `dacl`
+    // points into it and is only used while `security` is alive.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(security.0, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        return Err(io::Error::other(
+            "the installer security descriptor has no DACL",
+        ));
+    }
+    let owner = installer_owner(security)?;
+    let name = path_wide(path);
+    // SAFETY: NUL-terminated path; the owner SID and the DACL live in
+    // `security` for the duration of the call.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner,
+            null_mut(),
+            dacl,
+            null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+/// Create `path` with the installer DACL. Fails with `AlreadyExists` when
+/// something already exists at `path`.
+pub(crate) fn create_secure_dir(path: &Path) -> io::Result<()> {
+    let security = install_dir_security()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0,
+        bInheritHandle: 0,
+    };
+    let name = path_wide(path);
+    // SAFETY: NUL-terminated path and valid security attributes.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+        return Err(last_os_error());
+    }
+    Ok(())
+}
+
+/// Create `path` with the installer DACL, or verify and re-secure it when it
+/// already exists. The parent directory must already be trusted.
+pub(crate) fn ensure_secure_dir(path: &Path) -> Result<(), String> {
+    match create_secure_dir(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+    }
+    let meta = refuse_reparse_point(path)
+        .map_err(|e| format!("refusing to use {}: {e}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "refusing to use {}: it exists and is not a directory",
+            path.display()
+        ));
+    }
+    match owner_is_trusted(path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "refusing to use {}: it is not owned by Administrators or SYSTEM; \
+                 remove it and run the installer again",
+                path.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot read the owner of {}: {e}", path.display())),
+    }
+    let security =
+        install_dir_security().map_err(|e| format!("cannot build the folder DACL: {e}"))?;
+    reset_security(path, &security).map_err(|e| format!("cannot secure {}: {e}", path.display()))
+}
+
+/// A name that is unique for this process and moment, used for temporary
+/// and set-aside files: `<pid>-<nanoseconds>`.
+pub(crate) fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// Outcome of [`install_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileUpdate {
+    /// The target did not exist and was created.
+    Created,
+    /// The target was replaced.
+    Replaced,
+    /// The target already had identical contents; nothing was written.
+    Unchanged,
+    /// The source is the target itself (running from the install folder).
+    SameFile,
+    /// The target was in use. It was renamed to `aside` and the new file put
+    /// in its place; whatever has the old file loaded keeps using it until
+    /// it restarts. `delete_scheduled` tells whether the old copy will be
+    /// deleted at the next reboot.
+    ReplacedInUse {
+        aside: PathBuf,
+        delete_scheduled: bool,
+    },
+}
+
+impl FileUpdate {
+    /// True when the target's contents changed.
+    pub(crate) fn changed(&self) -> bool {
+        matches!(
+            self,
+            FileUpdate::Created | FileUpdate::Replaced | FileUpdate::ReplacedInUse { .. }
+        )
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        _ => false,
+    }
+}
+
+fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut ba = vec![0u8; 64 * 1024];
+    let mut bb = vec![0u8; 64 * 1024];
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn move_file(from: &Path, to: Option<&Path>, flags: u32) -> io::Result<()> {
+    let from_w = path_wide(from);
+    let to_w = to.map(path_wide);
+    // SAFETY: NUL-terminated paths; a null target is only used with
+    // MOVEFILE_DELAY_UNTIL_REBOOT (delete at reboot).
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ref().map_or(null(), |w| w.as_ptr()),
+            flags,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: trivially safe.
+        Err(io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_in_use_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error().map(|c| c as u32),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_USER_MAPPED_FILE)
+    )
+}
+
+/// Check that `path` is a PE image for `machine`.
+pub(crate) fn check_binary(path: &Path, machine: Machine) -> Result<(), String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    check_pe_machine(&mut file, machine)
+        .map_err(|e| format!("{} cannot be installed: {e}", path.display()))
+}
+
+/// Install `source` as `dir\name`.
+///
+/// `dir` must be trusted (a system directory or one secured with
+/// [`ensure_secure_dir`]). When `machine` is given, `source` must be a PE
+/// image for that architecture.
+pub(crate) fn install_file(
+    source: &Path,
+    dir: &Path,
+    name: &str,
+    machine: Option<Machine>,
+) -> Result<FileUpdate, String> {
+    let meta =
+        fs::metadata(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", source.display()));
+    }
+    if let Some(machine) = machine {
+        check_binary(source, machine)?;
+    }
+    let target = dir.join(name);
+    let exists = match refuse_reparse_point(&target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{} is a directory", target.display()));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("refusing to replace {}: {e}", target.display())),
+    };
+    if exists {
+        let kept = if same_file(source, &target) {
+            Some(FileUpdate::SameFile)
+        } else if same_contents(source, &target).unwrap_or(false) {
+            Some(FileUpdate::Unchanged)
+        } else {
+            None
+        };
+        if let Some(kept) = kept {
+            // An earlier install may have left the file owned by the
+            // installing user; normalise it like a fresh copy.
+            set_owner_administrators(&target)
+                .map_err(|e| format!("cannot set the owner of {}: {e}", target.display()))?;
+            return Ok(kept);
+        }
+    }
+
+    // Write a fresh copy next to the target; it inherits the directory DACL.
+    let temp = dir.join(format!("{name}.{}.new", unique_suffix()));
+    fs::copy(source, &temp).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!(
+            "cannot copy {} to {}: {e}",
+            source.display(),
+            temp.display()
+        )
+    })?;
+    let cleanup = |message: String| {
+        // The temporary file is ours; failing to delete it only leaves a
+        // stray file in a folder that only administrators can write.
+        match fs::remove_file(&temp) {
+            Ok(()) => message,
+            Err(e) => format!("{message} (also could not delete {}: {e})", temp.display()),
+        }
+    };
+    if let Err(e) = set_owner_administrators(&temp) {
+        return Err(cleanup(format!(
+            "cannot set the owner of {}: {e}",
+            temp.display()
+        )));
+    }
+
+    match move_file(
+        &temp,
+        Some(&target),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    ) {
+        Ok(()) => {
+            return Ok(if exists {
+                FileUpdate::Replaced
+            } else {
+                FileUpdate::Created
+            })
+        }
+        Err(e) if exists && is_in_use_error(&e) => {}
+        Err(e) => return Err(cleanup(format!("cannot replace {}: {e}", target.display()))),
+    }
+
+    // The target is in use (a loaded DLL or a running exe). Such files can
+    // still be renamed: move it aside, put the new file in place and delete
+    // the old copy at the next reboot.
+    let aside = dir.join(format!("{name}.{}.old", unique_suffix()));
+    if let Err(e) = move_file(&target, Some(&aside), MOVEFILE_WRITE_THROUGH) {
+        return Err(cleanup(format!(
+            "{} is in use and cannot be moved aside: {e}",
+            target.display()
+        )));
+    }
+    if let Err(e) = move_file(&temp, Some(&target), MOVEFILE_WRITE_THROUGH) {
+        let restore = move_file(&aside, Some(&target), MOVEFILE_WRITE_THROUGH);
+        let mut message = format!("cannot install {}: {e}", target.display());
+        if let Err(r) = restore {
+            message.push_str(&format!(
+                "; the previous file is now {} and could not be restored: {r}",
+                aside.display()
+            ));
+        }
+        return Err(cleanup(message));
+    }
+    let delete_scheduled = move_file(&aside, None, MOVEFILE_DELAY_UNTIL_REBOOT).is_ok();
+    Ok(FileUpdate::ReplacedInUse {
+        aside,
+        delete_scheduled,
+    })
+}
+
+/// Outcome of [`remove_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRemoval {
+    /// The file was deleted.
+    Deleted,
+    /// There was no file to delete.
+    NotPresent,
+    /// The file is in use; it will be deleted at the next reboot.
+    ScheduledForReboot,
+}
+
+/// Delete `path`, or schedule its deletion at the next reboot when it is in
+/// use (for example a DLL the spooler still has loaded).
+pub(crate) fn remove_file(path: &Path) -> Result<FileRemoval, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{} is a directory", path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileRemoval::NotPresent),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => return Ok(FileRemoval::Deleted),
+        Err(e) if is_in_use_error(&e) => {}
+        Err(e) => return Err(format!("cannot delete {}: {e}", path.display())),
+    }
+    // In use: move it out of the way so the name is free right away, then
+    // delete it at reboot.
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let aside = dir.join(format!("{name}.{}.old", unique_suffix()));
+    let pending = match move_file(path, Some(&aside), MOVEFILE_WRITE_THROUGH) {
+        Ok(()) => aside,
+        Err(_) => path.to_path_buf(),
+    };
+    move_file(&pending, None, MOVEFILE_DELAY_UNTIL_REBOOT)
+        .map(|()| FileRemoval::ScheduledForReboot)
+        .map_err(|e| {
+            format!(
+                "{} is in use and cannot be deleted or scheduled for deletion: {e}",
+                path.display()
+            )
+        })
+}

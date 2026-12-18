@@ -1,20 +1,47 @@
 //! Printer status decoding.
 //!
-//! Receipt printers answer status requests with one status byte each:
+//! Receipt printers answer real-time status requests with one byte each:
 //!
 //! * `DLE EOT 1` - printer status
-//! * `DLE EOT 2` - offline status
-//! * `DLE EOT 3` - error status
-//! * `DLE EOT 4` - paper sensor status
+//! * `DLE EOT 2` - offline cause
+//! * `DLE EOT 3` - error cause
+//! * `DLE EOT 4` - continuous paper sensor status
 //!
-//! The bit meanings follow the ESC/POS specification as implemented by
-//! Rongta's 58/76/80 mm printers (see the original `PrinterTool` state page).
+//! The bit layout follows the ESC/POS specification. In every answer bit 0
+//! and bit 7 are fixed to 0 and bits 1 and 4 are fixed to 1, so an idle,
+//! healthy printer answers `0x12` to all four requests. A byte that does not
+//! have that fixed pattern is not a status answer (for example a stray byte
+//! from an earlier command); use the `parse` constructors to reject it.
+//!
+//! | n | bit 2 | bit 3 | bit 5 | bit 6 |
+//! |---|-------|-------|-------|-------|
+//! | 1 | drawer connector pin 3 high | offline | waiting for online recovery | feed button pressed |
+//! | 2 | cover open | paper fed by feed button | printing stopped: paper end | error occurred |
+//! | 3 | recoverable error (model specific) | autocutter error | unrecoverable error | auto-recoverable error |
+//! | 4 | roll paper near end (bits 2-3) | | roll paper end (bits 5-6) | |
+
+/// Mask of the bits that have a fixed value in every `DLE EOT` answer.
+const FIXED_MASK: u8 = 0b1001_0011;
+/// Expected value of the fixed bits (bit 1 and bit 4 set, bit 0 and 7 clear).
+const FIXED_VALUE: u8 = 0b0001_0010;
+
+const BIT2: u8 = 0b0000_0100;
+const BIT3: u8 = 0b0000_1000;
+const BIT5: u8 = 0b0010_0000;
+const BIT6: u8 = 0b0100_0000;
+
+/// True when `b` has the fixed bit pattern of a `DLE EOT` status answer.
+pub fn is_status_byte(b: u8) -> bool {
+    b & FIXED_MASK == FIXED_VALUE
+}
 
 /// Status from `DLE EOT 1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrinterStatus {
     pub online: bool,
-    /// Waiting for error recovery.
+    /// Drawer kick-out connector pin 3 is high (meaning depends on the drawer).
+    pub drawer_pin3_high: bool,
+    /// Waiting for online recovery.
     pub waiting_recovery: bool,
     /// Paper feed button is pressed.
     pub feed_button: bool,
@@ -25,6 +52,7 @@ pub struct PrinterStatus {
 pub struct OfflineStatus {
     pub cover_open: bool,
     pub feeding_by_button: bool,
+    /// Printing stopped because the paper ran out.
     pub paper_end: bool,
     pub error: bool,
 }
@@ -32,10 +60,12 @@ pub struct OfflineStatus {
 /// Status from `DLE EOT 3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ErrorStatus {
+    /// Bit 2: reported by some models as a recoverable (mechanical) error;
+    /// reserved and always 0 on printers that follow the generic layout.
+    pub recoverable: bool,
     pub cutter_error: bool,
     pub unrecoverable: bool,
     pub auto_recoverable: bool,
-    pub recoverable: bool,
 }
 
 /// Status from `DLE EOT 4`.
@@ -46,47 +76,71 @@ pub struct PaperStatus {
 }
 
 impl PrinterStatus {
-    /// Decode `DLE EOT 1`.
+    /// Decode `DLE EOT 1` without checking the fixed bits.
     pub fn from_byte(b: u8) -> Self {
         PrinterStatus {
-            online: b & 0b0000_1000 != 0,
-            waiting_recovery: b & 0b0010_0000 != 0,
-            feed_button: b & 0b0100_0000 != 0,
+            online: b & BIT3 == 0,
+            drawer_pin3_high: b & BIT2 != 0,
+            waiting_recovery: b & BIT5 != 0,
+            feed_button: b & BIT6 != 0,
         }
+    }
+
+    /// Decode `DLE EOT 1`, rejecting bytes that are not a status answer.
+    pub fn parse(b: u8) -> Option<Self> {
+        is_status_byte(b).then(|| Self::from_byte(b))
     }
 }
 
 impl OfflineStatus {
-    /// Decode `DLE EOT 2`.
+    /// Decode `DLE EOT 2` without checking the fixed bits.
     pub fn from_byte(b: u8) -> Self {
         OfflineStatus {
-            cover_open: b & 0b0000_0100 != 0,
-            feeding_by_button: b & 0b0000_1000 != 0,
-            paper_end: b & 0b0001_0000 != 0,
-            error: b & 0b0010_0000 != 0,
+            cover_open: b & BIT2 != 0,
+            feeding_by_button: b & BIT3 != 0,
+            paper_end: b & BIT5 != 0,
+            error: b & BIT6 != 0,
         }
+    }
+
+    /// Decode `DLE EOT 2`, rejecting bytes that are not a status answer.
+    pub fn parse(b: u8) -> Option<Self> {
+        is_status_byte(b).then(|| Self::from_byte(b))
     }
 }
 
 impl ErrorStatus {
-    /// Decode `DLE EOT 3`.
+    /// Decode `DLE EOT 3` without checking the fixed bits.
     pub fn from_byte(b: u8) -> Self {
         ErrorStatus {
-            cutter_error: b & 0b0000_0100 != 0,
-            unrecoverable: b & 0b0000_1000 != 0,
-            auto_recoverable: b & 0b0001_0000 != 0,
-            recoverable: b & 0b0010_0000 != 0,
+            recoverable: b & BIT2 != 0,
+            cutter_error: b & BIT3 != 0,
+            unrecoverable: b & BIT5 != 0,
+            auto_recoverable: b & BIT6 != 0,
         }
+    }
+
+    /// Decode `DLE EOT 3`, rejecting bytes that are not a status answer.
+    pub fn parse(b: u8) -> Option<Self> {
+        is_status_byte(b).then(|| Self::from_byte(b))
     }
 }
 
 impl PaperStatus {
-    /// Decode `DLE EOT 4`.
+    /// Decode `DLE EOT 4` without checking the fixed bits.
+    ///
+    /// The specification reports each sensor on two bits (`0b11` = triggered);
+    /// either bit is accepted because some models only set one of them.
     pub fn from_byte(b: u8) -> Self {
         PaperStatus {
-            near_end: b & 0b0000_1100 != 0,
-            paper_end: b & 0b0110_0000 != 0,
+            near_end: b & (BIT2 | BIT3) != 0,
+            paper_end: b & (BIT5 | BIT6) != 0,
         }
+    }
+
+    /// Decode `DLE EOT 4`, rejecting bytes that are not a status answer.
+    pub fn parse(b: u8) -> Option<Self> {
+        is_status_byte(b).then(|| Self::from_byte(b))
     }
 }
 
@@ -103,11 +157,15 @@ impl StatusReport {
     /// One-line human-readable summary.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
-        parts.push(if self.printer.online { "online" } else { "offline" });
+        parts.push(if self.printer.online {
+            "online"
+        } else {
+            "offline"
+        });
         if self.offline.cover_open {
             parts.push("cover open");
         }
-        if self.paper.paper_end {
+        if self.paper.paper_end || self.offline.paper_end {
             parts.push("paper out");
         } else if self.paper.near_end {
             parts.push("paper near end");
@@ -121,6 +179,8 @@ impl StatusReport {
             parts.push("auto-recoverable error");
         } else if self.error.recoverable {
             parts.push("recoverable error");
+        } else if self.offline.error {
+            parts.push("error");
         }
         if self.printer.waiting_recovery {
             parts.push("waiting for recovery");
@@ -133,34 +193,88 @@ impl StatusReport {
 mod tests {
     use super::*;
 
-    #[test]
-    fn online_status() {
-        let s = PrinterStatus::from_byte(0b0001_1000);
-        assert!(s.online);
-        assert!(!s.waiting_recovery);
-    }
+    /// What an idle printer with paper answers to every `DLE EOT n`.
+    const HEALTHY: u8 = 0x12;
 
     #[test]
-    fn paper_out() {
-        let p = PaperStatus::from_byte(0b0110_0000);
-        assert!(p.paper_end);
-    }
-
-    #[test]
-    fn cover_open() {
-        let o = OfflineStatus::from_byte(0b0000_0100);
-        assert!(o.cover_open);
-        assert!(!o.paper_end);
-    }
-
-    #[test]
-    fn summary_mentions_error() {
+    fn healthy_printer_is_online_without_errors() {
         let report = StatusReport {
-            printer: PrinterStatus::from_byte(0x18),
-            offline: OfflineStatus::default(),
-            error: ErrorStatus::from_byte(0b0000_0100),
-            paper: PaperStatus::default(),
+            printer: PrinterStatus::parse(HEALTHY).unwrap(),
+            offline: OfflineStatus::parse(HEALTHY).unwrap(),
+            error: ErrorStatus::parse(HEALTHY).unwrap(),
+            paper: PaperStatus::parse(HEALTHY).unwrap(),
         };
-        assert!(report.summary().contains("cutter error"));
+        assert!(report.printer.online);
+        assert_eq!(report.offline, OfflineStatus::default());
+        assert_eq!(report.error, ErrorStatus::default());
+        assert_eq!(report.paper, PaperStatus::default());
+        assert_eq!(report.summary(), "online");
+    }
+
+    #[test]
+    fn offline_bit_means_offline() {
+        // 0x1A = fixed bits + bit 3.
+        let s = PrinterStatus::parse(0x1A).unwrap();
+        assert!(!s.online);
+        assert!(!s.waiting_recovery);
+        let s = PrinterStatus::parse(0x12 | 0x20 | 0x40 | 0x04).unwrap();
+        assert!(s.online && s.waiting_recovery && s.feed_button && s.drawer_pin3_high);
+    }
+
+    #[test]
+    fn offline_causes() {
+        // Cover open.
+        let o = OfflineStatus::parse(0x16).unwrap();
+        assert!(o.cover_open && !o.paper_end && !o.error && !o.feeding_by_button);
+        // Paper end stop + error (0x72 = 0x12 | bit 5 | bit 6).
+        let o = OfflineStatus::parse(0x72).unwrap();
+        assert!(o.paper_end && o.error && !o.cover_open);
+        // Feed button.
+        assert!(OfflineStatus::parse(0x1A).unwrap().feeding_by_button);
+    }
+
+    #[test]
+    fn error_causes() {
+        let e = ErrorStatus::parse(0x1A).unwrap();
+        assert!(e.cutter_error && !e.unrecoverable && !e.auto_recoverable);
+        let e = ErrorStatus::parse(0x32).unwrap();
+        assert!(e.unrecoverable && !e.auto_recoverable);
+        let e = ErrorStatus::parse(0x52).unwrap();
+        assert!(e.auto_recoverable && !e.unrecoverable && !e.cutter_error);
+    }
+
+    #[test]
+    fn paper_sensor() {
+        let p = PaperStatus::parse(0x1E).unwrap();
+        assert!(p.near_end && !p.paper_end);
+        let p = PaperStatus::parse(0x72).unwrap();
+        assert!(p.paper_end && !p.near_end);
+        let p = PaperStatus::parse(0x7E).unwrap();
+        assert!(p.paper_end && p.near_end);
+    }
+
+    #[test]
+    fn rejects_bytes_without_fixed_pattern() {
+        assert!(PrinterStatus::parse(0x00).is_none());
+        assert!(PrinterStatus::parse(0x18).is_none()); // bit 1 missing
+        assert!(OfflineStatus::parse(0x02).is_none()); // bit 4 missing
+        assert!(ErrorStatus::parse(0x13).is_none()); // bit 0 set
+        assert!(PaperStatus::parse(0x92).is_none()); // bit 7 set
+        assert!(is_status_byte(HEALTHY));
+    }
+
+    #[test]
+    fn summary_mentions_errors() {
+        let report = StatusReport {
+            printer: PrinterStatus::from_byte(0x1A),
+            offline: OfflineStatus::from_byte(0x16),
+            error: ErrorStatus::from_byte(0x1A),
+            paper: PaperStatus::from_byte(0x72),
+        };
+        let s = report.summary();
+        assert!(s.starts_with("offline"));
+        assert!(s.contains("cover open"));
+        assert!(s.contains("paper out"));
+        assert!(s.contains("cutter error"));
     }
 }

@@ -20,6 +20,16 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
     Err(unsupported())
 }
 
+/// No-op lock: there are no devices to share on this platform.
+#[derive(Debug)]
+pub struct DeviceLock;
+
+impl DeviceLock {
+    pub fn acquire(_name: &str, _timeout: Duration) -> io::Result<Self> {
+        Ok(DeviceLock)
+    }
+}
+
 pub struct Connection;
 
 impl Connection {
@@ -33,11 +43,11 @@ impl Connection {
 
     pub fn set_timeout(&mut self, _timeout: Duration) {}
 
-    pub fn write_all(&mut self, _data: &[u8]) -> io::Result<()> {
-        Err(unsupported())
+    pub fn write_request(&mut self, _data: &[u8]) -> (usize, io::Result<()>) {
+        (0, Err(unsupported()))
     }
 
-    pub fn read(&mut self, _buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
-        Err(unsupported())
+    pub fn read_request(&mut self, _buf: &mut [u8], _timeout: Duration) -> (usize, io::Result<()>) {
+        (0, Err(unsupported()))
     }
 }

@@ -1,10 +1,16 @@
 //! `rongta-gui` - graphical replacement for Rongta's `PrinterTool.exe`.
 
 mod gui;
+mod logo;
+mod portsync;
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Before anything else: the GUI can run elevated to install the driver.
+    #[cfg(windows)]
+    rongta_driver::harden_dll_search();
+
     let mut demo = false;
     let mut self_check = false;
     for arg in std::env::args().skip(1) {

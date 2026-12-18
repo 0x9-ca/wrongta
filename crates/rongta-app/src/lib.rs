@@ -5,29 +5,128 @@
 //! [`Backend`] trait. The GUI is a thin view over the same object the CLI
 //! uses, and tests drive it with [`MockBackend`].
 
+use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rongta_escpos::{CutMode, EscPos, StatusReport};
+use rongta_escpos::{
+    is_status_byte, CutMode, ErrorStatus, EscPos, OfflineStatus, PaperStatus, PrinterStatus,
+    StatusReport,
+};
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
-use rongta_usb::{UsbPrinter, DEFAULT_TIMEOUT};
+use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
 /// A printer connection as seen by the application.
+///
+/// A connection returned by [`Backend::open_with_timeout`] has exclusive use
+/// of the device (see [`rongta_usb::DeviceLock`]) until it is dropped.
 pub trait Connection {
     fn write_all(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Write `data`, then read one answer, waiting at most `timeout`.
     fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String>;
     fn device_path(&self) -> &str;
+
+    /// Set the timeout used for writes. The default does nothing.
+    fn set_timeout(&mut self, _timeout: Duration) {}
+
+    /// Discard input the device sent earlier (late answers to timed-out
+    /// requests, automatic status packets) so the next [`query`] reads only
+    /// its own answer. Returns the number of bytes discarded. The default
+    /// does nothing.
+    ///
+    /// [`query`]: Connection::query
+    fn drain_input(&mut self) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 /// Device access used by [`App`]. The real implementation is [`UsbBackend`];
-/// tests use [`MockBackend`].
+/// tests use `MockBackend`.
 pub trait Backend {
     fn printers(&mut self) -> Result<Vec<UsbPrinter>, String>;
     fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String>;
+
+    /// Open `printer` for one operation, waiting at most `timeout` for the
+    /// device to become free and using `timeout` for I/O.
+    ///
+    /// The default calls [`Backend::open`] and sets the write timeout.
+    fn open_with_timeout(
+        &mut self,
+        printer: &UsbPrinter,
+        timeout: Duration,
+    ) -> Result<Box<dyn Connection>, String> {
+        let mut conn = self.open(printer)?;
+        conn.set_timeout(timeout);
+        Ok(conn)
+    }
 }
 
 /// [`Backend`] backed by `rongta-usb`.
+///
+/// Every connection holds the device's cross-process [`DeviceLock`], so its
+/// output is never interleaved with a spooled job or another tool, and is
+/// opened only after checking that the device behind the cached interface
+/// path still has the identity the application selected.
 pub struct UsbBackend;
+
+/// Number of reads [`UsbConnection::drain_input`] issues at most.
+const MAX_DRAIN_READS: usize = 32;
+/// How long [`UsbConnection::drain_input`] waits for stale input per read.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
+/// Read buffer for one answer. Larger than any answer we expect so that a
+/// bulk-IN packet never overflows the request.
+const ANSWER_BUFFER_LEN: usize = 64;
+
+struct UsbConnection {
+    // Field order matters: the handle is closed before the lock is released.
+    conn: rongta_usb::Connection,
+    _lock: DeviceLock,
+}
+
+impl Connection for UsbConnection {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        let (written, result) = self.conn.write_all_counted(data);
+        result.map_err(|e| {
+            if written > 0 {
+                format!("{e} (after {written} of {} bytes)", data.len())
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; ANSWER_BUFFER_LEN];
+        let n = self
+            .conn
+            .query(data, &mut buf, timeout)
+            .map_err(|e| e.to_string())?;
+        Ok(buf[..n.min(buf.len())].to_vec())
+    }
+
+    fn device_path(&self) -> &str {
+        self.conn.device_path()
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.conn.set_timeout(timeout);
+    }
+
+    fn drain_input(&mut self) -> Result<usize, String> {
+        let mut buf = [0u8; ANSWER_BUFFER_LEN];
+        let mut total = 0usize;
+        for _ in 0..MAX_DRAIN_READS {
+            match self.conn.read(&mut buf, DRAIN_TIMEOUT) {
+                Ok(0) => break,
+                Ok(n) => total = total.saturating_add(n),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(format!("cannot clear pending input: {e}")),
+            }
+        }
+        Ok(total)
+    }
+}
 
 impl Backend for UsbBackend {
     fn printers(&mut self) -> Result<Vec<UsbPrinter>, String> {
@@ -35,30 +134,60 @@ impl Backend for UsbBackend {
     }
 
     fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
-        struct UsbConnection(rongta_usb::Connection);
-        impl Connection for UsbConnection {
-            fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-                use rongta_usb::Transport;
-                self.0.write_all(data).map_err(|e| e.to_string())
-            }
-            fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-                use rongta_usb::Transport;
-                let mut buf = vec![0u8; 256];
-                let n = self
-                    .0
-                    .query(data, &mut buf, timeout)
-                    .map_err(|e| e.to_string())?;
-                buf.truncate(n);
-                Ok(buf)
-            }
-            fn device_path(&self) -> &str {
-                self.0.device_path()
-            }
-        }
-        let conn = rongta_usb::Connection::open_printer(printer)
-            .map_err(|e| format!("cannot open {}: {e}", printer.port_name))?;
-        Ok(Box::new(UsbConnection(conn)))
+        self.open_with_timeout(printer, DEFAULT_TIMEOUT)
     }
+
+    fn open_with_timeout(
+        &mut self,
+        printer: &UsbPrinter,
+        timeout: Duration,
+    ) -> Result<Box<dyn Connection>, String> {
+        let port = &printer.port_name;
+        let lock = DeviceLock::for_printer(printer, timeout).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                format!("{port} is busy (a print job or another program is using it); try again")
+            } else {
+                format!("cannot lock {port}: {e}")
+            }
+        })?;
+        let mut conn = rongta_usb::Connection::open_printer(printer)
+            .map_err(|e| format!("cannot open {port}: {e}"))?;
+        conn.set_timeout(timeout);
+        // Check after opening: the handle now pins the device, so a device
+        // that still answers with the expected identity at this path is the
+        // one the handle refers to.
+        let current = rongta_usb::enumerate()
+            .map_err(|e| format!("cannot verify the identity of {port}: {e}"))?;
+        check_identity(printer, &current)?;
+        Ok(Box::new(UsbConnection { conn, _lock: lock }))
+    }
+}
+
+/// Check that the device enumerated at `expected.path` still has the
+/// identity of `expected` (the record cached by the last refresh).
+///
+/// Interface paths of devices without a USB serial number depend on the
+/// USB port, so a different printer plugged into the same port gets the
+/// same path. Writing to it would send settings meant for one printer to
+/// another.
+pub fn check_identity(expected: &UsbPrinter, current: &[UsbPrinter]) -> Result<(), String> {
+    let key = rongta_usb::normalize_device_key(&expected.path);
+    let found = current
+        .iter()
+        .find(|p| rongta_usb::normalize_device_key(&p.path) == key)
+        .ok_or_else(|| {
+            format!(
+                "{} is no longer connected; refresh the printer list",
+                expected.port_name
+            )
+        })?;
+    if found.id != expected.id || found.port_name != expected.port_name {
+        return Err(format!(
+            "the device at this USB port is now {} instead of {}; refresh the printer list",
+            found.port_name, expected.port_name
+        ));
+    }
+    Ok(())
 }
 
 /// One line in the activity log.
@@ -179,6 +308,9 @@ pub struct App {
     pub last_error: Option<String>,
     pub dirty: bool,
     pub test_page: TestPage,
+    /// Problems found when the current settings were loaded (values of a
+    /// saved profile that were skipped). Front ends should show them.
+    pub load_warnings: Vec<String>,
 }
 
 impl App {
@@ -196,6 +328,7 @@ impl App {
             last_error: None,
             dirty: false,
             test_page: TestPage::default(),
+            load_warnings: Vec::new(),
         }
     }
 
@@ -203,62 +336,154 @@ impl App {
         self.selected.and_then(|i| self.printers.get(i))
     }
 
-    /// Re-enumerate printers, keeping the current selection by port name.
+    /// The selected printer, or an error that says why there is none (and
+    /// lists the candidates when several printers are connected).
+    pub fn require_printer(&self) -> Result<&UsbPrinter, String> {
+        if let Some(p) = self.selected_printer() {
+            return Ok(p);
+        }
+        Err(match self.printers.len() {
+            0 => "no printer connected".to_string(),
+            1 => format!(
+                "no printer selected (connected: {})",
+                self.printers[0].port_name
+            ),
+            n => format!(
+                "{n} printers connected, select one of: {}",
+                self.printers
+                    .iter()
+                    .map(|p| p.port_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        })
+    }
+
+    /// True when the settings were changed since they were last loaded or
+    /// saved. Front ends should ask before an operation that reloads them
+    /// ([`App::select`] of another printer, [`App::try_select`]).
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty
+    }
+
+    /// Re-enumerate printers.
+    ///
+    /// The current selection is kept by port name, and its settings
+    /// (including unsaved edits) are left untouched. When the selected
+    /// printer is gone the selection is cleared instead of moving to another
+    /// printer. Without a previous selection a printer is selected
+    /// automatically only when it is the only one connected and there are
+    /// no unsaved edits; with several printers the caller must choose.
     pub fn refresh(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
         let previous = self.selected_printer().map(|p| p.port_name.clone());
         self.printers = backend.printers()?;
-        self.selected = previous
-            .and_then(|name| self.printers.iter().position(|p| p.port_name == name))
-            .or(if self.printers.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
+        let count = self.printers.len();
         self.log.push(LogEntry::info(format!(
-            "Found {} printer{}",
-            self.printers.len(),
-            if self.printers.len() == 1 { "" } else { "s" }
+            "Found {count} printer{}",
+            if count == 1 { "" } else { "s" }
         )));
-        if let Some(index) = self.selected {
-            self.select(index);
-        } else {
-            self.settings = PrinterSettings::default();
+        match previous {
+            Some(name) => match self.printers.iter().position(|p| p.port_name == name) {
+                // Same printer: keep its settings and any unsaved edits.
+                Some(index) => self.selected = Some(index),
+                None => {
+                    self.selected = None;
+                    self.status = None;
+                    self.status_raw = None;
+                    self.log
+                        .push(LogEntry::info(format!("{name} is no longer connected")));
+                    if self.dirty {
+                        self.log
+                            .push(LogEntry::info("Unsaved setting changes were kept"));
+                    } else {
+                        self.settings = self.default_settings_or_defaults();
+                    }
+                }
+            },
+            None => {
+                if count == 1 && !self.dirty {
+                    self.select(0);
+                } else {
+                    self.selected = None;
+                    if count > 1 {
+                        self.log.push(LogEntry::info(format!(
+                            "{count} printers connected; select one"
+                        )));
+                    }
+                    if !self.dirty {
+                        self.settings = self.default_settings_or_defaults();
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// Select a printer and load its stored settings.
+    ///
+    /// Selecting the printer that is already selected does nothing, so its
+    /// unsaved edits are kept. Selecting another printer discards unsaved
+    /// edits; use [`App::try_select`] or check [`App::has_unsaved_changes`]
+    /// first to avoid that.
     pub fn select(&mut self, index: usize) {
-        if index >= self.printers.len() {
+        if index >= self.printers.len() || self.selected == Some(index) {
             return;
         }
         self.selected = Some(index);
         self.status = None;
         self.status_raw = None;
-        self.settings = self
-            .load_settings_for(&self.printers[index].port_name)
-            .or_else(|| self.load_default_settings())
-            .unwrap_or_default();
+        let port = self.printers[index].port_name.clone();
+        let profile = self
+            .load_profile(&port)
+            .or_else(|| self.load_default_profile());
+        self.settings = match profile {
+            Some(profile) => self.take_profile(profile),
+            None => {
+                self.load_warnings.clear();
+                PrinterSettings::default()
+            }
+        };
         self.dirty = false;
     }
 
-    fn settings_file(&self, port: &str) -> PathBuf {
-        let safe: String = port
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.settings_dir.join(format!("{safe}.ini"))
+    /// Use a loaded profile: record (and log) its warnings and return its
+    /// settings.
+    pub fn take_profile(&mut self, profile: Profile) -> PrinterSettings {
+        for warning in &profile.warnings {
+            self.log.push(LogEntry::error(warning.clone()));
+        }
+        self.load_warnings = profile.warnings;
+        profile.settings
     }
 
+    /// Like [`App::select`], but refuses to discard unsaved edits.
+    pub fn try_select(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.printers.len() {
+            return Err(format!("no printer with index {index}"));
+        }
+        if self.dirty && self.selected != Some(index) {
+            return Err("the settings have unsaved changes; save or reset them first".into());
+        }
+        self.select(index);
+        Ok(())
+    }
+
+    /// Path of the settings file for a port.
+    pub fn settings_path(&self, port: &str) -> PathBuf {
+        self.settings_dir.join(settings_file_name(port))
+    }
+
+    /// The saved profile of `port` (see [`load_port_profile`]); the legacy
+    /// file of the connected printer with this port name is also tried.
+    pub fn load_profile(&self, port: &str) -> Option<Profile> {
+        let printer = self.printers.iter().find(|p| p.port_name == port);
+        load_port_profile(&self.settings_dir, port, printer)
+    }
+
+    /// The saved settings of `port`, if any (problems are ignored; use
+    /// [`App::load_profile`] to see them).
     pub fn load_settings_for(&self, port: &str) -> Option<PrinterSettings> {
-        let text = std::fs::read_to_string(self.settings_file(port)).ok()?;
-        PrinterSettings::from_ini(&text).ok()
+        self.load_profile(port).map(|p| p.settings)
     }
 
     /// Profile used when no printer (or no per-port profile) is available.
@@ -266,9 +491,43 @@ impl App {
         self.settings_dir.join("default.ini")
     }
 
+    pub fn load_default_profile(&self) -> Option<Profile> {
+        read_profile(&self.default_profile_path())
+    }
+
     pub fn load_default_settings(&self) -> Option<PrinterSettings> {
-        let text = std::fs::read_to_string(self.default_profile_path()).ok()?;
-        PrinterSettings::from_ini(&text).ok()
+        self.load_default_profile().map(|p| p.settings)
+    }
+
+    /// The default profile, or the built-in defaults; records its warnings.
+    fn default_settings_or_defaults(&mut self) -> PrinterSettings {
+        match self.load_default_profile() {
+            Some(profile) => self.take_profile(profile),
+            None => {
+                self.load_warnings.clear();
+                PrinterSettings::default()
+            }
+        }
+    }
+
+    /// Port registry values (edited on the property page) that should be
+    /// laid over this user's saved settings of `port`: those that changed
+    /// since this user last saved the port's settings (see
+    /// [`registry_overrides`]). Without a saved profile of its own, every
+    /// stored value is used.
+    pub fn registry_overrides(&self, port: &str, current: &RegistryValues) -> RegistryValues {
+        port_registry_overrides(&self.settings_dir, port, current)
+    }
+
+    /// Remember the port registry values as they are after this user saved
+    /// the settings of `port`, so later loads can tell the user's own
+    /// changes from changes made on the property page.
+    pub fn record_registry_snapshot(
+        &self,
+        port: &str,
+        current: &RegistryValues,
+    ) -> Result<(), String> {
+        save_registry_snapshot(&self.settings_dir, port, current)
     }
 
     pub fn save_default_settings(&mut self) -> Result<(), String> {
@@ -286,13 +545,10 @@ impl App {
 
     /// Persist the current settings for the selected printer.
     pub fn save_settings(&mut self) -> Result<(), String> {
-        let port = self
-            .selected_printer()
-            .map(|p| p.port_name.clone())
-            .ok_or_else(|| "no printer selected".to_string())?;
+        let port = self.require_printer()?.port_name.clone();
         std::fs::create_dir_all(&self.settings_dir)
             .map_err(|e| format!("cannot create {}: {e}", self.settings_dir.display()))?;
-        let path = self.settings_file(&port);
+        let path = self.settings_path(&port);
         std::fs::write(&path, self.settings.to_ini())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         self.dirty = false;
@@ -324,12 +580,12 @@ impl App {
             .collect()
     }
 
+    /// Open the selected printer for one operation. The connection holds
+    /// the device lock until it is dropped and uses [`App::timeout`] for
+    /// the lock wait, writes and reads.
     fn open(&mut self, backend: &mut dyn Backend) -> Result<Box<dyn Connection>, String> {
-        let printer = self
-            .selected_printer()
-            .cloned()
-            .ok_or_else(|| "no printer selected".to_string())?;
-        backend.open(&printer)
+        let printer = self.require_printer()?.clone();
+        backend.open_with_timeout(&printer, self.timeout)
     }
 
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
@@ -378,39 +634,55 @@ impl App {
     }
 
     /// Send the configured settings to the printer.
+    ///
+    /// Only configuration commands are sent. One-shot physical actions
+    /// (feed, cut, buzzer, cash drawer) are never part of this stream; see
+    /// [`PrinterSettings::action_escpos`].
     pub fn apply_settings(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
         let data = self.settings.to_escpos();
         self.write(backend, &data)
     }
 
     /// Query all four status registers.
+    ///
+    /// Each request is sent after discarding pending input, and its answer
+    /// must be exactly one byte with the fixed bit pattern of a `DLE EOT`
+    /// answer; anything else is retried once. The raw bytes that were
+    /// received are kept in [`App::status_raw`]. The decoded report is
+    /// stored and returned only when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
         let mut conn = self.open(backend)?;
         let mut report = StatusReport::default();
         let mut raw = [None; 4];
+        let mut failures = Vec::new();
         for request in 1..=4u8 {
-            let mut esc = EscPos::new();
-            esc.status_request(request);
-            match conn.query(esc.as_bytes(), self.timeout) {
-                Ok(answer) if !answer.is_empty() => {
-                    raw[(request - 1) as usize] = Some(answer[0]);
+            match query_status_register(conn.as_mut(), request, self.timeout) {
+                Ok(byte) => {
+                    raw[usize::from(request - 1)] = Some(byte);
+                    // `query_status_register` validated the fixed bits, so
+                    // the `parse` constructors cannot fail here.
                     match request {
-                        1 => report.printer = rongta_escpos::PrinterStatus::from_byte(answer[0]),
-                        2 => report.offline = rongta_escpos::OfflineStatus::from_byte(answer[0]),
-                        3 => report.error = rongta_escpos::ErrorStatus::from_byte(answer[0]),
-                        _ => report.paper = rongta_escpos::PaperStatus::from_byte(answer[0]),
+                        1 => report.printer = PrinterStatus::parse(byte).unwrap_or_default(),
+                        2 => report.offline = OfflineStatus::parse(byte).unwrap_or_default(),
+                        3 => report.error = ErrorStatus::parse(byte).unwrap_or_default(),
+                        _ => report.paper = PaperStatus::parse(byte).unwrap_or_default(),
                     }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     let msg = format!("status request {request} failed: {e}");
-                    self.last_error = Some(msg.clone());
-                    self.log.push(LogEntry::error(msg));
+                    self.log.push(LogEntry::error(msg.clone()));
+                    failures.push(msg);
                 }
             }
         }
-        self.status = Some(report);
         self.status_raw = Some(raw);
+        if !failures.is_empty() {
+            self.status = None;
+            let msg = failures.join("; ");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.status = Some(report);
         self.log.push(LogEntry::success(report.summary()));
         Ok(report)
     }
@@ -458,19 +730,317 @@ fn format_hex(data: &[u8]) -> String {
     out
 }
 
-/// Parse whitespace/comma separated hex bytes.
+/// How often one status register is requested before giving up on an
+/// invalid answer.
+const STATUS_ATTEMPTS: usize = 2;
+
+/// Send `DLE EOT request` and return the validated answer byte.
+fn query_status_register(
+    conn: &mut dyn Connection,
+    request: u8,
+    timeout: Duration,
+) -> Result<u8, String> {
+    let mut esc = EscPos::new();
+    esc.status_request(request);
+    let mut last = String::new();
+    for _ in 0..STATUS_ATTEMPTS {
+        // A late answer to an earlier, timed-out request or an automatic
+        // status packet would otherwise be read as this request's answer.
+        conn.drain_input()?;
+        let answer = conn.query(esc.as_bytes(), timeout)?;
+        match validate_status_answer(&answer) {
+            Ok(byte) => return Ok(byte),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// A `DLE EOT` answer is exactly one byte with the fixed status bits.
+fn validate_status_answer(answer: &[u8]) -> Result<u8, String> {
+    match answer {
+        [] => Err("no answer".into()),
+        [b] if is_status_byte(*b) => Ok(*b),
+        [b] => Err(format!("invalid status answer {b:02X}")),
+        _ => Err(format!(
+            "invalid status answer: {} bytes ({})",
+            answer.len(),
+            hex_list(answer)
+        )),
+    }
+}
+
+fn hex_list(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse whitespace/comma separated hex bytes, e.g. `"1b 40,0a"` or
+/// `"1B400A"`.
+///
+/// Only ASCII hex digits are accepted (no signs, no `0x` prefixes); every
+/// byte is two digits.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ',')
-        .collect();
-    if cleaned.len() % 2 != 0 {
+    let mut digits = Vec::with_capacity(s.len());
+    for (pos, c) in s.chars().enumerate() {
+        if c.is_whitespace() || c == ',' {
+            continue;
+        }
+        // `to_digit(16)` accepts only ASCII 0-9, a-f and A-F.
+        let digit = c
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit {c:?} at position {}", pos + 1))?;
+        // A hex digit is < 16, so it fits in a u8.
+        digits.push(digit as u8);
+    }
+    if digits.len() % 2 != 0 {
         return Err("hex input must have an even number of digits".into());
     }
-    (0..cleaned.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(|e| e.to_string()))
+    Ok(digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[hi, lo]| (hi << 4) | lo)
+        .collect())
+}
+
+/// Longest readable part of a settings file name.
+const MAX_READABLE_NAME: usize = 96;
+
+/// Prefix of settings file names for `RongtaUSB PORT:` port names.
+const FILE_PORT_PREFIX: &str = "RongtaUSB_PORT_";
+
+/// File name (without directory) of the settings file for a port.
+///
+/// Distinct port names always give distinct file names, also on
+/// case-insensitive file systems: a port whose token consists only of
+/// upper-case letters, digits, `-` and `.` maps to
+/// `RongtaUSB_PORT_<token>.ini` (the historical name); any other port name
+/// maps to a readable, bounded prefix followed by `~` and a 64-bit hash of
+/// the exact port name.
+pub fn settings_file_name(port: &str) -> String {
+    if let Some(token) = port.strip_prefix(PORT_PREFIX) {
+        let plain = !token.is_empty()
+            && token.len() <= MAX_READABLE_NAME
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        if plain {
+            return format!("{FILE_PORT_PREFIX}{token}.ini");
+        }
+    }
+    let readable: String = legacy_safe_name(port)
+        .chars()
+        .take(MAX_READABLE_NAME)
+        .collect();
+    format!("{readable}~{:016x}.ini", fnv1a64(port.as_bytes()))
+}
+
+/// The file-name mapping used by earlier versions (not injective).
+fn legacy_safe_name(port: &str) -> String {
+    port.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
+}
+
+/// Name an earlier version used for the settings of `port`, when reading it
+/// cannot pick up another port's file.
+///
+/// Earlier versions wrote `<port with [^A-Za-z0-9-.] replaced by _>.ini`.
+/// They only ever created `ID-<USB instance>` ports (with `&` written as
+/// `_`; they never obtained serial numbers), so only `ID-` tokens have a
+/// legacy file:
+///
+/// * a token with `&` maps to a name with `_`, which no current file name
+///   has (current names use `[A-Z0-9-.]` or end in a `~` hash), so it cannot
+///   be another port's current file;
+/// * NTFS compares names case-insensitively, but USB instance paths are
+///   case-insensitive too, so ports whose tokens differ only in case name
+///   the same device;
+/// * a token with `_` is ambiguous (`5&2&0` and `5_2_0` both became
+///   `5_2_0`) and gets no fallback.
+fn legacy_settings_file_name(port: &str) -> Option<String> {
+    let token = port.strip_prefix(PORT_PREFIX)?;
+    let instance = token.strip_prefix("ID-")?;
+    let unambiguous = !instance.is_empty()
+        && instance
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'&'));
+    unambiguous.then(|| format!("{}.ini", legacy_safe_name(port)))
+}
+
+/// A saved settings profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub settings: PrinterSettings,
+    /// The file it was read from.
+    pub path: PathBuf,
+    /// Lines of the file that could not be used (they keep their default).
+    pub warnings: Vec<String>,
+}
+
+/// Read a profile file. `None` when it does not exist; a file that cannot
+/// be read gives the defaults and a warning, and values that no longer
+/// validate are skipped with a warning each (see
+/// [`PrinterSettings::from_ini_lenient`]), so an old profile is never
+/// silently replaced by the defaults.
+pub fn read_profile(path: &Path) -> Option<Profile> {
+    let (settings, warnings) = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let (settings, problems) = PrinterSettings::from_ini_lenient(&text);
+            let warnings = problems
+                .into_iter()
+                .map(|p| format!("{}: {p}; that value was not loaded", path.display()))
+                .collect();
+            (settings, warnings)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => (
+            PrinterSettings::default(),
+            vec![format!(
+                "cannot read {}: {e}; using the default settings",
+                path.display()
+            )],
+        ),
+    };
+    Some(Profile {
+        settings,
+        path: path.to_path_buf(),
+        warnings,
+    })
+}
+
+/// Load the saved profile of `port` from `settings_dir`.
+///
+/// Tries the current file name, then the name earlier versions used for
+/// this port (when unambiguous), then, for a connected `printer`, the name
+/// earlier versions used for its USB instance (they named every port after
+/// it). Returns `None` when there is no file.
+pub fn load_port_profile(
+    settings_dir: &Path,
+    port: &str,
+    printer: Option<&UsbPrinter>,
+) -> Option<Profile> {
+    let current = settings_file_name(port);
+    let mut names = vec![current.clone()];
+    names.extend(legacy_settings_file_name(port));
+    if let Some(printer) = printer {
+        // The instance is known here, so the old name is not ambiguous.
+        names.push(format!(
+            "{}.ini",
+            legacy_safe_name(&printer.legacy_port_name())
+        ));
+    }
+    let mut tried = Vec::new();
+    for name in names {
+        if tried.contains(&name) {
+            continue;
+        }
+        if let Some(profile) = read_profile(&settings_dir.join(&name)) {
+            return Some(profile);
+        }
+        tried.push(name);
+    }
+    None
+}
+
+/// Load the saved settings of `port` (see [`load_port_profile`]), ignoring
+/// any problems.
+pub fn load_port_settings(settings_dir: &Path, port: &str) -> Option<PrinterSettings> {
+    load_port_profile(settings_dir, port, None).map(|p| p.settings)
+}
+
+/// Port registry values: setting id -> canonical text.
+pub type RegistryValues = BTreeMap<String, String>;
+
+/// File (next to the port's settings file) that holds the port registry
+/// values as they were when this user last saved the port's settings.
+pub fn registry_snapshot_path(settings_dir: &Path, port: &str) -> PathBuf {
+    settings_dir.join(format!("{}.lastsync", settings_file_name(port)))
+}
+
+/// Read the registry snapshot of `port` (`None` when there is none or it
+/// cannot be read).
+pub fn load_registry_snapshot(settings_dir: &Path, port: &str) -> Option<RegistryValues> {
+    let text = std::fs::read_to_string(registry_snapshot_path(settings_dir, port)).ok()?;
+    let mut values = RegistryValues::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let (id, value) = line.split_once('=')?;
+        values.insert(id.to_string(), value.to_string());
+    }
+    Some(values)
+}
+
+/// Store the registry snapshot of `port`. Values with line breaks cannot
+/// be stored (canonical registry values never have any) and are left out.
+pub fn save_registry_snapshot(
+    settings_dir: &Path,
+    port: &str,
+    values: &RegistryValues,
+) -> Result<(), String> {
+    let text: String = values
+        .iter()
+        .filter(|(id, value)| !id.contains(['=', '\n', '\r']) && !value.contains(['\n', '\r']))
+        .map(|(id, value)| format!("{id}={value}\n"))
+        .collect();
+    std::fs::create_dir_all(settings_dir)
+        .map_err(|e| format!("cannot create {}: {e}", settings_dir.display()))?;
+    let path = registry_snapshot_path(settings_dir, port);
+    std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// [`registry_overrides`] for `port` with the snapshot saved in
+/// `settings_dir`. The snapshot only counts while the port has a profile
+/// file of its own (it describes what that file was saved against).
+pub fn port_registry_overrides(
+    settings_dir: &Path,
+    port: &str,
+    current: &RegistryValues,
+) -> RegistryValues {
+    let own_profile = settings_dir.join(settings_file_name(port)).is_file();
+    let snapshot = own_profile
+        .then(|| load_registry_snapshot(settings_dir, port))
+        .flatten();
+    registry_overrides(current, snapshot.as_ref())
+}
+
+/// Port registry values to lay over a user's saved settings.
+///
+/// The registry is edited by administrators on the printer's property page;
+/// a user without administrator rights can change their own settings but
+/// not the registry. So a registry value wins only when it changed since
+/// the user last saved (it differs from `snapshot`), or when there is no
+/// snapshot (the user never saved this port, or did so with an earlier
+/// version). A value the user changed and could not write to the registry
+/// therefore stays the user's value instead of reverting on the next load.
+pub fn registry_overrides(
+    current: &RegistryValues,
+    snapshot: Option<&RegistryValues>,
+) -> RegistryValues {
+    current
+        .iter()
+        .filter(|(id, value)| snapshot.is_none_or(|s| s.get(*id) != Some(*value)))
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect()
+}
+
+/// 64-bit FNV-1a: stable across Rust versions and platforms, which matters
+/// because the result is part of persisted file names.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes
+        .iter()
+        .fold(OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME))
 }
 
 /// Settings directory for the current user.
@@ -497,13 +1067,25 @@ pub fn default_settings_dir() -> PathBuf {
 // Test backend
 // ---------------------------------------------------------------------------
 
-/// Backend used by tests: a fixed printer list and an in-memory connection.
+/// What the mock device saw and will answer.
+#[cfg(test)]
+#[derive(Default)]
+struct MockDevice {
+    written: Vec<u8>,
+    /// Answers returned by successive queries.
+    answers: std::collections::VecDeque<Vec<u8>>,
+    /// Stale input returned by the next drain.
+    pending: usize,
+    drains: usize,
+    timeouts: Vec<Duration>,
+}
+
+/// Backend used by tests: a fixed printer list and an in-memory device.
 #[cfg(test)]
 pub struct MockBackend {
     pub printers: Vec<UsbPrinter>,
-    pub written: Vec<u8>,
-    pub answers: Vec<u8>,
     pub opened: usize,
+    device: std::rc::Rc<std::cell::RefCell<MockDevice>>,
 }
 
 #[cfg(test)]
@@ -511,31 +1093,49 @@ impl MockBackend {
     pub fn new(printers: Vec<UsbPrinter>) -> Self {
         MockBackend {
             printers,
-            written: Vec::new(),
-            answers: vec![0x18],
             opened: 0,
+            device: Default::default(),
         }
+    }
+
+    fn answer(&self, bytes: &[u8]) {
+        self.device.borrow_mut().answers.push_back(bytes.to_vec());
+    }
+
+    fn written(&self) -> Vec<u8> {
+        self.device.borrow().written.clone()
     }
 }
 
 #[cfg(test)]
 struct MockConnection {
-    written: Vec<u8>,
-    answers: Vec<u8>,
+    device: std::rc::Rc<std::cell::RefCell<MockDevice>>,
 }
 
 #[cfg(test)]
 impl Connection for MockConnection {
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        self.written.extend_from_slice(data);
+        self.device.borrow_mut().written.extend_from_slice(data);
         Ok(())
     }
-    fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
-        self.written.extend_from_slice(data);
-        Ok(vec![self.answers.remove(0)])
+    fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut dev = self.device.borrow_mut();
+        dev.written.extend_from_slice(data);
+        dev.timeouts.push(timeout);
+        dev.answers
+            .pop_front()
+            .ok_or_else(|| "timed out reading from printer".to_string())
     }
     fn device_path(&self) -> &str {
         "mock"
+    }
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.device.borrow_mut().timeouts.push(timeout);
+    }
+    fn drain_input(&mut self) -> Result<usize, String> {
+        let mut dev = self.device.borrow_mut();
+        dev.drains += 1;
+        Ok(std::mem::take(&mut dev.pending))
     }
 }
 
@@ -547,8 +1147,7 @@ impl Backend for MockBackend {
     fn open(&mut self, _printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
         self.opened += 1;
         Ok(Box::new(MockConnection {
-            written: std::mem::take(&mut self.written),
-            answers: self.answers.clone(),
+            device: self.device.clone(),
         }))
     }
 }
@@ -556,41 +1155,111 @@ impl Backend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rongta_usb::DeviceId;
+    use rongta_usb::{DeviceId, Ieee1284Id};
 
-    fn printer(name: &str) -> UsbPrinter {
-        let id = DeviceId::Serial(name.to_string());
-        UsbPrinter {
-            port_name: id.port_name(),
-            id,
-            path: format!(
-                r"\\?\usb#vid_0dd4&pid_0285#{name}#{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}"
+    /// What an idle, healthy printer answers to every `DLE EOT n`.
+    const HEALTHY: u8 = 0x12;
+
+    fn printer_at(serial: Option<&str>, instance: &str) -> UsbPrinter {
+        let id = serial.map(|s| Ieee1284Id::parse(&format!("MFG:Rongta;MDL:RP80;SN:{s};")));
+        UsbPrinter::new(
+            format!(
+                r"\\?\usb#vid_0dd4&pid_0285#{instance}#{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}"
             ),
-            instance: name.to_string(),
-            vid: 0x0dd4,
-            pid: 0x0285,
-            manufacturer: Some("Rongta".into()),
-            model: Some("RP80".into()),
-            serial: Some(name.to_string()),
-        }
+            instance.to_string(),
+            0x0dd4,
+            0x0285,
+            id.as_ref(),
+        )
     }
 
-    fn app_with_two() -> (App, MockBackend) {
-        let dir = std::env::temp_dir().join(format!("rongta-test-{}", std::process::id()));
-        let mut app = App::new(dir);
+    fn printer(name: &str) -> UsbPrinter {
+        printer_at(Some(name), name)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rongta-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn app_with_two(tag: &str) -> (App, MockBackend) {
+        let mut app = App::new(temp_dir(tag));
         let mut backend = MockBackend::new(vec![printer("A1"), printer("B2")]);
         app.refresh(&mut backend).unwrap();
         (app, backend)
     }
 
+    fn app_with_one(tag: &str) -> (App, MockBackend) {
+        let mut app = App::new(temp_dir(tag));
+        let mut backend = MockBackend::new(vec![printer("A1")]);
+        app.refresh(&mut backend).unwrap();
+        (app, backend)
+    }
+
+    #[test]
+    fn single_printer_is_selected_automatically() {
+        let (app, _) = app_with_one("single");
+        assert_eq!(app.selected, Some(0));
+    }
+
+    #[test]
+    fn several_printers_require_an_explicit_selection() {
+        let (mut app, mut backend) = app_with_two("several");
+        assert_eq!(app.selected, None);
+        let err = app.require_printer().unwrap_err();
+        assert!(err.contains("2 printers connected"), "{err}");
+        assert!(err.contains("RongtaUSB PORT:SN-A1"), "{err}");
+        assert!(err.contains("RongtaUSB PORT:SN-B2"), "{err}");
+        // Device operations and saving refuse instead of picking one.
+        assert!(app.print_test(&mut backend).is_err());
+        assert!(app.save_settings().is_err());
+        assert_eq!(backend.opened, 0);
+    }
+
     #[test]
     fn refresh_keeps_selection_by_port() {
-        let (mut app, mut backend) = app_with_two();
+        let (mut app, mut backend) = app_with_two("keep");
         app.select(1);
         let second = app.printers[1].port_name.clone();
         backend.printers.reverse();
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.selected_printer().unwrap().port_name, second);
+    }
+
+    #[test]
+    fn refresh_does_not_move_a_vanished_selection() {
+        let (mut app, mut backend) = app_with_two("vanish");
+        app.select(1);
+        backend.printers.remove(1);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+        // Even though exactly one printer is left.
+        assert_eq!(app.printers.len(), 1);
+    }
+
+    #[test]
+    fn refresh_keeps_unsaved_edits() {
+        let (mut app, mut backend) = app_with_one("dirty");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        app.refresh(&mut backend).unwrap();
+        assert!(app.has_unsaved_changes());
+        assert_eq!(app.settings.get_u32("density"), 7);
+        // Re-selecting the selected printer keeps them as well.
+        app.select(0);
+        assert_eq!(app.settings.get_u32("density"), 7);
+        assert!(app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn try_select_refuses_to_discard_edits() {
+        let (mut app, _) = app_with_two("trysel");
+        app.try_select(0).unwrap();
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        assert!(app.try_select(1).is_err());
+        assert_eq!(app.selected, Some(0));
+        assert!(app.try_select(0).is_ok());
+        assert!(app.try_select(9).is_err());
     }
 
     #[test]
@@ -602,30 +1271,27 @@ mod tests {
 
     #[test]
     fn settings_are_saved_per_port() {
-        let dir = std::env::temp_dir().join(format!("rongta-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(&dir);
-        let mut backend = MockBackend::new(vec![printer("A1")]);
-        app.refresh(&mut backend).unwrap();
+        let (mut app, _) = app_with_one("save");
         app.set_setting("density", SettingValue::Number(3)).unwrap();
         app.save_settings().unwrap();
+        assert!(!app.has_unsaved_changes());
         app.settings.reset();
+        app.selected = None;
         app.select(0);
         assert_eq!(app.settings.get_u32("density"), 3);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
     #[test]
     fn default_profile_applies_to_new_printers() {
-        let dir = std::env::temp_dir().join(format!("rongta-default-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(&dir);
+        let mut app = App::new(temp_dir("default"));
         app.set_setting("density", SettingValue::Number(5)).unwrap();
         app.save_default_settings().unwrap();
+        app.dirty = false;
         let mut backend = MockBackend::new(vec![printer("A1")]);
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.settings.get_u32("density"), 5);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
     #[test]
@@ -633,35 +1299,301 @@ mod tests {
         let mut app = App::new("/tmp/none");
         app.select(3);
         assert!(app.selected.is_none());
+        assert_eq!(app.require_printer().unwrap_err(), "no printer connected");
+    }
+
+    #[test]
+    fn settings_file_names_are_distinct() {
+        let ports = [
+            "RongtaUSB PORT:ID-5&2a5d1e1&0&2",
+            "RongtaUSB PORT:ID-5_2a5d1e1_0_2",
+            "RongtaUSB PORT:SN-abc",
+            "RongtaUSB PORT:SN-ABC",
+            "RongtaUSB PORT:SN-ABC~0123456789abcdef",
+            "RongtaUSB PORT:SN-ABC_0123456789abcdef",
+            "RongtaUSB_PORT_SN-ABC",
+            "RongtaUSB PORT:SN-ABC",
+        ];
+        let mut names: Vec<String> = ports
+            .iter()
+            .map(|p| settings_file_name(p).to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        // The last entry repeats the fourth one.
+        assert_eq!(names.len(), ports.len() - 1);
+        for name in &names {
+            assert!(name.ends_with(".ini"));
+            assert!(name.len() < 200, "{name}");
+            assert!(!name.contains(['\\', '/', ':', ' ']), "{name}");
+            assert_ne!(name, "default.ini");
+        }
+    }
+
+    #[test]
+    fn settings_file_name_keeps_historical_names() {
+        assert_eq!(
+            settings_file_name("RongtaUSB PORT:SN-12345678"),
+            "RongtaUSB_PORT_SN-12345678.ini"
+        );
+        let long = format!("RongtaUSB PORT:SN-{}", "x".repeat(400));
+        assert!(settings_file_name(&long).len() < 200);
+    }
+
+    #[test]
+    fn legacy_settings_file_is_read_when_unambiguous() {
+        let dir = temp_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = PrinterSettings::default();
+        settings.set("density", SettingValue::Number(9)).unwrap();
+        // Written by an earlier version for the instance port of 5&2a5d1e1&0&2.
+        std::fs::write(
+            dir.join("RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"),
+            settings.to_ini(),
+        )
+        .unwrap();
+        let loaded = load_port_settings(&dir, "RongtaUSB PORT:ID-5&2a5d1e1&0&2").unwrap();
+        assert_eq!(loaded.get_u32("density"), 9);
+        // The same device now has a serial port name: found through its
+        // instance.
+        let p = printer_at(Some("NEW1"), "5&2a5d1e1&0&2");
+        let profile = load_port_profile(&dir, &p.port_name, Some(&p)).unwrap();
+        assert_eq!(profile.settings.get_u32("density"), 9);
+        assert!(load_port_profile(&dir, &p.port_name, None).is_none());
+        // A name that several ports collapsed into is ignored.
+        assert!(load_port_settings(&dir, "RongtaUSB PORT:ID-5_2a5d1e1_0_2").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_fallback_never_reads_another_ports_file() {
+        let dir = temp_dir("legacy-case");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = PrinterSettings::default();
+        settings.set("density", SettingValue::Number(9)).unwrap();
+        // The current file of port SN-ABC. On NTFS "SN-abc" would open the
+        // same file through the legacy name, so there must be no fallback.
+        std::fs::write(
+            dir.join(settings_file_name("RongtaUSB PORT:SN-ABC")),
+            settings.to_ini(),
+        )
+        .unwrap();
+        for port in [
+            "RongtaUSB PORT:SN-abc",
+            "RongtaUSB PORT:SN-ABC~0123456789abcdef",
+        ] {
+            assert_eq!(legacy_settings_file_name(port), None, "{port}");
+        }
+        // Legacy names of ports with `&` always contain `_`, which no
+        // current name does.
+        for port in [
+            "RongtaUSB PORT:ID-5&2a5d1e1&0&2",
+            "RongtaUSB PORT:ID-5&ABC&0&1",
+        ] {
+            let legacy = legacy_settings_file_name(port).unwrap();
+            assert!(legacy.contains("ID-5_"), "{legacy}");
+            for other in ["RongtaUSB PORT:SN-ABC", "RongtaUSB PORT:ID-5&ABC&0&1"] {
+                assert!(!settings_file_name(other).eq_ignore_ascii_case(&legacy));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_profiles_load_value_by_value() {
+        let dir = temp_dir("lenient");
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = "RongtaUSB PORT:SN-OLD1";
+        // An earlier version wrote a raw tab into a text value.
+        std::fs::write(
+            dir.join(settings_file_name(port)),
+            "[base]\ndensity=5\n[communication]\nnetwork_ip=10.0.0.1\tx\n",
+        )
+        .unwrap();
+        let profile = load_port_profile(&dir, port, None).unwrap();
+        assert_eq!(profile.settings.get_u32("density"), 5);
+        assert_eq!(profile.warnings.len(), 1, "{:?}", profile.warnings);
+
+        let mut app = App::new(&dir);
+        let mut backend = MockBackend::new(vec![printer("OLD1")]);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 5);
+        assert_eq!(app.load_warnings.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_values_win_only_when_changed_since_the_last_save() {
+        let values = |pairs: &[(&str, &str)]| -> RegistryValues {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let current = values(&[("density", "5"), ("speed", "2")]);
+        // Never saved: the registry wins.
+        assert_eq!(registry_overrides(&current, None), current);
+        // Saved while the registry held these values: the user's own
+        // profile wins (a non-administrator's edit is not reverted).
+        assert!(registry_overrides(&current, Some(&current)).is_empty());
+        // Changed on the property page since: that value wins.
+        let snapshot = values(&[("density", "5"), ("speed", "1")]);
+        assert_eq!(
+            registry_overrides(&current, Some(&snapshot)),
+            values(&[("speed", "2")])
+        );
+
+        let (mut app, _) = app_with_one("snapshot");
+        let port = app.selected_printer().unwrap().port_name.clone();
+        app.set_setting("density", SettingValue::Number(3)).unwrap();
+        // No profile of its own yet: everything from the registry.
+        assert_eq!(app.registry_overrides(&port, &current), current);
+        app.save_settings().unwrap();
+        app.record_registry_snapshot(&port, &current).unwrap();
+        assert_eq!(
+            load_registry_snapshot(&app.settings_dir, &port),
+            Some(current.clone())
+        );
+        assert!(app.registry_overrides(&port, &current).is_empty());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
     #[test]
     fn query_status_decodes_four_answers() {
-        let (mut app, mut backend) = app_with_two();
-        backend.answers = vec![0x18, 0x04, 0x00, 0x60];
+        let (mut app, backend) = app_with_one("status");
+        let mut backend = backend;
+        for b in [HEALTHY, HEALTHY | 0x04, HEALTHY, HEALTHY | 0x60] {
+            backend.answer(&[b]);
+        }
+        app.timeout = Duration::from_millis(1234);
         let report = app.query_status(&mut backend).unwrap();
         assert!(report.printer.online);
         assert!(report.offline.cover_open);
         assert!(report.paper.paper_end);
         assert_eq!(
             app.status_raw,
-            Some([Some(0x18), Some(0x04), Some(0x00), Some(0x60)])
+            Some([Some(0x12), Some(0x16), Some(0x12), Some(0x72)])
         );
+        let dev = backend.device.borrow();
+        // Input is drained before every request.
+        assert_eq!(dev.drains, 4);
+        // App.timeout is used for writes and reads.
+        assert!(dev
+            .timeouts
+            .iter()
+            .all(|t| *t == Duration::from_millis(1234)));
+        assert_eq!(dev.written, [16, 4, 1, 16, 4, 2, 16, 4, 3, 16, 4, 4]);
+    }
+
+    #[test]
+    fn query_status_retries_invalid_answers() {
+        let (mut app, mut backend) = app_with_one("retry");
+        // A stray byte, then a multi-byte packet, then valid answers.
+        backend.answer(&[0x18]);
+        backend.answer(&[HEALTHY]);
+        backend.answer(&[0x10, 0x0F, 0x00, 0x00]);
+        backend.answer(&[HEALTHY]);
+        backend.answer(&[HEALTHY]);
+        backend.answer(&[HEALTHY]);
+        let report = app.query_status(&mut backend).unwrap();
+        assert!(report.printer.online);
+        assert_eq!(app.status_raw, Some([Some(HEALTHY); 4]));
+    }
+
+    #[test]
+    fn query_status_rejects_garbage() {
+        let (mut app, mut backend) = app_with_one("garbage");
+        backend.answer(&[0xFF]);
+        backend.answer(&[0xFF]);
+        for _ in 0..3 {
+            backend.answer(&[HEALTHY]);
+        }
+        let err = app.query_status(&mut backend).unwrap_err();
+        assert!(err.contains("status request 1"), "{err}");
+        assert!(err.contains("invalid status answer FF"), "{err}");
+        assert_eq!(app.status, None);
+        assert_eq!(app.status_raw.unwrap()[0], None);
+        assert_eq!(app.status_raw.unwrap()[1], Some(HEALTHY));
+    }
+
+    #[test]
+    fn status_answer_validation() {
+        assert_eq!(validate_status_answer(&[0x12]), Ok(0x12));
+        assert!(validate_status_answer(&[]).is_err());
+        assert!(validate_status_answer(&[0x00]).is_err());
+        assert!(validate_status_answer(&[0x93]).is_err());
+        assert!(validate_status_answer(&[0x12, 0x12]).is_err());
     }
 
     #[test]
     fn hex_validation() {
         assert_eq!(parse_hex("1b 40,0a").unwrap(), vec![0x1B, 0x40, 0x0A]);
+        assert_eq!(parse_hex("1B400A").unwrap(), vec![0x1B, 0x40, 0x0A]);
+        assert_eq!(parse_hex("").unwrap(), Vec::<u8>::new());
         assert!(parse_hex("1b4").is_err());
         assert!(parse_hex("zz").is_err());
     }
 
     #[test]
-    fn apply_settings_sends_command_stream() {
-        let (mut app, mut backend) = app_with_two();
+    fn hex_rejects_signs_and_non_ascii() {
+        assert!(parse_hex("+1+2").is_err());
+        assert!(parse_hex("-1").is_err());
+        assert!(parse_hex("0x1b").is_err());
+        // These used to panic on a char boundary.
+        assert!(parse_hex("a\u{e9}b").is_err());
+        assert!(parse_hex("a\u{20ac}").is_err());
+        // Full-width digits are not ASCII hex.
+        assert!(parse_hex("\u{ff11}\u{ff12}").is_err());
+        let err = parse_hex("12 3g").unwrap_err();
+        assert!(err.contains("'g'") && err.contains("position 5"), "{err}");
+    }
+
+    #[test]
+    fn apply_settings_sends_no_physical_actions() {
+        let (mut app, mut backend) = app_with_one("apply");
         app.set_setting("paper_width", SettingValue::Number(58))
+            .unwrap();
+        app.set_setting("drawer_kick", SettingValue::Bool(true))
             .unwrap();
         app.apply_settings(&mut backend).unwrap();
         assert!(app.log.iter().any(|e| e.kind == LogKind::Sent));
+        let written = backend.written();
+        assert_eq!(written, app.settings.to_escpos());
+        let actions = app.settings.action_escpos();
+        assert!(!actions.is_empty());
+        assert!(!written
+            .windows(actions.len())
+            .any(|w| w == actions.as_slice()));
+        // No drawer kick (ESC p) or cut (GS V) anywhere in the stream.
+        assert!(!written.windows(2).any(|w| w == [0x1B, b'p']));
+        assert!(!written.windows(2).any(|w| w == [0x1D, b'V']));
+    }
+
+    #[test]
+    fn writes_use_the_app_timeout() {
+        let (mut app, mut backend) = app_with_one("wtimeout");
+        app.timeout = Duration::from_secs(20);
+        app.initialize(&mut backend).unwrap();
+        assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(20)]);
+    }
+
+    #[test]
+    fn identity_is_checked_at_open_time() {
+        let a = printer_at(Some("SN-A"), "5&1&0&2");
+        // Same USB port (same interface path), different printer.
+        let b = printer_at(Some("SN-B"), "5&1&0&2");
+        assert!(check_identity(&a, std::slice::from_ref(&a)).is_ok());
+        let err = check_identity(&a, std::slice::from_ref(&b)).unwrap_err();
+        assert!(err.contains("refresh"), "{err}");
+        // Gone entirely.
+        assert!(check_identity(&a, &[]).is_err());
+        // Path comparison ignores case.
+        let mut upper = a.clone();
+        upper.path = upper.path.to_ascii_uppercase();
+        assert!(check_identity(&a, &[upper]).is_ok());
+        // No serial at all: the instance identity must still match.
+        let plain = printer_at(None, "5&1&0&3");
+        assert_eq!(plain.id, DeviceId::instance("5&1&0&3"));
+        assert!(check_identity(&plain, std::slice::from_ref(&plain)).is_ok());
     }
 }

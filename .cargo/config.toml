@@ -1,0 +1,21 @@
+# Hardening flags for the Windows builds. RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS
+# in the environment replace these tables entirely, so CI must not set them.
+
+# MSVC targets (the ARM64 release, and anyone building x86/x64 with MSVC):
+# - crt-static links the C runtime statically, so rongta_mon.dll (loaded
+#   into spoolsv.exe as SYSTEM) and rongta_ui.dll never import
+#   VCRUNTIME140.dll / api-ms-win-crt-*. A missing redistributable can then
+#   neither stop them loading nor let a planted copy on %PATH% be picked up.
+# - control-flow-guard instruments our indirect calls and sets
+#   IMAGE_DLLCHARACTERISTICS_GUARD_CF (std itself is not CFG-instrumented
+#   without -Z build-std).
+# - /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32) makes the loader
+#   resolve our static imports from System32 only.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "control-flow-guard",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+    # libcmt.lib ships without matching PDBs; silence the harmless LNK4099.
+    "-C", "link-arg=/IGNORE:4099",
+]

@@ -21,6 +21,24 @@ The two installers were unpacked with `tools/inno_extract.py` (written for this
 task; the Inno Setup data format is documented by the open-source
 `innoextract` project and by `Struct.pas` in the Inno Setup 5.5.7 source).
 
+> **Caveat for earlier extractions.** The first version of `inno_extract.py`
+> did not reverse Inno Setup's x86 CALL/JMP address transform
+> (`call_instruction_optimized`). Every EXE/DLL extracted with that flag set
+> was therefore corrupt: 200 of 398 data entries in `RongTaDriverInstall
+> V2.66.exe` (for example `UNIDRV.DLL` and the `*_rtrender.dll` files) and 5
+> in `DriverInstallArm64_V1.03.exe`. Text files (`.gpd`, `.inf`, `.ini`) were
+> not affected. The current extractor undoes the transform and verifies every
+> file against the installer's stored SHA-1/MD5 (all 407 and 48 files pass).
+> Any analysis under `work/` that was produced from affected binaries should
+> be redone from a fresh extraction.
+>
+> Usage: `python3 tools/inno_extract.py <installer.exe> <new-or-empty-dir>`
+> (Python 3.9+). Unsafe names are rejected, device names get a `_` prefix,
+> case-colliding names get a `~N` suffix, and only setup-data versions 5.5.7
+> and 6.0.0 are accepted without `--force`. `--max-chunk-mib` /
+> `--max-total-mib` bound decompression. Exit status: 0 ok, 1 some files
+> failed (not written), 2 parse or usage error.
+
 The x86 installer contains a complete driver tree for models `RP58`, `RP76`,
 `RP76III`, `RP80`, `RP807`, `58Normal`, `80Normal` - each in 32-bit (`SETUP`)
 and 64-bit (`SETUP64`) flavours - plus `RongtaUSBMon.dll`,

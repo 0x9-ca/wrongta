@@ -1,32 +1,78 @@
 //! COM server and CPSUI property page for the Rongta OEM UI plug-in.
+//!
+//! # Panic containment
+//!
+//! Every function exported from the DLL or handed to Windows as a callback
+//! (COM methods, `DllGetClassObject`, the CPSUI callback and the dialog
+//! procedure) runs its body inside [`ffi_guard`], which catches a Rust
+//! panic and turns it into the documented failure value (`E_FAIL`, `0`,
+//! `FALSE`). A panic therefore never unwinds into the host process (an
+//! Explorer, print UI or elevated MMC process).
+//!
+//! # Page data ownership
+//!
+//! The state of a property page lives in a process-wide [`PageTable`]
+//! keyed by a small integer id; Windows only ever sees the id (as
+//! `lParamInit`, `PROPSHEETPAGEW.lParam` and a window property), never a
+//! pointer. The table entry is the single owner: it is created in
+//! `DevicePropertySheets(INIT)` and removed by the page callback's
+//! `PROPSHEETUI_REASON_DESTROY`, or by `DevicePropertySheets` itself when
+//! CPSUI refuses the page. Removal is idempotent, so CPSUI's documented
+//! "DESTROY after a failed INIT" cannot cause a double free, and code that
+//! is still running holds an `Arc`.
 
 #![allow(non_snake_case)]
-#![allow(dangerous_implicit_autorefs)]
 
 use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::io;
+use std::ptr::{addr_of, null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows_sys::core::{GUID, PWSTR};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HMODULE,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+};
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, GetPrinterW, OpenPrinterW, PRINTER_HANDLE, PRINTER_INFO_2W,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 use windows_sys::Win32::UI::Controls::{PROPSHEETPAGEW, PSP_DLGINDIRECT, PSP_USETITLE};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetDlgItemTextW, GetWindowLongPtrW, MessageBoxW, SendDlgItemMessageW, SetDlgItemTextW,
-    SetWindowLongPtrW, BN_CLICKED, GWLP_USERDATA, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL, WM_COMMAND, WM_DESTROY,
-    WM_INITDIALOG,
+    GetDlgItem, GetDlgItemTextW, GetPropW, MessageBoxW, RemovePropW, SendDlgItemMessageW,
+    SetDlgItemTextW, SetPropW, BN_CLICKED, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
 };
 
-use rongta_settings::{def, parse_value, SettingValue};
+use rongta_monreg::registry;
+use rongta_settings::{def, parse_value};
 
 use crate::model;
+use crate::policy::{self, PortTarget};
+use crate::state::{counter_dec, counter_inc, ffi_guard, id_from_lparam, lock, PageTable};
 use crate::template::{
-    build_dialog, ID_HELP, ID_INFO, ID_LIST, ID_OPEN, ID_RELOAD, ID_SET, ID_VALUE,
+    build_dialog_words, ID_HELP, ID_INFO, ID_LIST, ID_OPEN, ID_RELOAD, ID_SET, ID_VALUE,
 };
 
 type Hresult = i32;
@@ -75,8 +121,17 @@ const PLUGIN_VERSION: u32 = 1;
 const PROPSHEETUI_REASON_INIT: u16 = 0;
 const PROPSHEETUI_REASON_GET_INFO_HEADER: u16 = 1;
 const PROPSHEETUI_REASON_DESTROY: u16 = 2;
+const PROPSHEETUI_REASON_SET_RESULT: u16 = 3;
 const CPSFUNC_ADD_PROPSHEETPAGEW: u32 = 1;
 const CPSFUNC_ADD_PFNPROPSHEETUIW: u32 = 5;
+
+/// Longest NUL-terminated string read from a pointer Windows hands us.
+const MAX_WIDE_STRING: usize = 32_768;
+
+/// Window property holding the page id of a property page dialog.
+const PAGE_PROP: windows_sys::core::PCWSTR = windows_sys::core::w!("RongtaUiPageId");
+
+type PfnComPropSheet = unsafe extern "system" fn(HANDLE, u32, isize, isize) -> isize;
 
 /// `PROPSHEETUI_INFO` from compstui.h.
 #[repr(C)]
@@ -86,21 +141,19 @@ pub struct PropsheetUiInfo {
     pub flags: u16,
     pub reason: u16,
     pub h_com_prop_sheet: HANDLE,
-    pub pfn_com_prop_sheet: Option<unsafe extern "system" fn(HANDLE, u32, isize, isize) -> isize>,
+    pub pfn_com_prop_sheet: Option<PfnComPropSheet>,
     pub l_param_init: isize,
     pub user_data: usize,
     pub result: usize,
 }
 
-/// `PROPSHEETUI_INFO_HEADER` from compstui.h.
+/// `SETRESULT_INFO` from compstui.h.
 #[repr(C)]
-struct PropsheetUiInfoHeader {
+struct SetResultInfo {
     cb_size: u16,
-    flags: u16,
-    p_title: *mut u16,
-    h_wnd_parent: HWND,
-    h_inst: HANDLE,
-    icon: usize,
+    w_reserved: u16,
+    h_set_result: HANDLE,
+    result: isize,
 }
 
 /// `OEMUIPSPARAM` from printoem.h.
@@ -119,31 +172,39 @@ struct OemUiPsparam {
     p_om_entry: *mut c_void,
 }
 
-fn guid_eq(a: *const GUID, b: *const GUID) -> bool {
-    if a.is_null() || b.is_null() {
+fn guid_eq(a: *const GUID, b: &GUID) -> bool {
+    if a.is_null() {
         return false;
     }
-    unsafe {
-        (*a).data1 == (*b).data1
-            && (*a).data2 == (*b).data2
-            && (*a).data3 == (*b).data3
-            && (*a).data4 == (*b).data4
-    }
+    // SAFETY: non-null GUID pointers passed by COM callers point to a GUID;
+    // read_unaligned tolerates any alignment.
+    let a = unsafe { a.read_unaligned() };
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Read a NUL-terminated UTF-16 string, at most [`MAX_WIDE_STRING`] units.
+///
+/// # Safety
+/// `ptr` must be null or point to a readable NUL-terminated UTF-16 string.
 unsafe fn ptr_to_string(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
     let mut len = 0;
-    while *ptr.add(len) != 0 {
+    // SAFETY: the caller guarantees a NUL-terminated string; we stop at
+    // the terminator or at the bound.
+    while len < MAX_WIDE_STRING && unsafe { ptr.add(len).read_unaligned() } != 0 {
         len += 1;
     }
-    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    let units: Vec<u16> = (0..len)
+        // SAFETY: every index below `len` was read above.
+        .map(|i| unsafe { ptr.add(i).read_unaligned() })
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +231,6 @@ struct IClassFactoryVtbl {
 #[repr(C)]
 struct ClassFactory {
     vtbl: &'static IClassFactoryVtbl,
-    refs: AtomicU32,
 }
 
 static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
@@ -181,11 +241,17 @@ static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
     lock_server: cf_lock_server,
 };
 
+/// The class factory is a static singleton; its reference count only
+/// affects [`DllCanUnloadNow`].
 static CLASS_FACTORY: ClassFactory = ClassFactory {
     vtbl: &CLASS_FACTORY_VTBL,
-    refs: AtomicU32::new(1),
 };
 
+/// References held on the static class factory.
+static FACTORY_REFS: AtomicU32 = AtomicU32::new(0);
+/// Outstanding `IClassFactory::LockServer(TRUE)` calls.
+static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
+/// Live `OemUi` objects.
 static LIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn cf_query_interface(
@@ -193,25 +259,29 @@ unsafe extern "system" fn cf_query_interface(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Hresult {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = null_mut();
-    if guid_eq(riid, &IID_IUNKNOWN) || guid_eq(riid, &IID_ICLASSFACTORY) {
-        *ppv = this;
-        cf_add_ref(this);
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
+    ffi_guard(E_FAIL, || {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: ppv is a non-null out pointer supplied by the COM caller.
+        unsafe { ppv.write_unaligned(null_mut()) };
+        if guid_eq(riid, &IID_IUNKNOWN) || guid_eq(riid, &IID_ICLASSFACTORY) {
+            counter_inc(&FACTORY_REFS);
+            // SAFETY: as above.
+            unsafe { ppv.write_unaligned(this) };
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })
 }
 
 unsafe extern "system" fn cf_add_ref(_this: *mut c_void) -> u32 {
-    CLASS_FACTORY.refs.fetch_add(1, Ordering::SeqCst) + 1
+    ffi_guard(0, || counter_inc(&FACTORY_REFS))
 }
 
 unsafe extern "system" fn cf_release(_this: *mut c_void) -> u32 {
-    CLASS_FACTORY.refs.fetch_sub(1, Ordering::SeqCst) - 1
+    ffi_guard(0, || counter_dec(&FACTORY_REFS).unwrap_or(0))
 }
 
 unsafe extern "system" fn cf_create_instance(
@@ -220,24 +290,39 @@ unsafe extern "system" fn cf_create_instance(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Hresult {
-    if !outer.is_null() {
-        return CLASS_E_NOAGGREGATION;
-    }
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    let object = Box::into_raw(Box::new(OemUi {
-        vtbl: &OEM_UI_VTBL,
-        refs: AtomicU32::new(1),
-    }));
-    LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
-    let hr = ui_query_interface(object as *mut c_void, riid, ppv);
-    ui_release(object as *mut c_void);
-    hr
+    ffi_guard(E_FAIL, || {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: non-null out pointer from the COM caller.
+        unsafe { ppv.write_unaligned(null_mut()) };
+        if !outer.is_null() {
+            return CLASS_E_NOAGGREGATION;
+        }
+        let object = Box::into_raw(Box::new(OemUi {
+            vtbl: &OEM_UI_VTBL,
+            refs: AtomicU32::new(1),
+        }));
+        counter_inc(&LIVE_OBJECTS);
+        // SAFETY: `object` is a live OemUi with one reference, which the
+        // release below drops again (freeing it if QueryInterface failed).
+        unsafe {
+            let hr = ui_query_interface(object.cast(), riid, ppv);
+            ui_release(object.cast());
+            hr
+        }
+    })
 }
 
-unsafe extern "system" fn cf_lock_server(_this: *mut c_void, _lock: i32) -> Hresult {
-    S_OK
+unsafe extern "system" fn cf_lock_server(_this: *mut c_void, lock: i32) -> Hresult {
+    ffi_guard(E_FAIL, || {
+        if lock != 0 {
+            counter_inc(&SERVER_LOCKS);
+        } else {
+            counter_dec(&SERVER_LOCKS);
+        }
+        S_OK
+    })
 }
 
 /// Entry point called by UniDrv to obtain the class factory.
@@ -252,27 +337,40 @@ pub unsafe extern "system" fn DllGetClassObject(
     iid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Hresult {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = null_mut();
-    if !guid_eq(clsid, &CLSID_OEMUI) {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    cf_query_interface(&CLASS_FACTORY as *const _ as *mut c_void, iid, ppv)
+    ffi_guard(E_FAIL, || {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: non-null out pointer from the COM loader.
+        unsafe { ppv.write_unaligned(null_mut()) };
+        if !guid_eq(clsid, &CLSID_OEMUI) {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        // SAFETY: the class factory is a static with a valid vtable.
+        unsafe { cf_query_interface(addr_of!(CLASS_FACTORY) as *mut c_void, iid, ppv) }
+    })
 }
 
 /// Entry point used by the driver to decide whether the DLL may be unloaded.
 ///
+/// The DLL stays loaded while COM objects, class factory references, server
+/// locks or property pages (whose callbacks point into this DLL) exist.
+///
 /// # Safety
-/// Called by the COM loader; it only touches process-global atomics.
+/// Called by the COM loader; it only touches process-global state.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> Hresult {
-    if LIVE_OBJECTS.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    ffi_guard(S_FALSE, || {
+        let busy = LIVE_OBJECTS.load(Ordering::SeqCst) != 0
+            || FACTORY_REFS.load(Ordering::SeqCst) != 0
+            || SERVER_LOCKS.load(Ordering::SeqCst) != 0
+            || !PAGES.is_empty();
+        if busy {
+            S_FALSE
+        } else {
+            S_OK
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -372,32 +470,59 @@ unsafe extern "system" fn ui_query_interface(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Hresult {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = null_mut();
-    if guid_eq(riid, &IID_IUNKNOWN) || guid_eq(riid, &IID_IPRINTOEMUI) {
-        *ppv = this;
-        ui_add_ref(this);
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
+    ffi_guard(E_FAIL, || {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: non-null out pointer from the COM caller.
+        unsafe { ppv.write_unaligned(null_mut()) };
+        if this.is_null() {
+            return E_POINTER;
+        }
+        if guid_eq(riid, &IID_IUNKNOWN) || guid_eq(riid, &IID_IPRINTOEMUI) {
+            // SAFETY: `this` is an OemUi created by cf_create_instance.
+            unsafe {
+                ui_add_ref(this);
+                ppv.write_unaligned(this);
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })
 }
 
 unsafe extern "system" fn ui_add_ref(this: *mut c_void) -> u32 {
-    let object = &*(this as *const OemUi);
-    object.refs.fetch_add(1, Ordering::SeqCst) + 1
+    ffi_guard(0, || {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: COM guarantees `this` is a live OemUi.
+        let object = unsafe { &*(this as *const OemUi) };
+        counter_inc(&object.refs)
+    })
 }
 
 unsafe extern "system" fn ui_release(this: *mut c_void) -> u32 {
-    let object = &*(this as *const OemUi);
-    let left = object.refs.fetch_sub(1, Ordering::SeqCst) - 1;
-    if left == 0 {
-        drop(Box::from_raw(this as *mut OemUi));
-        LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
-    }
-    left
+    ffi_guard(0, || {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: COM guarantees `this` is a live OemUi.
+        let object = unsafe { &*(this as *const OemUi) };
+        match counter_dec(&object.refs) {
+            Some(0) => {
+                // SAFETY: the last reference is gone; the object was created
+                // by Box::into_raw in cf_create_instance.
+                drop(unsafe { Box::from_raw(this as *mut OemUi) });
+                counter_dec(&LIVE_OBJECTS);
+                0
+            }
+            Some(left) => left,
+            // Over-release by the caller: never free twice.
+            None => 0,
+        }
+    })
 }
 
 unsafe extern "system" fn ui_get_info(
@@ -407,25 +532,29 @@ unsafe extern "system" fn ui_get_info(
     size: u32,
     needed: *mut u32,
 ) -> Hresult {
-    if needed.is_null() {
-        return E_POINTER;
-    }
-    let value = match mode {
-        OEMGI_GETSIGNATURE => SIGNATURE,
-        OEMGI_GETINTERFACEVERSION => INTERFACE_VERSION,
-        OEMGI_GETVERSION => PLUGIN_VERSION,
-        OEMGI_GETREQUESTEDHELPERINTERFACES => 0,
-        _ => return E_NOTIMPL,
-    };
-    *needed = 4;
-    if buffer.is_null() {
-        return S_OK;
-    }
-    if size < 4 {
-        return E_FAIL;
-    }
-    *(buffer as *mut u32) = value;
-    S_OK
+    ffi_guard(E_FAIL, || {
+        if needed.is_null() {
+            return E_POINTER;
+        }
+        let value = match mode {
+            OEMGI_GETSIGNATURE => SIGNATURE,
+            OEMGI_GETINTERFACEVERSION => INTERFACE_VERSION,
+            OEMGI_GETVERSION => PLUGIN_VERSION,
+            OEMGI_GETREQUESTEDHELPERINTERFACES => 0,
+            _ => return E_NOTIMPL,
+        };
+        // SAFETY: non-null out pointer supplied by UniDrv.
+        unsafe { needed.write_unaligned(4) };
+        if buffer.is_null() {
+            return S_OK;
+        }
+        if size < 4 {
+            return E_FAIL;
+        }
+        // SAFETY: UniDrv supplied a buffer of at least `size` (>= 4) bytes.
+        unsafe { (buffer as *mut u32).write_unaligned(value) };
+        S_OK
+    })
 }
 
 unsafe extern "system" fn ui_dev_mode(
@@ -433,14 +562,14 @@ unsafe extern "system" fn ui_dev_mode(
     _mode: u32,
     _param: *mut c_void,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_publish_driver_interface(
     _this: *mut c_void,
     _driver: *mut c_void,
 ) -> Hresult {
-    S_OK
+    ffi_guard(E_FAIL, || S_OK)
 }
 
 unsafe extern "system" fn ui_common_ui_prop(
@@ -448,7 +577,7 @@ unsafe extern "system" fn ui_common_ui_prop(
     _mode: u32,
     _param: *mut c_void,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_document_property_sheets(
@@ -456,61 +585,187 @@ unsafe extern "system" fn ui_document_property_sheets(
     _info: *mut PropsheetUiInfo,
     _lparam: isize,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
+/// `IPrintOemUI::DevicePropertySheets`.
+///
+/// Follows the OEM UI contract: `PSUIInfo->Result` carries the CPSUI result
+/// of the reason, and the HRESULT is `S_OK` on success and `E_FAIL` when the
+/// page could not be added.
 unsafe extern "system" fn ui_device_property_sheets(
     _this: *mut c_void,
     info: *mut PropsheetUiInfo,
     lparam: isize,
 ) -> Hresult {
-    if info.is_null() {
+    ffi_guard(E_FAIL, || {
+        if info.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: UniDrv passes a valid PROPSHEETUI_INFO for this call.
+        let info = unsafe { &mut *info };
+        let (result, hr) = match info.reason {
+            PROPSHEETUI_REASON_INIT => {
+                // SAFETY: lParamInit is the OEMUIPSPARAM UniDrv documents
+                // for DevicePropertySheets(INIT).
+                let added = unsafe { add_device_page(info) };
+                if added > 0 {
+                    (added as usize, S_OK)
+                } else {
+                    (0, E_FAIL)
+                }
+            }
+            PROPSHEETUI_REASON_GET_INFO_HEADER | PROPSHEETUI_REASON_DESTROY => (1, S_OK),
+            PROPSHEETUI_REASON_SET_RESULT => {
+                // SAFETY: for SET_RESULT, lParam is a SETRESULT_INFO.
+                (unsafe { set_result_value(lparam) }, S_OK)
+            }
+            // GET_ICON and future reasons: nothing to contribute.
+            _ => (0, S_OK),
+        };
+        info.result = result;
+        hr
+    })
+}
+
+/// The `Result` of a `SETRESULT_INFO` passed as `lparam`.
+///
+/// # Safety
+/// `lparam` must be null or point to a `SETRESULT_INFO`.
+unsafe fn set_result_value(lparam: isize) -> usize {
+    let set = lparam as *const SetResultInfo;
+    if set.is_null() {
         return 0;
     }
-    let info = &mut *info;
-    match info.reason {
-        PROPSHEETUI_REASON_INIT => {
-            let param = info.l_param_init as *const OemUiPsparam;
-            let (printer, port) = if param.is_null() {
-                (String::new(), String::new())
-            } else {
-                let printer = ptr_to_string((*param).p_printer_name);
-                let port = printer_port((*param).p_printer_name);
-                (printer, port)
-            };
-            let data = Box::into_raw(Box::new(PageData {
-                printer,
-                port,
-                template: build_dialog(),
-                ids: Vec::new(),
-                refs: 1,
-            }));
-            let Some(add) = info.pfn_com_prop_sheet else {
-                release_page(data);
-                return 0;
-            };
-            let added = add(
-                info.h_com_prop_sheet,
-                CPSFUNC_ADD_PFNPROPSHEETUIW,
-                page_callback as *const () as isize,
-                data as isize,
-            );
-            if added == 0 {
-                release_page(data);
-                return 0;
-            }
-            1
-        }
-        PROPSHEETUI_REASON_GET_INFO_HEADER => {
-            let header = lparam as *mut PropsheetUiInfoHeader;
-            if !header.is_null() {
-                (*header).p_title = windows_sys::core::w!("Rongta Settings") as *mut u16;
-            }
-            1
-        }
-        PROPSHEETUI_REASON_DESTROY => 1,
-        _ => 0,
+    // SAFETY: guaranteed by the caller.
+    unsafe { addr_of!((*set).result).read_unaligned() as usize }
+}
+
+/// Register the page state and hand the page callback to CPSUI. Returns
+/// CPSUI's result (> 0 on success).
+///
+/// # Safety
+/// `info.l_param_init` must be null or the `OEMUIPSPARAM` of this call.
+unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
+    let Some(add) = info.pfn_com_prop_sheet else {
+        return 0;
+    };
+    let param = info.l_param_init as *const OemUiPsparam;
+    // SAFETY: guaranteed by the caller.
+    let (printer, port_list) = unsafe { printer_and_ports(param) };
+    let target = policy::classify_port(&printer, &port_list);
+    let registered = target.editable_port().is_some_and(registry::has_port);
+    let mut info_text = target.describe(&printer);
+    if target.editable_port().is_some() && !registered {
+        info_text.push_str(" The port is not registered with the RongtaUSB monitor; read only.");
     }
+    let id = PAGES.register(PageState {
+        target,
+        editable: registered,
+        info_text,
+        ids: Mutex::new(Vec::new()),
+    });
+    let Some(id) = id else {
+        return 0;
+    };
+    // SAFETY: CPSUI function pointer and handle from this PROPSHEETUI_INFO;
+    // page_callback has the PFNPROPSHEETUI signature and lParam is the id.
+    let added = unsafe {
+        add(
+            info.h_com_prop_sheet,
+            CPSFUNC_ADD_PFNPROPSHEETUIW,
+            page_callback as *const () as isize,
+            id as isize,
+        )
+    };
+    if added <= 0 {
+        // CPSUI may already have sent PROPSHEETUI_REASON_DESTROY to
+        // page_callback, which removed the entry; removal is idempotent.
+        PAGES.unregister(id);
+        return 0;
+    }
+    added
+}
+
+/// Printer name and `pPortName` for the `OEMUIPSPARAM`.
+///
+/// # Safety
+/// `param` must be null or point to a valid `OEMUIPSPARAM`.
+unsafe fn printer_and_ports(param: *const OemUiPsparam) -> (String, String) {
+    if param.is_null() {
+        return (String::new(), String::new());
+    }
+    // SAFETY: guaranteed by the caller; the size is checked before reading
+    // beyond the first field.
+    unsafe {
+        let size = addr_of!((*param).cb_size).read_unaligned() as usize;
+        if size < std::mem::size_of::<OemUiPsparam>() {
+            return (String::new(), String::new());
+        }
+        let name = addr_of!((*param).p_printer_name).read_unaligned();
+        let handle = addr_of!((*param).h_printer).read_unaligned();
+        (ptr_to_string(name), printer_port_list(handle, name))
+    }
+}
+
+/// `PRINTER_INFO_2.pPortName` of the printer, through UniDrv's handle or,
+/// failing that, a handle opened by name.
+///
+/// # Safety
+/// `handle` must be null or a printer handle; `name` null or a valid
+/// NUL-terminated string.
+unsafe fn printer_port_list(handle: HANDLE, name: *mut u16) -> String {
+    if !handle.is_null() {
+        // SAFETY: UniDrv's printer handle stays valid for this call.
+        if let Some(ports) = unsafe { query_ports(PRINTER_HANDLE { Value: handle }) } {
+            return ports;
+        }
+    }
+    if name.is_null() {
+        return String::new();
+    }
+    let mut own = PRINTER_HANDLE::default();
+    // SAFETY: valid name and out pointer; default access (USE) suffices.
+    if unsafe { OpenPrinterW(name, &mut own, null()) } == 0 {
+        return String::new();
+    }
+    // SAFETY: `own` was just opened and is closed below.
+    let ports = unsafe { query_ports(own) };
+    // SAFETY: opened above.
+    unsafe { ClosePrinter(own) };
+    ports.unwrap_or_default()
+}
+
+/// # Safety
+/// `handle` must be a valid printer handle.
+unsafe fn query_ports(handle: PRINTER_HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    // SAFETY: size query with a null buffer.
+    unsafe { GetPrinterW(handle, 2, null_mut(), 0, &mut needed) };
+    // The printer can change between calls; retry a few times.
+    for _ in 0..3 {
+        if needed == 0 || needed > 1 << 20 {
+            return None;
+        }
+        // u64 storage keeps PRINTER_INFO_2W (pointers) correctly aligned.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let size = (buffer.len() * 8) as u32;
+        // SAFETY: buffer has `size` writable, 8-byte aligned bytes.
+        let ok = unsafe { GetPrinterW(handle, 2, buffer.as_mut_ptr().cast(), size, &mut needed) };
+        if ok != 0 {
+            // SAFETY: GetPrinterW filled a PRINTER_INFO_2W at the start of
+            // the aligned buffer; its strings point into the same buffer.
+            return Some(unsafe {
+                let info = &*(buffer.as_ptr() as *const PRINTER_INFO_2W);
+                ptr_to_string(info.pPortName)
+            });
+        }
+        // SAFETY: trivially safe.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn ui_dev_query_print_ex(
@@ -520,7 +775,7 @@ unsafe extern "system" fn ui_dev_query_print_ex(
     _c: *mut c_void,
     _d: *mut c_void,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_device_capabilities(
@@ -535,7 +790,7 @@ unsafe extern "system" fn ui_device_capabilities(
     _old: u32,
     _result: *mut u32,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_upgrade_printer(
@@ -543,7 +798,7 @@ unsafe extern "system" fn ui_upgrade_printer(
     _level: u32,
     _info: *mut u8,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_printer_event(
@@ -553,7 +808,7 @@ unsafe extern "system" fn ui_printer_event(
     _flags: u32,
     _param: isize,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_driver_event(
@@ -563,7 +818,7 @@ unsafe extern "system" fn ui_driver_event(
     _info: *mut u8,
     _param: isize,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_query_color_profile(
@@ -577,7 +832,7 @@ unsafe extern "system" fn ui_query_color_profile(
     _size: *mut u32,
     _flags: *mut u32,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_font_installer_dlg_proc(
@@ -587,7 +842,7 @@ unsafe extern "system" fn ui_font_installer_dlg_proc(
     _wparam: usize,
     _lparam: isize,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
 }
 
 unsafe extern "system" fn ui_update_external_fonts(
@@ -596,241 +851,584 @@ unsafe extern "system" fn ui_update_external_fonts(
     _heap: HANDLE,
     _cartridges: *mut u16,
 ) -> Hresult {
-    E_NOTIMPL
+    ffi_guard(E_FAIL, || E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// Page table
+// ---------------------------------------------------------------------------
+
+/// State of one Rongta property page.
+struct PageState {
+    target: PortTarget,
+    /// Settings may be written: a single RongtaUSB port that the monitor
+    /// knows (so no phantom `Ports\<name>` key is ever created).
+    editable: bool,
+    info_text: String,
+    /// Setting ids in list-box order.
+    ids: Mutex<Vec<&'static str>>,
+}
+
+/// Every live property page of the process (see [`PageTable`]).
+static PAGES: PageTable<PageState> = PageTable::new();
+
+/// The page state of a dialog window, from its window property.
+///
+/// # Safety
+/// `hwnd` must be a window handle (any value is tolerated by `GetPropW`).
+unsafe fn window_page(hwnd: HWND) -> Option<Arc<PageState>> {
+    // SAFETY: GetPropW only reads the window's property list.
+    let value = unsafe { GetPropW(hwnd, PAGE_PROP) } as usize;
+    u32::try_from(value)
+        .ok()
+        .filter(|id| *id != 0)
+        .and_then(|id| PAGES.get(id))
+}
+
+/// Dialog template, built once and kept for the life of the process
+/// (property sheets may create the page dialog long after INIT).
+fn dialog_template() -> &'static [u32] {
+    static TEMPLATE: OnceLock<Vec<u32>> = OnceLock::new();
+    TEMPLATE.get_or_init(build_dialog_words)
+}
+
+/// Module handle of this DLL (not of the host EXE).
+fn dll_instance() -> HINSTANCE {
+    let mut module: HMODULE = null_mut();
+    let anchor: unsafe extern "system" fn() -> Hresult = DllCanUnloadNow;
+    // SAFETY: FROM_ADDRESS with the address of a function in this DLL;
+    // UNCHANGED_REFCOUNT means nothing has to be released.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            anchor as *const () as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 {
+        null_mut()
+    } else {
+        module
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Property page
 // ---------------------------------------------------------------------------
 
-/// State shared by the CPSUI callback and the dialog procedure.
-struct PageData {
-    printer: String,
-    port: String,
-    template: Vec<u8>,
-    /// Setting ids in list-box order.
-    ids: Vec<String>,
-    refs: u32,
-}
-
-unsafe fn release_page(data: *mut PageData) {
-    if data.is_null() {
-        return;
-    }
-    (*data).refs -= 1;
-    if (*data).refs == 0 {
-        drop(Box::from_raw(data));
-    }
-}
-
-/// Resolve the printer's port through the spooler.
-unsafe fn printer_port(printer_name: *mut u16) -> String {
-    if printer_name.is_null() {
-        return String::new();
-    }
-    let mut handle = PRINTER_HANDLE::default();
-    if OpenPrinterW(printer_name, &mut handle, null()) == 0 {
-        return String::new();
-    }
-    let mut needed = 0u32;
-    GetPrinterW(handle, 2, null_mut(), 0, &mut needed);
-    let mut port = String::new();
-    if needed > 0 {
-        let mut buffer = vec![0u8; needed as usize];
-        if GetPrinterW(handle, 2, buffer.as_mut_ptr(), needed, &mut needed) != 0 {
-            let info = &*(buffer.as_ptr() as *const PRINTER_INFO_2W);
-            if !info.pPortName.is_null() {
-                port = ptr_to_string(info.pPortName);
-            }
+/// CPSUI callback (`PFNPROPSHEETUI`) that adds the property sheet page.
+/// `lParamInit` is the page id.
+unsafe extern "system" fn page_callback(info: *mut PropsheetUiInfo, lparam: isize) -> i32 {
+    ffi_guard(0, || {
+        if info.is_null() {
+            return 0;
         }
-    }
-    ClosePrinter(handle);
-    port
+        // SAFETY: CPSUI passes a valid PROPSHEETUI_INFO.
+        let info = unsafe { &mut *info };
+        let id = id_from_lparam(info.l_param_init);
+        let (result, ret) = match info.reason {
+            PROPSHEETUI_REASON_INIT => {
+                // SAFETY: CPSUI function pointer and handle of this call.
+                let added = unsafe { add_property_page(info, id) };
+                if added > 0 {
+                    (added as usize, 1)
+                } else {
+                    // CPSUI follows a failed INIT with DESTROY, which
+                    // removes the page entry.
+                    (0, 0)
+                }
+            }
+            PROPSHEETUI_REASON_DESTROY => {
+                if let Some(id) = id {
+                    PAGES.unregister(id);
+                }
+                (1, 1)
+            }
+            // SAFETY: for SET_RESULT, lParam is a SETRESULT_INFO.
+            PROPSHEETUI_REASON_SET_RESULT => (unsafe { set_result_value(lparam) }, 1),
+            _ => (1, 1),
+        };
+        info.result = result;
+        ret
+    })
 }
 
-/// CPSUI callback used to add the property sheet page.
-unsafe extern "system" fn page_callback(info: *mut PropsheetUiInfo, _lparam: isize) -> i32 {
-    if info.is_null() {
+/// # Safety
+/// `info` must be the PROPSHEETUI_INFO of the current CPSUI call.
+unsafe fn add_property_page(info: &PropsheetUiInfo, id: Option<u32>) -> isize {
+    let (Some(add), Some(id)) = (info.pfn_com_prop_sheet, id) else {
+        return 0;
+    };
+    if PAGES.get(id).is_none() {
         return 0;
     }
-    let info = &mut *info;
-    let data = info.l_param_init as *mut PageData;
-    match info.reason {
-        PROPSHEETUI_REASON_INIT => {
-            let Some(add) = info.pfn_com_prop_sheet else {
-                return 0;
-            };
-            let mut page = PROPSHEETPAGEW {
-                dwSize: std::mem::size_of::<PROPSHEETPAGEW>() as u32,
-                dwFlags: PSP_DLGINDIRECT | PSP_USETITLE,
-                hInstance: GetModuleHandleW(null()) as _,
-                pszTitle: windows_sys::core::w!("Rongta"),
-                pfnDlgProc: Some(dialog_proc),
-                lParam: data as isize,
-                ..Default::default()
-            };
-            page.Anonymous1.pResource = (*data).template.as_mut_ptr() as *mut _;
-            let added = add(
-                info.h_com_prop_sheet,
-                CPSFUNC_ADD_PROPSHEETPAGEW,
-                &page as *const _ as isize,
-                0,
-            );
-            if added == 0 {
-                0
-            } else {
-                1
-            }
+    let mut page = PROPSHEETPAGEW {
+        dwSize: std::mem::size_of::<PROPSHEETPAGEW>() as u32,
+        dwFlags: PSP_DLGINDIRECT | PSP_USETITLE,
+        hInstance: dll_instance(),
+        pszTitle: windows_sys::core::w!("Rongta"),
+        pfnDlgProc: Some(dialog_proc),
+        lParam: id as isize,
+        ..Default::default()
+    };
+    // The template is a 'static, DWORD-aligned buffer; comctl32 only reads it.
+    page.Anonymous1.pResource = dialog_template().as_ptr() as *mut _;
+    // SAFETY: CPSUI copies the PROPSHEETPAGEW during the call.
+    unsafe {
+        add(
+            info.h_com_prop_sheet,
+            CPSFUNC_ADD_PROPSHEETPAGEW,
+            &page as *const PROPSHEETPAGEW as isize,
+            0,
+        )
+    }
+}
+
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn set_text(hwnd: HWND, id: i32, text: &str) {
+    let text = wide(text);
+    // SAFETY: NUL-terminated buffer that outlives the call.
+    unsafe { SetDlgItemTextW(hwnd, id, text.as_ptr()) };
+}
+
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
+    // SAFETY: GetDlgItem/EnableWindow tolerate any handle.
+    unsafe { EnableWindow(GetDlgItem(hwnd, id), on as i32) };
+}
+
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn current_index(hwnd: HWND) -> Option<usize> {
+    // SAFETY: list-box message on our own control.
+    let index = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0) };
+    usize::try_from(index).ok()
+}
+
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
+    // SAFETY: messages to our own controls; strings outlive the calls.
+    unsafe {
+        SendDlgItemMessageW(hwnd, ID_LIST, LB_RESETCONTENT, 0, 0);
+        let stored: std::collections::BTreeMap<String, String> = match state.target.editable_port()
+        {
+            Some(port) => registry::list_settings(port).into_iter().collect(),
+            None => Default::default(),
+        };
+        let rows = model::rows(&stored);
+        *lock(&state.ids) = rows.iter().map(|row| row.id).collect();
+        for row in &rows {
+            let text = wide(&format!("{} = {}", row.label, row.display));
+            SendDlgItemMessageW(hwnd, ID_LIST, LB_ADDSTRING, 0, text.as_ptr() as isize);
         }
-        PROPSHEETUI_REASON_DESTROY => {
-            release_page(data);
-            1
-        }
-        _ => 1,
+        let count = SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCOUNT, 0, 0).max(0) as usize;
+        let index = keep.filter(|i| *i < count).unwrap_or(0);
+        SendDlgItemMessageW(hwnd, ID_LIST, LB_SETCURSEL, index, 0);
+        load_selected(hwnd, state);
+        set_text(hwnd, ID_INFO, &state.info_text);
+        enable(hwnd, ID_LIST, true);
     }
 }
 
-unsafe fn refresh_list(hwnd: HWND, data: *mut PageData) {
-    SendDlgItemMessageW(hwnd, ID_LIST, LB_RESETCONTENT, 0, 0);
-    let stored: std::collections::BTreeMap<String, String> = if (*data).port.is_empty() {
-        Default::default()
-    } else {
-        rongta_mon::registry::list_settings(&(*data).port)
-            .into_iter()
-            .collect()
-    };
-    let rows = model::rows(&stored);
-    (*data).ids = rows.iter().map(|row| row.id.to_string()).collect();
-    for row in &rows {
-        let text = wide(&format!("{} = {}", row.label, row.display));
-        SendDlgItemMessageW(hwnd, ID_LIST, LB_ADDSTRING, 0, text.as_ptr() as isize);
-    }
-    SendDlgItemMessageW(hwnd, ID_LIST, LB_SETCURSEL, 0, 0);
-    load_selected(hwnd, data);
-    let info = if (*data).port.is_empty() {
-        format!("{}: no RongtaUSB port found.", (*data).printer)
-    } else {
-        format!("{} - port {}", (*data).printer, (*data).port)
-    };
-    let info = wide(&info);
-    SetDlgItemTextW(hwnd, ID_INFO, info.as_ptr());
+fn selected_id(state: &PageState, index: Option<usize>) -> Option<&'static str> {
+    index.and_then(|i| lock(&state.ids).get(i).copied())
 }
 
-unsafe fn load_selected(hwnd: HWND, data: *mut PageData) {
-    let index = SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0);
-    if index < 0 {
-        return;
-    }
-    let Some(id) = (*data).ids.get(index as usize).cloned() else {
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn load_selected(hwnd: HWND, state: &PageState) {
+    // SAFETY: our own dialog.
+    let index = unsafe { current_index(hwnd) };
+    let Some(id) = selected_id(state, index) else {
         return;
     };
-    let value = rongta_mon::registry::load_setting(&(*data).port, &id)
-        .or_else(|| def(&id).map(|d| d.default.to_string()))
-        .unwrap_or_default();
-    let value = wide(&value);
-    SetDlgItemTextW(hwnd, ID_VALUE, value.as_ptr());
-    let help = def(&id).map(|d| d.help).unwrap_or("");
-    let help = wide(help);
-    SetDlgItemTextW(hwnd, ID_HELP, help.as_ptr());
+    let Some(setting) = def(id) else {
+        return;
+    };
+    let secret = setting.is_secret();
+    // Secrets are write-only and never persisted here: never show a value.
+    let value = if secret {
+        String::new()
+    } else {
+        state
+            .target
+            .editable_port()
+            .and_then(|port| registry::load_setting(port, id))
+            .unwrap_or_else(|| setting.default.to_string())
+    };
+    let help = if secret {
+        format!(
+            "{} This value is never stored in the port settings. Use \"Open full tool\" to send it to the printer.",
+            setting.help
+        )
+    } else {
+        setting.help.to_string()
+    };
+    let writable = state.editable && !secret;
+    // SAFETY: our own dialog controls.
+    unsafe {
+        set_text(hwnd, ID_VALUE, &value);
+        set_text(hwnd, ID_HELP, &help);
+        enable(hwnd, ID_VALUE, writable);
+        enable(hwnd, ID_SET, writable);
+    }
 }
 
+/// # Safety
+/// `hwnd` must be a window handle or null.
 unsafe fn message(hwnd: HWND, text: &str, caption: &str, style: u32) {
     let text = wide(text);
     let caption = wide(caption);
-    MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), style);
+    // SAFETY: NUL-terminated buffers that outlive the call.
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), style) };
 }
 
-unsafe fn set_selected(hwnd: HWND, data: *mut PageData) {
-    let index = SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0);
-    if index < 0 {
-        return;
-    }
-    let Some(id) = (*data).ids.get(index as usize).cloned() else {
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn set_selected(hwnd: HWND, state: &PageState) {
+    // SAFETY: our own dialog.
+    let index = unsafe { current_index(hwnd) };
+    let Some(id) = selected_id(state, index) else {
         return;
     };
+    let Some(port) = state.target.editable_port().filter(|_| state.editable) else {
+        // SAFETY: our own dialog.
+        unsafe { message(hwnd, &state.info_text, "Rongta", MB_OK | MB_ICONWARNING) };
+        return;
+    };
+    if rongta_settings::is_secret(id) {
+        // SAFETY: our own dialog.
+        unsafe {
+            message(
+                hwnd,
+                "This setting is secret and is never stored in the port settings, which every user can read. Use \"Open full tool\" to send it to the printer.",
+                "Rongta",
+                MB_OK | MB_ICONWARNING,
+            )
+        };
+        return;
+    }
     let mut buffer = [0u16; 512];
-    let len = GetDlgItemTextW(hwnd, ID_VALUE, buffer.as_mut_ptr(), buffer.len() as i32);
-    let text = String::from_utf16_lossy(&buffer[..len as usize]);
-    match parse_value(&id, &text) {
-        Ok(value) => {
-            let raw = match value {
-                SettingValue::Bool(b) => {
-                    if b {
-                        "1".to_string()
-                    } else {
-                        "0".to_string()
-                    }
-                }
-                SettingValue::Number(n) => n.to_string(),
-                SettingValue::Text(s) => s,
-            };
-            if (*data).port.is_empty() {
-                message(
-                    hwnd,
-                    "This printer is not on a RongtaUSB port.",
-                    "Rongta",
-                    MB_OK,
-                );
-            } else if rongta_mon::registry::save_setting(&(*data).port, &id, &raw) {
-                refresh_list(hwnd, data);
+    // SAFETY: buffer of the given length.
+    let len = unsafe { GetDlgItemTextW(hwnd, ID_VALUE, buffer.as_mut_ptr(), buffer.len() as i32) };
+    let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
+    if len >= buffer.len() - 1 {
+        // SAFETY: our own dialog.
+        unsafe {
+            message(
+                hwnd,
+                "The value is too long.",
+                "Invalid value",
+                MB_OK | MB_ICONWARNING,
+            )
+        };
+        return;
+    }
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    if let Err(error) = parse_value(id, &text) {
+        // SAFETY: our own dialog.
+        unsafe { message(hwnd, &error, "Invalid value", MB_OK | MB_ICONWARNING) };
+        return;
+    }
+    match registry::try_save_setting(port, id, &text) {
+        // SAFETY: our own dialog.
+        Ok(()) => unsafe { refresh_list(hwnd, state, index) },
+        Err(error) => {
+            let text = if error.kind() == io::ErrorKind::PermissionDenied {
+                "The setting could not be stored: administrator rights are required. Open the printer properties as an administrator.".to_string()
             } else {
-                message(
-                    hwnd,
-                    "The setting could not be stored. Run printer properties as administrator.",
-                    "Rongta",
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
+                format!("The setting could not be stored: {error}")
+            };
+            // SAFETY: our own dialog.
+            unsafe { message(hwnd, &text, "Rongta", MB_OK | MB_ICONWARNING) };
         }
-        Err(error) => message(hwnd, &error, "Invalid value", MB_OK | MB_ICONWARNING),
     }
 }
 
-/// Path of `rongta-gui.exe`, preferring the copy next to this DLL.
-unsafe fn gui_path() -> String {
-    if let Some(path) = rongta_mon::registry::load_global("ToolPath") {
-        if std::path::Path::new(&path).exists() {
-            return path;
-        }
+// ---------------------------------------------------------------------------
+// Launching the full tool
+// ---------------------------------------------------------------------------
+
+/// Owned kernel handle.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and valid.
+        unsafe { CloseHandle(self.0) };
     }
-    let mut buffer = [0u16; 1024];
-    let len = GetModuleFileNameW(
-        GetModuleHandleW(null()),
-        buffer.as_mut_ptr(),
-        buffer.len() as u32,
-    );
-    if len > 0 && (len as usize) < buffer.len() {
-        let dll = String::from_utf16_lossy(&buffer[..len as usize]);
-        if let Some(dir) = std::path::Path::new(&dll).parent() {
-            let candidate = dir.join("rongta-gui.exe");
-            if candidate.exists() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "rongta-gui.exe".into()
 }
 
+/// Memory returned by an API that must be released with `LocalFree`.
+struct LocalMem(*mut c_void);
+
+impl Drop for LocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by the API with LocalAlloc.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+/// `%ProgramFiles%` from the known-folder API (never from the environment,
+/// which the user controls).
+fn program_files() -> io::Result<String> {
+    let mut path: PWSTR = null_mut();
+    // SAFETY: valid GUID and out pointer; the result is freed below.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_ProgramFiles,
+            KF_FLAG_DEFAULT as u32,
+            null_mut(),
+            &mut path,
+        )
+    };
+    // SAFETY: path is a NUL-terminated string when hr is S_OK.
+    let text = (hr == S_OK).then(|| unsafe { ptr_to_string(path) });
+    // SAFETY: CoTaskMemFree accepts null and must be called in every case.
+    unsafe { CoTaskMemFree(path as *const c_void) };
+    text.ok_or_else(|| io::Error::other(format!("Program Files folder not available (0x{hr:08X})")))
+}
+
+/// Open a file or directory for inspection without following reparse
+/// points, and pin it until the handle is closed.
+///
+/// NT enforces share modes only against handles that hold data access
+/// (read, write, execute or delete), so both handles request data access:
+///
+/// * the executable is opened with `FILE_READ_DATA | FILE_EXECUTE` and
+///   shared for reading only, so nobody can open it for writing or for
+///   `DELETE` (which a rename or delete needs) while it is open, and the
+///   open itself fails if someone already holds such a handle.
+///   `CreateProcessW`'s own open (execute, sharing read and delete) is
+///   compatible with it;
+/// * the folder is opened with `FILE_LIST_DIRECTORY` and shared for reading
+///   and writing but not deleting, so it cannot be renamed or deleted while
+///   other files in it stay usable.
+fn open_for_check(path: &str, directory: bool) -> io::Result<Handle> {
+    let name = wide(path);
+    let (access, share, flags) = if directory {
+        (
+            FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    } else {
+        (
+            FILE_READ_DATA | FILE_EXECUTE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    // SAFETY: NUL-terminated path; the handle is owned by the returned value.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            share,
+            null(),
+            OPEN_EXISTING,
+            flags,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Handle(handle))
+    }
+}
+
+/// SID as an `S-1-...` string.
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: PWSTR = null_mut();
+    // SAFETY: valid SID; the string is freed with LocalFree.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    let _free = LocalMem(text.cast());
+    // SAFETY: NUL-terminated string from ConvertSidToStringSidW.
+    Some(unsafe { ptr_to_string(text) })
+}
+
+/// Check that a handle's object is not a reparse point, has the expected
+/// type, is owned by SYSTEM/Administrators/TrustedInstaller and that its
+/// DACL lets nobody else write to it.
+fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), String> {
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle and out pointer.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return Err(format!("{path}: {}", io::Error::last_os_error()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{path} is a link or junction."));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
+        return Err(format!("{path} has the wrong type."));
+    }
+
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: valid handle; the descriptor is freed by LocalMem and owner
+    // and dacl point into it.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _free = LocalMem(descriptor);
+    if rc != 0 {
+        return Err(format!(
+            "{path}: {}",
+            io::Error::from_raw_os_error(rc as i32)
+        ));
+    }
+    // SAFETY: owner points into the descriptor.
+    let owner_sid = (!owner.is_null())
+        .then(|| unsafe { sid_string(owner) })
+        .flatten();
+    if !owner_sid.as_deref().is_some_and(policy::is_trusted_sid) {
+        return Err(format!(
+            "{path} is owned by {}, not by the administrators.",
+            owner_sid.as_deref().unwrap_or("an unknown account")
+        ));
+    }
+    if dacl.is_null() {
+        return Err(format!("{path} has no access control list."));
+    }
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut sizes: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid ACL and correctly sized out buffer.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut sizes as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(format!("{path}: {}", io::Error::last_os_error()));
+    }
+    for index in 0..sizes.AceCount {
+        let mut ace: *mut c_void = null_mut();
+        // SAFETY: index < AceCount; ace points into the ACL.
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(format!("{path}: unreadable access control entry."));
+        }
+        // SAFETY: every ACE starts with ACE_HEADER followed by the access
+        // mask; a plain allow ACE has its SID right after the mask.
+        let (header, mask) = unsafe {
+            let header = (ace as *const ACE_HEADER).read_unaligned();
+            let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
+            (header, mask)
+        };
+        let sid = if header.AceType == policy::ACE_ACCESS_ALLOWED && header.AceSize >= 12 {
+            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8) inside the ACE.
+            unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
+        } else {
+            None
+        };
+        if policy::ace_grants_untrusted_write(header.AceType, header.AceFlags, mask, sid.as_deref())
+        {
+            return Err(format!(
+                "{path} can be modified by {}.",
+                sid.as_deref().unwrap_or("other accounts")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Start `rongta-gui.exe` from `%ProgramFiles%\Rongta`, after checking that
+/// the folder and the executable are real files (no links), owned by and
+/// writable only by administrators/SYSTEM. The folder and the executable
+/// stay open (see [`open_for_check`]) until the process has been created,
+/// so neither can be written, renamed or replaced between the check and the
+/// launch.
+fn launch_gui() -> Result<(), String> {
+    let base = program_files().map_err(|e| e.to_string())?;
+    let (dir, exe) = policy::gui_location(&base)
+        .ok_or_else(|| format!("Unexpected Program Files folder {base:?}."))?;
+    let dir_handle = open_for_check(&dir, true)
+        .map_err(|e| format!("The Rongta tool is not installed in {dir} ({e})."))?;
+    check_object(&dir_handle, &dir, true)?;
+    let exe_handle =
+        open_for_check(&exe, false).map_err(|e| format!("{exe} could not be opened ({e})."))?;
+    check_object(&exe_handle, &exe, false)?;
+
+    let application = wide(&exe);
+    let mut command_line = wide(&format!("\"{exe}\""));
+    let directory = wide(&dir);
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: absolute application path (no search), mutable command line
+    // buffer, NUL-terminated directory, valid in/out structures.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            directory.as_ptr(),
+            &startup,
+            &mut process,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "{exe} could not be started ({}).",
+            io::Error::last_os_error()
+        ));
+    }
+    drop(Handle(process.hThread));
+    drop(Handle(process.hProcess));
+    drop(exe_handle);
+    drop(dir_handle);
+    Ok(())
+}
+
+/// # Safety
+/// `hwnd` must be the page dialog.
 unsafe fn open_gui(hwnd: HWND) {
-    let operation = wide("open");
-    let file = wide(&gui_path());
-    let result = ShellExecuteW(
-        hwnd,
-        operation.as_ptr(),
-        file.as_ptr(),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    );
-    if result as isize <= 32 {
-        message(
-            hwnd,
-            "rongta-gui.exe was not found next to the driver.",
-            "Rongta",
-            MB_OK | MB_ICONWARNING,
-        );
+    if let Err(error) = launch_gui() {
+        // SAFETY: our own dialog.
+        unsafe {
+            message(
+                hwnd,
+                &format!("The Rongta tool was not started.\n\n{error}"),
+                "Rongta",
+                MB_OK | MB_ICONWARNING,
+            )
+        };
     }
 }
+
+// ---------------------------------------------------------------------------
+// Dialog procedure
+// ---------------------------------------------------------------------------
 
 unsafe extern "system" fn dialog_proc(
     hwnd: HWND,
@@ -838,51 +1436,87 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: called by Windows for our page dialog.
+    ffi_guard(0, || unsafe {
+        handle_message(hwnd, message_id, wparam, lparam)
+    })
+}
+
+/// # Safety
+/// Must be called from the dialog procedure with Windows' arguments.
+unsafe fn handle_message(hwnd: HWND, message_id: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     match message_id {
         WM_INITDIALOG => {
-            let data = lparam as *mut PageData;
-            if data.is_null() {
-                return 0;
+            // For a property sheet page, lParam is the PROPSHEETPAGEW the
+            // page was created from (comctl32's copy); its lParam field
+            // holds our page id.
+            let psp = lparam as *const PROPSHEETPAGEW;
+            let candidate = (!psp.is_null())
+                // SAFETY: Windows passes a readable PROPSHEETPAGEW copy.
+                .then(|| unsafe { addr_of!((*psp).lParam).read_unaligned() });
+            match PAGES.bind(candidate) {
+                Some((id, state)) => {
+                    // SAFETY: our dialog; the property is removed in WM_DESTROY.
+                    unsafe {
+                        SetPropW(hwnd, PAGE_PROP, id as usize as HANDLE);
+                        refresh_list(hwnd, &state, None);
+                    }
+                }
+                None => {
+                    // SAFETY: our dialog.
+                    unsafe {
+                        set_text(
+                            hwnd,
+                            ID_INFO,
+                            "Internal error: the page data was not found.",
+                        );
+                        for control in [ID_LIST, ID_VALUE, ID_SET, ID_RELOAD] {
+                            enable(hwnd, control, false);
+                        }
+                    }
+                }
             }
-            (*data).refs += 1;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as usize as _);
-            refresh_list(hwnd, data);
             1
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
-            let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize as *mut PageData;
-            if data.is_null() {
-                return 0;
+            if (id, code) == (ID_OPEN, BN_CLICKED) {
+                // SAFETY: our dialog.
+                unsafe { open_gui(hwnd) };
+                return 1;
             }
-            match (id, code) {
-                (ID_LIST, LBN_SELCHANGE) => {
-                    load_selected(hwnd, data);
-                    1
+            // SAFETY: our dialog.
+            let Some(state) = (unsafe { window_page(hwnd) }) else {
+                return 0;
+            };
+            // SAFETY: our dialog; `state` is kept alive by the Arc even if
+            // the page is unregistered meanwhile.
+            unsafe {
+                match (id, code) {
+                    (ID_LIST, LBN_SELCHANGE) => {
+                        load_selected(hwnd, &state);
+                        1
+                    }
+                    (ID_SET, BN_CLICKED) => {
+                        set_selected(hwnd, &state);
+                        1
+                    }
+                    (ID_RELOAD, BN_CLICKED) => {
+                        let index = current_index(hwnd);
+                        refresh_list(hwnd, &state, index);
+                        1
+                    }
+                    _ => 0,
                 }
-                (ID_SET, BN_CLICKED) => {
-                    set_selected(hwnd, data);
-                    1
-                }
-                (ID_RELOAD, BN_CLICKED) => {
-                    refresh_list(hwnd, data);
-                    1
-                }
-                (ID_OPEN, BN_CLICKED) => {
-                    open_gui(hwnd);
-                    1
-                }
-                _ => 0,
             }
         }
         WM_DESTROY => {
-            let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize as *mut PageData;
-            if !data.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                release_page(data);
-            }
-            1
+            // The page entry itself is owned by the CPSUI callback and
+            // removed at PROPSHEETUI_REASON_DESTROY.
+            // SAFETY: our dialog.
+            unsafe { RemovePropW(hwnd, PAGE_PROP) };
+            0
         }
         _ => 0,
     }

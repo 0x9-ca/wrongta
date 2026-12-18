@@ -6,21 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 description = "Rongta USB port monitor with per-device port identity"
 
+# cdylib only: this crate is rongta_mon.dll and nothing else. Its exported
+# InitializePrintMonitor2 must never end up in another binary, so other
+# crates use rongta-monreg (registry layout and helpers) instead.
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
+rongta-monreg = { path = "../rongta-monreg" }
 rongta-usb = { workspace = true }
 rongta-settings = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Threading",
-    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_System_LibraryLoader",
-    "Win32_Devices_DeviceAndDriverInstallation",
 ] }

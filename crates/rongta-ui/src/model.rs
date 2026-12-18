@@ -13,7 +13,14 @@ pub struct SettingRow {
     pub value: String,
     /// Human readable value.
     pub display: String,
+    /// Secret setting (Wi-Fi key): never stored in the registry, never
+    /// shown, so `value` is always empty.
+    pub secret: bool,
 }
+
+/// Text shown for a secret setting. Secrets are never persisted in the
+/// port registry (which every user can read), so there is nothing to show.
+pub const SECRET_DISPLAY: &str = "(not stored)";
 
 /// Format a stored value for the UI.
 pub fn display_value(def: &SettingDef, raw: &str) -> String {
@@ -38,31 +45,35 @@ pub fn display_value(def: &SettingDef, raw: &str) -> String {
                 format!("{raw} {unit}")
             }
         }
-        Kind::Text { secret, .. } => {
-            if secret && !raw.is_empty() {
-                "********".into()
-            } else {
-                raw.to_string()
-            }
-        }
+        Kind::Text { secret: true, .. } => SECRET_DISPLAY.into(),
+        Kind::Text { .. } => raw.to_string(),
     }
 }
 
 /// Build the rows for every known setting, using stored values where
 /// available and the definition's default otherwise.
+///
+/// Secret settings never take a value from `stored`: the row carries an
+/// empty value and [`SECRET_DISPLAY`], whatever a (legacy) registry holds.
 pub fn rows(stored: &BTreeMap<String, String>) -> Vec<SettingRow> {
     SETTING_DEFS
         .iter()
         .map(|def| {
-            let value = stored
-                .get(def.id)
-                .cloned()
-                .unwrap_or_else(|| def.default.to_string());
+            let secret = def.is_secret();
+            let value = if secret {
+                String::new()
+            } else {
+                stored
+                    .get(def.id)
+                    .cloned()
+                    .unwrap_or_else(|| def.default.to_string())
+            };
             SettingRow {
                 id: def.id,
                 label: def.label,
                 display: display_value(def, &value),
                 value,
+                secret,
             }
         })
         .collect()
@@ -103,9 +114,23 @@ mod tests {
         assert_eq!(display_value(toggle, "1"), "On");
         assert_eq!(display_value(toggle, "0"), "Off");
         let key = def("wifi_key").unwrap();
-        assert_eq!(display_value(key, "secret"), "********");
+        assert_eq!(display_value(key, "secret"), SECRET_DISPLAY);
+        assert_eq!(display_value(key, ""), SECRET_DISPLAY);
         let ssid = def("wifi_ssid").unwrap();
         assert_eq!(display_value(ssid, "shop"), "shop");
+    }
+
+    #[test]
+    fn stored_secrets_are_never_exposed() {
+        let rows = rows(&map(&[("wifi_key", "hunter22"), ("wifi_ssid", "shop")]));
+        let key = rows.iter().find(|r| r.id == "wifi_key").unwrap();
+        assert!(key.secret);
+        assert_eq!(key.value, "");
+        assert_eq!(key.display, SECRET_DISPLAY);
+        let ssid = rows.iter().find(|r| r.id == "wifi_ssid").unwrap();
+        assert!(!ssid.secret);
+        assert_eq!(ssid.value, "shop");
+        assert!(rows.iter().all(|r| !r.display.contains("hunter22")));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! the settings in the normal printer property sheets and prints through the
 //! inbox UniDrv raster path.
 
-use rongta_settings::{PrinterSettings, SettingValue};
+use rongta_settings::{GpdFeature, PrinterSettings, SettingValue};
 
 use crate::models::{dots_for, DriverVariant};
 
@@ -53,18 +53,55 @@ pub fn generate_ini() -> String {
     format!("[OEMFiles]\nOEMConfigFile1={OEM_UI_DLL}\n")
 }
 
-/// Escape a GPD string literal.
+/// Escape a GPD string literal (feature and option names).
+///
+/// Characters with a meaning inside GPD strings (`"`, `<`, `>`, `%`) and
+/// control characters are dropped, so a label can never turn into hex data
+/// or a parameter reference.
 fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "'"))
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '%'))
+        .collect();
+    format!("\"{clean}\"")
 }
 
-/// Render bytes as a GPD command string: `<1B>40`.
+/// Render bytes as GPD hex data: every byte becomes `<XX>`, e.g. ESC @ is
+/// `<1B><40>`.
+///
+/// In a GPD command string only text inside `<...>` is hex; any character
+/// outside the brackets is sent literally. Every command byte this
+/// generator emits therefore goes through this function, so no byte can be
+/// sent as its ASCII digits by mistake.
 pub fn gpd_hex(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for byte in bytes {
-        out.push_str(&format!("<{byte:02X}>"));
+    bytes.iter().map(|byte| format!("<{byte:02X}>")).collect()
+}
+
+/// One piece of a GPD `*Cmd` value.
+#[derive(Debug, Clone, Copy)]
+enum Part<'a> {
+    /// Literal command bytes, written with [`gpd_hex`].
+    Bytes(&'a [u8]),
+    /// A parameter reference such as `%l{NumOfDataBytes / 24}`.
+    Param(&'a str),
+}
+
+/// Build a `*Cmd` value from bytes and parameter references. An empty
+/// command is written as `"<>"`, as in the vendor GPD.
+fn cmd_value(parts: &[Part<'_>]) -> String {
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            Part::Bytes([]) => {}
+            Part::Bytes(bytes) => out.push(format!("\"{}\"", gpd_hex(bytes))),
+            Part::Param(param) => out.push((*param).to_string()),
+        }
     }
-    out
+    if out.is_empty() {
+        "\"<>\"".to_string()
+    } else {
+        out.join(" ")
+    }
 }
 
 fn paper_option_name(width_mm: u32) -> String {
@@ -75,231 +112,331 @@ fn resolution_option_name(dpi: u32) -> String {
     format!("R{dpi}")
 }
 
-/// Generate the complete GPD text.
-pub fn generate_gpd(config: &GpdConfig) -> String {
-    let variant = config.variant;
-    let dpi = variant.dpi;
-    let mut gpd = String::new();
-    let mut push = |line: &str| {
-        gpd.push_str(line);
-        gpd.push('\n');
-    };
+/// Rows per raster band. Unidrv hands the minidriver bands of this many
+/// rows, and the `GS v 0` header announces the same height.
+pub const BAND_ROWS: u8 = 24;
 
-    push("*GPDSpecVersion: \"1.0\"");
-    push("*GPDFileVersion: \"1.0\"");
-    push(&format!("*GPDFileName: {}", quote(&config.file_name())));
-    push(&format!("*ModelName: {}", quote(&config.model_name)));
-    push(&format!("*MasterUnits: PAIR({dpi}, {dpi})"));
-    push("*PrinterType: SERIAL");
-    push("*UseSpaceForXMove?: FALSE");
-    push("*RotateCoordinate?: FALSE");
-    push("*RotateRaster?: FALSE");
-    push("");
+/// ESC @: initialize the printer.
+const CMD_INIT: [u8; 2] = [0x1B, 0x40];
+/// GS v 0, mode 0 (normal density): raster bit image. The data that follows
+/// the header is row-major, most significant bit = leftmost dot, which is
+/// Unidrv's `H_BYTE` output format.
+const CMD_RASTER: [u8; 4] = [0x1D, 0x76, 0x30, 0x00];
+/// ESC J n: feed n motion units (Unidrv's relative Y move).
+const CMD_FEED_UNITS: [u8; 2] = [0x1B, 0x4A];
+/// GS V m: cut (m = 0 full, 1 partial).
+const CMD_CUT_FULL: [u8; 3] = [0x1D, 0x56, 0x00];
+const CMD_CUT_PARTIAL: [u8; 3] = [0x1D, 0x56, 0x01];
 
-    // -- Resolution and raster path -------------------------------------
-    push("*Feature: Resolution");
-    push("{");
-    push("    *Name: \"Resolution\"");
-    push(&format!(
-        "    *DefaultOption: {}",
-        resolution_option_name(dpi)
-    ));
-    push(&format!("    *Option: {}", resolution_option_name(dpi)));
-    push("    {");
-    push(&format!("        *Name: \"{dpi} x {dpi} dpi\""));
-    push(&format!("        *DPI: PAIR({dpi}, {dpi})"));
-    push(&format!("        *TextDPI: PAIR({dpi}, {dpi})"));
-    push("        *PinsPerLogPass: 24");
-    push("        *PinsPerPhysPass: 24");
-    push("        *SpotDiameter: 100");
-    push("        *Command: CmdSendBlockData");
-    push("        {");
-    // GS v 0 0, width in bytes, 24 rows. Unidrv hands us a band of 24 rows.
-    push("            *Cmd: \"<1D>v0<00>\" %l{NumOfDataBytes / 24} \"<1800>\"");
-    push("        }");
-    push("    }");
-    push("}");
-    push("");
+/// GS W nL nH: printable area width in dots.
+fn cmd_print_width(dots: u32) -> [u8; 4] {
+    let dots = u16::try_from(dots).unwrap_or(u16::MAX).to_le_bytes();
+    [0x1D, 0x57, dots[0], dots[1]]
+}
 
-    // -- Paper size -----------------------------------------------------
-    push("*Feature: PaperSize");
-    push("{");
-    push("    *Name: \"Paper Size\"");
-    push(&format!(
-        "    *DefaultOption: {}",
-        paper_option_name(variant.paper_width_mm)
-    ));
-    for width in [58u32, 76, 80] {
-        let dots = dots_for(width, dpi);
-        push(&format!("    *Option: {}", paper_option_name(width)));
-        push("    {");
-        push(&format!("        *Name: \"{width} mm receipt\""));
-        push(&format!("        *PageDimensions: PAIR({dots}, 26182)"));
-        push(&format!("        *PrintableArea: PAIR({dots}, 26182)"));
-        push("        *PrintableOrigin: PAIR(0, 0)");
-        push("        *Command: CmdSelect");
-        push("        {");
-        push("            *Order: DOC_SETUP.10");
-        push(&format!(
-            "            *Cmd: \"<1D>57{}\"",
-            gpd_hex(&[(dots & 0xFF) as u8, (dots >> 8) as u8])
-        ));
-        push("        }");
-        push("    }");
+/// GPD feature names of the settings that are handled by dedicated
+/// features of this generator rather than generically.
+const SETTING_FEATURE_CUT: &str = "CutMode";
+const SETTING_FEATURE_FEED: &str = "FeedLines";
+const SETTING_FEATURE_PAPER_WIDTH: &str = "PaperWidth";
+
+/// Small line writer for the GPD text.
+struct Writer {
+    out: String,
+}
+
+impl Writer {
+    fn line(&mut self, indent: usize, text: &str) {
+        for _ in 0..indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
     }
-    push("}");
-    push("");
 
-    // -- Orientation ----------------------------------------------------
-    push("*Feature: Orientation");
-    push("{");
-    push("    *Name: \"Orientation\"");
-    push("    *DefaultOption: PORTRAIT");
-    push("    *Option: PORTRAIT");
-    push("    {");
-    push("        *Name: \"Portrait\"");
-    push("    }");
-    push("    *Option: LANDSCAPE_CC90");
-    push("    {");
-    push("        *Name: \"Landscape\"");
-    push("    }");
-    push("}");
-    push("");
-
-    // -- Cut ------------------------------------------------------------
-    push("*Feature: PaperCut");
-    push("{");
-    push("    *Name: \"Paper Cut\"");
-    push("    *FeatureType: DOC_PROPERTY");
-    push("    *DefaultOption: PartialAfterPage");
-    push("    *Option: PartialAfterPage");
-    push("    {");
-    push("        *Name: \"Partial cut after each page\"");
-    push("        *Command: CmdSelect");
-    push("        {");
-    push("            *Order: PAGE_FINISH.5");
-    push("            *Cmd: \"<1D>56<01>\"");
-    push("        }");
-    push("    }");
-    push("    *Option: FullAfterPage");
-    push("    {");
-    push("        *Name: \"Full cut after each page\"");
-    push("        *Command: CmdSelect");
-    push("        {");
-    push("            *Order: PAGE_FINISH.5");
-    push("            *Cmd: \"<1D>56<00>\"");
-    push("        }");
-    push("    }");
-    push("    *Option: AfterDocument");
-    push("    {");
-    push("        *Name: \"Cut at end of document\"");
-    push("        *Command: CmdSelect");
-    push("        {");
-    push("            *Order: DOC_FINISH.5");
-    push("            *Cmd: \"<1D>56<01>\"");
-    push("        }");
-    push("    }");
-    push("    *Option: NoCut");
-    push("    {");
-    push("        *Name: \"Do not cut\"");
-    push("        *Command: CmdSelect");
-    push("        {");
-    push("            *Order: PAGE_FINISH.5");
-    push("            *Cmd: \"\"");
-    push("        }");
-    push("    }");
-    push("}");
-    push("");
-
-    // -- Feed -----------------------------------------------------------
-    push("*Feature: FeedPaper");
-    push("{");
-    push("    *Name: \"Feed Lines\"");
-    push("    *FeatureType: DOC_PROPERTY");
-    push("    *DefaultOption: F3");
-    for lines in 0u8..=5 {
-        let lines_hex = gpd_hex(&[lines]);
-        push(&format!("    *Option: F{lines}"));
-        push("    {");
-        push(&format!("        *Name: \"{lines} line(s)\""));
-        push("        *Command: CmdSelect");
-        push("        {");
-        push("            *Order: PAGE_FINISH.4");
-        push(&format!("            *Cmd: \"<1B>64{lines_hex}\""));
-        push("        }");
-        push("    }");
+    /// `*Command: name { [*Order: order] *Cmd: value }`.
+    fn command(&mut self, indent: usize, name: &str, order: Option<&str>, value: &str) {
+        self.line(indent, &format!("*Command: {name}"));
+        self.line(indent, "{");
+        if let Some(order) = order {
+            self.line(indent + 1, &format!("*Order: {order}"));
+        }
+        self.line(indent + 1, &format!("*Cmd: {value}"));
+        self.line(indent, "}");
     }
-    push("}");
-    push("");
 
-    // -- Settings exposed by rongta-settings -----------------------------
-    for (order, feature) in (30u16..).zip(config.settings.gpd_features()) {
-        push(&format!("*Feature: {}", feature.name));
-        push("{");
-        push(&format!("    *Name: {}", quote(&feature.label)));
-        push(&format!(
-            "    *FeatureType: {}",
+    /// A `CmdSelect` for an option; nothing at all when `bytes` is empty
+    /// (an option without a command sends nothing).
+    fn select(&mut self, indent: usize, order: &str, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.command(
+                indent,
+                "CmdSelect",
+                Some(order),
+                &cmd_value(&[Part::Bytes(bytes)]),
+            );
+        }
+    }
+}
+
+/// Paper cut options of the `PaperCut` feature: (option, label, order, command).
+fn cut_options() -> [(&'static str, &'static str, &'static str, &'static [u8]); 4] {
+    [
+        (
+            "PartialAfterPage",
+            "Partial cut after each page",
+            "PAGE_FINISH.5",
+            &CMD_CUT_PARTIAL,
+        ),
+        (
+            "FullAfterPage",
+            "Full cut after each page",
+            "PAGE_FINISH.5",
+            &CMD_CUT_FULL,
+        ),
+        (
+            "AfterDocument",
+            "Partial cut at end of document",
+            "DOC_FINISH.5",
+            &CMD_CUT_PARTIAL,
+        ),
+        ("NoCut", "Do not cut", "PAGE_FINISH.5", &[]),
+    ]
+}
+
+/// Default `PaperCut` option for the given settings (`auto_cut`, `cut_mode`).
+fn default_cut_option(settings: &PrinterSettings) -> &'static str {
+    if !settings.get_bool("auto_cut") {
+        "NoCut"
+    } else if settings.get_u32("cut_mode") == 0 {
+        "FullAfterPage"
+    } else {
+        "PartialAfterPage"
+    }
+}
+
+/// Order of an action feature (one that moves paper or triggers hardware).
+/// Actions are never sent at `DOC_SETUP`: feeding belongs before the cut at
+/// the end of each page, everything else after the end of the document.
+fn action_order(feature: &str, index: usize) -> String {
+    if feature == SETTING_FEATURE_FEED {
+        "PAGE_FINISH.4".to_string()
+    } else {
+        format!("DOC_FINISH.{}", 10 + index)
+    }
+}
+
+/// Write one feature generated from `rongta-settings`.
+fn write_setting_feature(w: &mut Writer, feature: &GpdFeature, order: &str) {
+    w.line(0, &format!("*Feature: {}", feature.name));
+    w.line(0, "{");
+    w.line(1, &format!("*Name: {}", quote(&feature.label)));
+    w.line(
+        1,
+        &format!(
+            "*FeatureType: {}",
             if feature.printer_property {
                 "PRINTER_PROPERTY"
             } else {
                 "DOC_PROPERTY"
             }
-        ));
-        push(&format!("    *DefaultOption: V{}", feature.default));
-        for option in &feature.options {
-            push(&format!("    *Option: V{}", option.value));
-            push("    {");
-            push(&format!("        *Name: {}", quote(&option.label)));
-            push("        *Command: CmdSelect");
-            push("        {");
-            push(&format!("            *Order: DOC_SETUP.{order}"));
-            if option.command.is_empty() {
-                push("            *Cmd: \"\"");
-            } else {
-                push(&format!(
-                    "            *Cmd: \"{}\"",
-                    gpd_hex(&option.command)
-                ));
-            }
-            push("        }");
-            push("    }");
-        }
-        push("}");
-        push("");
+        ),
+    );
+    w.line(1, &format!("*DefaultOption: V{}", feature.default));
+    for option in &feature.options {
+        w.line(1, &format!("*Option: V{}", option.value));
+        w.line(1, "{");
+        w.line(2, &format!("*Name: {}", quote(&option.label)));
+        w.select(2, order, &option.command);
+        w.line(1, "}");
+    }
+    w.line(0, "}");
+    w.line(0, "");
+}
+
+/// Generate the complete GPD text.
+pub fn generate_gpd(config: &GpdConfig) -> String {
+    let variant = config.variant;
+    let dpi = variant.dpi;
+    let mut w = Writer { out: String::new() };
+
+    w.line(0, "*GPDSpecVersion: \"1.0\"");
+    w.line(0, "*GPDFileVersion: \"1.0\"");
+    w.line(0, &format!("*GPDFileName: {}", quote(&config.file_name())));
+    w.line(0, &format!("*ModelName: {}", quote(&config.model_name)));
+    w.line(0, &format!("*MasterUnits: PAIR({dpi}, {dpi})"));
+    w.line(0, "*PrinterType: SERIAL");
+    w.line(0, "*UseSpaceForXMove?: FALSE");
+    w.line(0, "*RotateCoordinate?: FALSE");
+    w.line(0, "*RotateRaster?: FALSE");
+    w.line(0, "");
+
+    // -- Raster data path ------------------------------------------------
+    // Same layout as the vendor GPD, which drives these printers through
+    // the same GS v 0 command: Unidrv sends 24-row bands as horizontal
+    // bytes (row-major, MSB = leftmost dot, 1 = black), which is exactly
+    // the GS v 0 data layout; vertical gaps are skipped with ESC J.
+    w.line(0, "*OutputDataFormat: H_BYTE");
+    w.line(0, "*OptimizeLeftBound?: FALSE");
+    w.line(0, "*CursorXAfterSendBlockData: AT_GRXDATA_END");
+    w.line(0, "*CursorYAfterSendBlockData: NO_MOVE");
+    w.line(0, "*CursorXAfterCR: AT_CURSOR_X_ORIGIN");
+    w.line(0, "*YMoveThreshold: *");
+    w.line(0, &format!("*YMoveUnit: {dpi}"));
+    w.line(0, "*EjectPageWithFF?: TRUE");
+    w.command(
+        0,
+        "CmdYMoveRelDown",
+        None,
+        &cmd_value(&[
+            Part::Bytes(&CMD_FEED_UNITS),
+            Part::Param("%c[0,255]{max_repeat(DestYRel)}"),
+        ]),
+    );
+    for name in ["CmdCR", "CmdLF", "CmdFF"] {
+        // Line and form feeds would add blank paper: vertical movement is
+        // done with CmdYMoveRelDown only.
+        w.command(0, name, None, &cmd_value(&[]));
+    }
+    w.line(0, "");
+
+    // -- Resolution and raster command -----------------------------------
+    w.line(0, "*Feature: Resolution");
+    w.line(0, "{");
+    w.line(1, "*Name: \"Resolution\"");
+    w.line(
+        1,
+        &format!("*DefaultOption: {}", resolution_option_name(dpi)),
+    );
+    w.line(1, &format!("*Option: {}", resolution_option_name(dpi)));
+    w.line(1, "{");
+    w.line(2, &format!("*Name: \"{dpi} x {dpi} dpi\""));
+    w.line(2, &format!("*DPI: PAIR({dpi}, {dpi})"));
+    w.line(2, &format!("*TextDPI: PAIR({dpi}, {dpi})"));
+    w.line(2, &format!("*PinsPerLogPass: {BAND_ROWS}"));
+    w.line(2, &format!("*PinsPerPhysPass: {BAND_ROWS}"));
+    w.line(2, "*SpotDiameter: 100");
+    // GS v 0 0 xL xH yL yH: width in bytes (the band's data size divided
+    // by its row count), height = BAND_ROWS rows.
+    w.command(
+        2,
+        "CmdSendBlockData",
+        None,
+        &cmd_value(&[
+            Part::Bytes(&CMD_RASTER),
+            Part::Param(&format!("%l{{NumOfDataBytes / {BAND_ROWS}}}")),
+            Part::Bytes(&u16::from(BAND_ROWS).to_le_bytes()),
+        ]),
+    );
+    w.line(1, "}");
+    w.line(0, "}");
+    w.line(0, "");
+
+    // -- Paper size --------------------------------------------------------
+    w.line(0, "*Feature: PaperSize");
+    w.line(0, "{");
+    w.line(1, "*Name: \"Paper Size\"");
+    w.line(
+        1,
+        &format!(
+            "*DefaultOption: {}",
+            paper_option_name(variant.paper_width_mm)
+        ),
+    );
+    for width in [58u32, 76, 80] {
+        let dots = dots_for(width, dpi);
+        w.line(1, &format!("*Option: {}", paper_option_name(width)));
+        w.line(1, "{");
+        w.line(2, &format!("*Name: \"{width} mm receipt\""));
+        w.line(2, &format!("*PageDimensions: PAIR({dots}, 26182)"));
+        w.line(2, &format!("*PrintableArea: PAIR({dots}, 26182)"));
+        w.line(2, "*PrintableOrigin: PAIR(0, 0)");
+        w.select(2, "DOC_SETUP.10", &cmd_print_width(dots));
+        w.line(1, "}");
+    }
+    w.line(0, "}");
+    w.line(0, "");
+
+    // -- Orientation -------------------------------------------------------
+    w.line(0, "*Feature: Orientation");
+    w.line(0, "{");
+    w.line(1, "*Name: \"Orientation\"");
+    w.line(1, "*DefaultOption: PORTRAIT");
+    w.line(1, "*Option: PORTRAIT");
+    w.line(1, "{");
+    w.line(2, "*Name: \"Portrait\"");
+    w.line(1, "}");
+    w.line(1, "*Option: LANDSCAPE_CC90");
+    w.line(1, "{");
+    w.line(2, "*Name: \"Landscape\"");
+    w.line(1, "}");
+    w.line(0, "}");
+    w.line(0, "");
+
+    // -- Cut ---------------------------------------------------------------
+    // Replaces the `cut_mode` / `auto_cut` settings: one feature decides
+    // whether and when to cut, so the paper is never cut twice.
+    w.line(0, "*Feature: PaperCut");
+    w.line(0, "{");
+    w.line(1, "*Name: \"Paper Cut\"");
+    w.line(1, "*FeatureType: DOC_PROPERTY");
+    w.line(
+        1,
+        &format!("*DefaultOption: {}", default_cut_option(&config.settings)),
+    );
+    for (option, label, order, bytes) in cut_options() {
+        w.line(1, &format!("*Option: {option}"));
+        w.line(1, "{");
+        w.line(2, &format!("*Name: {}", quote(label)));
+        w.select(2, order, bytes);
+        w.line(1, "}");
+    }
+    w.line(0, "}");
+    w.line(0, "");
+
+    // -- Action settings (feed, buzzer, cash drawer) -----------------------
+    // Never at DOC_SETUP: they move paper or trigger hardware.
+    let actions = config.settings.action_gpd_features();
+    for (index, feature) in actions
+        .iter()
+        .filter(|f| f.name != SETTING_FEATURE_CUT)
+        .enumerate()
+    {
+        write_setting_feature(&mut w, feature, &action_order(&feature.name, index));
     }
 
-    // -- Commands -------------------------------------------------------
-    let commands: &[(&str, &str, &str)] = &[
-        ("CmdStartJob", "JOB_SETUP.1", ""),
-        ("CmdStartDoc", "DOC_SETUP.1", "<1B>40"),
-        ("CmdStartPage", "PAGE_SETUP.1", ""),
-        ("CmdEndPage", "PAGE_FINISH.1", ""),
-        ("CmdEndDoc", "DOC_FINISH.1", ""),
-        ("CmdEndJob", "JOB_FINISH.1", ""),
-    ];
-    for (name, order_name, cmd) in commands {
-        push(&format!("*Command: {name}"));
-        push("{");
-        push(&format!("    *Order: {order_name}"));
-        push(&format!("    *Cmd: \"{cmd}\""));
-        push("}");
-    }
-    let simple: &[(&str, &str)] = &[
-        ("CmdCR", "<0D>"),
-        ("CmdLF", "<0A>"),
-        ("CmdFF", "<00>"),
-        ("CmdBoldOn", "<1B>45<01>"),
-        ("CmdBoldOff", "<1B>45<00>"),
-        ("CmdUnderlineOn", "<1B>2D<01>"),
-        ("CmdUnderlineOff", "<1B>2D<00>"),
-        ("CmdItalicOn", "<1B>34"),
-        ("CmdItalicOff", "<1B>35"),
-    ];
-    for (name, cmd) in simple {
-        push(&format!("*Command: {name} {{ *Cmd: \"{cmd}\" }}"));
+    // -- Mode settings exposed by rongta-settings --------------------------
+    // The paper width is already set by the PaperSize feature, which also
+    // decides the raster width; a second, independent width feature could
+    // only contradict it.
+    let modes = config.settings.gpd_features();
+    for (order, feature) in (30u16..).zip(
+        modes
+            .iter()
+            .filter(|f| f.name != SETTING_FEATURE_PAPER_WIDTH),
+    ) {
+        write_setting_feature(&mut w, feature, &format!("DOC_SETUP.{order}"));
     }
 
-    gpd
+    // -- Document commands ---------------------------------------------------
+    w.command(
+        0,
+        "CmdStartDoc",
+        Some("DOC_SETUP.1"),
+        &cmd_value(&[Part::Bytes(&CMD_INIT)]),
+    );
+    // Device-font emphasis. ESC/POS has no italic, so no italic commands.
+    let simple: [(&str, &[u8]); 4] = [
+        ("CmdBoldOn", &[0x1B, 0x45, 0x01]),
+        ("CmdBoldOff", &[0x1B, 0x45, 0x00]),
+        ("CmdUnderlineOn", &[0x1B, 0x2D, 0x01]),
+        ("CmdUnderlineOff", &[0x1B, 0x2D, 0x00]),
+    ];
+    for (name, bytes) in simple {
+        w.command(0, name, None, &cmd_value(&[Part::Bytes(bytes)]));
+    }
+
+    w.out
 }
 
 /// Per-port settings written by the installer for the port monitor.
@@ -329,11 +466,384 @@ mod tests {
     use super::*;
     use crate::models::DRIVER_VARIANTS;
 
+    /// A decoded `*Cmd` value: literal bytes and parameter references.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Piece {
+        Bytes(Vec<u8>),
+        Param(String),
+    }
+
+    /// One `*Cmd` of the GPD with its enclosing constructs, e.g.
+    /// `["Feature: PaperCut", "Option: NoCut", "Command: CmdSelect"]`.
+    #[derive(Debug, Clone)]
+    struct Cmd {
+        path: Vec<String>,
+        order: Option<String>,
+        pieces: Vec<Piece>,
+    }
+
+    impl Cmd {
+        fn bytes(&self) -> Vec<u8> {
+            self.pieces
+                .iter()
+                .map(|p| match p {
+                    Piece::Bytes(b) => b.clone(),
+                    Piece::Param(p) => panic!("unexpected parameter {p} in {:?}", self.path),
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        }
+    }
+
+    /// Decode a GPD quoted string. Only `<hex>` groups are allowed: a
+    /// literal character outside the brackets is reported as an error,
+    /// because Unidrv would send it as ASCII.
+    fn decode_quoted(text: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let Some(after) = rest.strip_prefix('<') else {
+                return Err(format!("literal text outside <>: {rest:?}"));
+            };
+            let end = after.find('>').ok_or("unterminated <")?;
+            let hex: String = after[..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !hex.len().is_multiple_of(2) {
+                return Err(format!("odd number of hex digits in <{hex}>"));
+            }
+            for i in (0..hex.len()).step_by(2) {
+                out.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| e.to_string())?);
+            }
+            rest = &after[end + 1..];
+        }
+        Ok(out)
+    }
+
+    /// Split a `*Cmd` value into quoted strings and parameter references.
+    fn decode_value(value: &str) -> Result<Vec<Piece>, String> {
+        let mut pieces = Vec::new();
+        let mut rest = value.trim();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix('"') {
+                let end = after.find('"').ok_or("unterminated string")?;
+                pieces.push(Piece::Bytes(decode_quoted(&after[..end])?));
+                rest = after[end + 1..].trim_start();
+            } else if rest.starts_with('%') {
+                let end = rest.find('}').ok_or("unterminated parameter")?;
+                pieces.push(Piece::Param(rest[..=end].to_string()));
+                rest = rest[end + 1..].trim_start();
+            } else {
+                return Err(format!("unexpected text {rest:?}"));
+            }
+        }
+        Ok(pieces)
+    }
+
+    /// Every `*Cmd` of a generated GPD.
+    fn commands(gpd: &str) -> Vec<Cmd> {
+        let mut stack: Vec<String> = Vec::new();
+        let mut pending: Option<String> = None;
+        let mut orders: Vec<Option<String>> = Vec::new();
+        let mut out = Vec::new();
+        for line in gpd.lines().map(str::trim) {
+            if line == "{" {
+                stack.push(pending.take().unwrap_or_default());
+                orders.push(None);
+            } else if line == "}" {
+                stack.pop().expect("unbalanced braces");
+                orders.pop();
+            } else if let Some(rest) = line.strip_prefix('*') {
+                let (key, value) = rest.split_once(':').expect("entry without colon");
+                let value = value.trim();
+                match key.trim() {
+                    "Feature" | "Option" | "Command" => {
+                        pending = Some(format!("{}: {value}", key.trim()))
+                    }
+                    "Order" => *orders.last_mut().unwrap() = Some(value.to_string()),
+                    "Cmd" => {
+                        let pieces = decode_value(value)
+                            .unwrap_or_else(|e| panic!("{stack:?}: {e} in {value}"));
+                        out.push(Cmd {
+                            path: stack.clone(),
+                            order: None,
+                            pieces,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // Attach the order (it may come before or after *Cmd).
+            if let (Some(cmd), Some(Some(order))) = (out.last_mut(), orders.last()) {
+                if cmd.path == stack && cmd.order.is_none() {
+                    cmd.order = Some(order.clone());
+                }
+            }
+        }
+        assert!(stack.is_empty(), "unbalanced braces");
+        out
+    }
+
+    fn find<'a>(cmds: &'a [Cmd], path: &[&str]) -> &'a Cmd {
+        cmds.iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("no command at {path:?}"))
+    }
+
+    fn all_gpds() -> Vec<(DriverVariant, String)> {
+        DRIVER_VARIANTS
+            .iter()
+            .map(|v| (*v, generate_gpd(&GpdConfig::for_variant(v))))
+            .collect()
+    }
+
+    #[test]
+    fn every_command_byte_is_hex_inside_brackets() {
+        for (variant, gpd) in all_gpds() {
+            // `commands` panics on any literal text outside <>.
+            let cmds = commands(&gpd);
+            assert!(cmds.len() > 20, "too few commands in {}", variant.name);
+            for line in gpd.lines().filter(|l| l.contains("*Cmd")) {
+                assert!(line.trim_start().starts_with("*Cmd: "), "{line}");
+            }
+        }
+        assert!(decode_quoted("<1B>40").is_err());
+        assert!(decode_quoted("<1D>v0<00>").is_err());
+        assert_eq!(
+            decode_quoted("<1B40><0A 0D>").unwrap(),
+            vec![0x1B, 0x40, 0x0A, 0x0D]
+        );
+    }
+
+    #[test]
+    fn document_commands_send_the_right_bytes() {
+        for (_, gpd) in all_gpds() {
+            let cmds = commands(&gpd);
+            let start = find(&cmds, &["Command: CmdStartDoc"]);
+            assert_eq!(start.bytes(), vec![0x1B, 0x40]);
+            assert_eq!(start.order.as_deref(), Some("DOC_SETUP.1"));
+            assert_eq!(
+                find(&cmds, &["Command: CmdBoldOn"]).bytes(),
+                [0x1B, 0x45, 1]
+            );
+            assert_eq!(
+                find(&cmds, &["Command: CmdBoldOff"]).bytes(),
+                [0x1B, 0x45, 0]
+            );
+            assert_eq!(
+                find(&cmds, &["Command: CmdUnderlineOn"]).bytes(),
+                [0x1B, 0x2D, 1]
+            );
+            assert_eq!(
+                find(&cmds, &["Command: CmdUnderlineOff"]).bytes(),
+                [0x1B, 0x2D, 0]
+            );
+            assert!(!gpd.contains("Italic"), "ESC/POS has no italic");
+            for name in ["CmdCR", "CmdLF", "CmdFF"] {
+                assert!(find(&cmds, &[&format!("Command: {name}")])
+                    .bytes()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn raster_commands_match_gs_v_0() {
+        for (variant, gpd) in all_gpds() {
+            let cmds = commands(&gpd);
+            let block = find(
+                &cmds,
+                &[
+                    "Feature: Resolution",
+                    &format!("Option: R{}", variant.dpi),
+                    "Command: CmdSendBlockData",
+                ],
+            );
+            assert_eq!(
+                block.pieces,
+                vec![
+                    Piece::Bytes(vec![0x1D, 0x76, 0x30, 0x00]),
+                    Piece::Param("%l{NumOfDataBytes / 24}".into()),
+                    Piece::Bytes(vec![BAND_ROWS, 0x00]),
+                ]
+            );
+            // GS v 0 takes row-major data, MSB = leftmost dot, for exactly
+            // the number of rows Unidrv puts in a band.
+            assert!(gpd.contains("*OutputDataFormat: H_BYTE"));
+            assert!(gpd.contains(&format!("*PinsPerLogPass: {BAND_ROWS}")));
+            let ymove = find(&cmds, &["Command: CmdYMoveRelDown"]);
+            assert_eq!(
+                ymove.pieces,
+                vec![
+                    Piece::Bytes(vec![0x1B, 0x4A]),
+                    Piece::Param("%c[0,255]{max_repeat(DestYRel)}".into()),
+                ]
+            );
+            assert!(gpd.contains(&format!("*YMoveUnit: {}", variant.dpi)));
+        }
+    }
+
+    #[test]
+    fn paper_size_sets_print_width_with_gs_w() {
+        for (variant, gpd) in all_gpds() {
+            let cmds = commands(&gpd);
+            for width in [58u32, 76, 80] {
+                let dots = dots_for(width, variant.dpi);
+                let cmd = find(
+                    &cmds,
+                    &[
+                        "Feature: PaperSize",
+                        &format!("Option: P{width}"),
+                        "Command: CmdSelect",
+                    ],
+                );
+                assert_eq!(
+                    cmd.bytes(),
+                    vec![0x1D, 0x57, (dots & 0xFF) as u8, (dots >> 8) as u8]
+                );
+                assert_eq!(cmd.order.as_deref(), Some("DOC_SETUP.10"));
+            }
+            assert!(gpd.contains(&format!("*DefaultOption: P{}", variant.paper_width_mm)));
+            assert!(
+                !gpd.contains("*Feature: PaperWidth"),
+                "duplicate width feature"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_and_feed_send_gs_v_and_esc_d() {
+        let gpd = generate_gpd(&GpdConfig::for_variant(&DRIVER_VARIANTS[2]));
+        let cmds = commands(&gpd);
+        let cut = |option: &str| {
+            cmds.iter()
+                .find(|c| {
+                    c.path
+                        == [
+                            "Feature: PaperCut",
+                            &format!("Option: {option}"),
+                            "Command: CmdSelect",
+                        ]
+                })
+                .cloned()
+        };
+        let partial = cut("PartialAfterPage").unwrap();
+        assert_eq!(partial.bytes(), [0x1D, 0x56, 0x01]);
+        assert_eq!(partial.order.as_deref(), Some("PAGE_FINISH.5"));
+        let full = cut("FullAfterPage").unwrap();
+        assert_eq!(full.bytes(), [0x1D, 0x56, 0x00]);
+        let doc = cut("AfterDocument").unwrap();
+        assert_eq!(doc.bytes(), [0x1D, 0x56, 0x01]);
+        assert_eq!(doc.order.as_deref(), Some("DOC_FINISH.5"));
+        assert!(cut("NoCut").is_none(), "no cut must send nothing");
+        // Defaults: auto_cut on, partial cut.
+        assert!(gpd.contains("*DefaultOption: PartialAfterPage"));
+        // The cut_mode setting is covered by PaperCut, not a second feature.
+        assert!(!gpd.contains("*Feature: CutMode"));
+
+        for lines in 0u8..=10 {
+            let feed = find(
+                &cmds,
+                &[
+                    "Feature: FeedLines",
+                    &format!("Option: V{lines}"),
+                    "Command: CmdSelect",
+                ],
+            );
+            assert_eq!(feed.bytes(), [0x1B, 0x64, lines]);
+            assert_eq!(feed.order.as_deref(), Some("PAGE_FINISH.4"));
+        }
+        assert!(gpd.contains("*DefaultOption: V3"));
+    }
+
+    #[test]
+    fn cut_default_follows_the_settings() {
+        let mut config = GpdConfig::for_variant(&DRIVER_VARIANTS[2]);
+        config.settings.set_bool("auto_cut", false).unwrap();
+        assert!(generate_gpd(&config).contains("*DefaultOption: NoCut"));
+        config.settings.set_bool("auto_cut", true).unwrap();
+        config.settings.set_u32("cut_mode", 0).unwrap();
+        assert!(generate_gpd(&config).contains("*DefaultOption: FullAfterPage"));
+    }
+
+    #[test]
+    fn actions_are_never_sent_at_setup() {
+        for (_, gpd) in all_gpds() {
+            let cmds = commands(&gpd);
+            for cmd in &cmds {
+                let order = cmd.order.as_deref().unwrap_or("");
+                let feature = cmd.path.first().map(String::as_str).unwrap_or("");
+                if matches!(
+                    feature,
+                    "Feature: PaperCut"
+                        | "Feature: FeedLines"
+                        | "Feature: Buzzer"
+                        | "Feature: CashDrawer"
+                ) {
+                    assert!(
+                        order.starts_with("PAGE_FINISH") || order.starts_with("DOC_FINISH"),
+                        "{:?} at {order}",
+                        cmd.path
+                    );
+                }
+                if order.ends_with("_SETUP") || order.contains("_SETUP.") {
+                    let bytes: Vec<u8> = cmd
+                        .pieces
+                        .iter()
+                        .filter_map(|p| match p {
+                            Piece::Bytes(b) => Some(b.clone()),
+                            Piece::Param(_) => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .concat();
+                    for action in [[0x1D, 0x56], [0x1B, 0x64], [0x1B, 0x42], [0x1B, 0x70]] {
+                        assert!(
+                            !bytes.windows(2).any(|w| w == action),
+                            "{:?} sends an action at {order}",
+                            cmd.path
+                        );
+                    }
+                }
+            }
+            let drawer = find(
+                &cmds,
+                &["Feature: CashDrawer", "Option: V1", "Command: CmdSelect"],
+            );
+            assert_eq!(drawer.bytes(), [0x1B, 0x70, 0x00, 0x19, 0xFF]);
+            assert!(drawer.order.as_deref().unwrap().starts_with("DOC_FINISH."));
+            // "Off" options send nothing at all.
+            assert!(!cmds
+                .iter()
+                .any(|c| c.path == ["Feature: CashDrawer", "Option: V0", "Command: CmdSelect"]));
+            assert!(!cmds
+                .iter()
+                .any(|c| c.path == ["Feature: Buzzer", "Option: V0", "Command: CmdSelect"]));
+        }
+    }
+
+    #[test]
+    fn settings_appear_as_windows_features() {
+        let gpd = generate_gpd(&GpdConfig::for_variant(&DRIVER_VARIANTS[2]));
+        for feature in ["PrintDensity", "PrintSpeed", "CodePage", "Font", "PaperCut"] {
+            assert!(
+                gpd.contains(&format!("*Feature: {feature}")),
+                "missing {feature}"
+            );
+        }
+        let cmds = commands(&gpd);
+        // 8 -> density command GS ( K 02 00 31 08
+        let density = find(
+            &cmds,
+            &["Feature: PrintDensity", "Option: V8", "Command: CmdSelect"],
+        );
+        assert_eq!(density.bytes(), [0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, 0x08]);
+        assert!(density.order.as_deref().unwrap().starts_with("DOC_SETUP."));
+    }
+
     #[test]
     fn every_variant_generates_balanced_gpd() {
-        for variant in DRIVER_VARIANTS {
-            let config = GpdConfig::for_variant(variant);
-            let gpd = generate_gpd(&config);
+        for (variant, gpd) in all_gpds() {
             let mut depth = 0i32;
             for c in gpd.chars() {
                 match c {
@@ -351,37 +861,10 @@ mod tests {
     }
 
     #[test]
-    fn default_paper_matches_variant() {
-        for variant in DRIVER_VARIANTS {
-            let gpd = generate_gpd(&GpdConfig::for_variant(variant));
-            assert!(gpd.contains(&format!("*DefaultOption: P{}", variant.paper_width_mm)));
-        }
-    }
-
-    #[test]
-    fn settings_appear_as_windows_features() {
-        let gpd = generate_gpd(&GpdConfig::for_variant(&DRIVER_VARIANTS[2]));
-        for feature in [
-            "PrintDensity",
-            "PrintSpeed",
-            "PaperWidth",
-            "CodePage",
-            "Font",
-            "PaperCut",
-        ] {
-            assert!(
-                gpd.contains(&format!("*Feature: {feature}")),
-                "missing {feature}"
-            );
-        }
-        // 8 -> density command GS ( K 02 00 31 08
-        assert!(gpd.contains("<1D><28><4B><02><00><31><08>"));
-    }
-
-    #[test]
-    fn option_names_and_commands_are_unique_per_feature() {
+    fn option_names_are_unique_per_feature() {
         let config = GpdConfig::for_variant(&DRIVER_VARIANTS[2]);
-        let features = config.settings.gpd_features();
+        let mut features = config.settings.gpd_features();
+        features.extend(config.settings.action_gpd_features());
         for feature in features {
             let mut values: Vec<u32> = feature.options.iter().map(|o| o.value).collect();
             values.sort_unstable();
@@ -396,6 +879,19 @@ mod tests {
     }
 
     #[test]
+    fn names_cannot_inject_gpd_syntax() {
+        assert_eq!(quote("a\"b<1B>%c\n"), "\"ab1Bc\"");
+    }
+
+    #[test]
+    fn gpd_hex_wraps_every_byte() {
+        assert_eq!(gpd_hex(&[0x1B, 0x40]), "<1B><40>");
+        assert_eq!(gpd_hex(&[]), "");
+        assert_eq!(cmd_value(&[]), "\"<>\"");
+        assert_eq!(cmd_print_width(576), [0x1D, 0x57, 0x40, 0x02]);
+    }
+
+    #[test]
     fn ini_matches_gpd_and_lists_ui_dll() {
         let config = GpdConfig::for_variant(&DRIVER_VARIANTS[2]);
         assert_eq!(config.ini_file_name(), "RONGTA_80_203.INI");
@@ -405,9 +901,11 @@ mod tests {
     }
 
     #[test]
-    fn raster_command_uses_block_height() {
-        let gpd = generate_gpd(&GpdConfig::for_variant(&DRIVER_VARIANTS[2]));
-        assert!(gpd.contains("%l{NumOfDataBytes / 24}"));
-        assert!(gpd.contains("<1800>"));
+    fn port_settings_never_include_secrets() {
+        let mut settings = PrinterSettings::default();
+        let _ = settings.set_text("wifi_key", "hunter22");
+        let values = port_settings(&settings);
+        assert!(!values.iter().any(|(id, _)| rongta_settings::is_secret(id)));
+        assert!(!values.iter().any(|(_, v)| v == "hunter22"));
     }
 }

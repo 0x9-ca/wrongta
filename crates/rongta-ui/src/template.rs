@@ -51,7 +51,7 @@ impl Builder {
         self.u16(0);
     }
     fn align4(&mut self) {
-        while self.0.len() % 4 != 0 {
+        while !self.0.len().is_multiple_of(4) {
             self.u16(0);
         }
     }
@@ -155,6 +155,22 @@ pub fn build_dialog() -> Vec<u8> {
     b.0
 }
 
+/// [`build_dialog`] packed into `u32` words.
+///
+/// `DLGTEMPLATE` must be DWORD aligned, which a `Vec<u8>` does not
+/// guarantee. The template length is always a multiple of two; a trailing
+/// half word is zero padded.
+pub fn build_dialog_words() -> Vec<u32> {
+    build_dialog()
+        .chunks(4)
+        .map(|chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u32::from_le_bytes(word)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +217,7 @@ mod tests {
 
         let mut ids = Vec::new();
         for _ in 0..count {
-            while at % 4 != 0 {
+            while !at.is_multiple_of(4) {
                 read_u16(&data, &mut at);
             }
             read_u32(&data, &mut at); // style
@@ -220,5 +236,15 @@ mod tests {
             ids,
             vec![ID_INFO, ID_LIST, ID_VALUE, ID_SET, ID_RELOAD, ID_OPEN, ID_HELP]
         );
+    }
+
+    #[test]
+    fn word_template_matches_bytes() {
+        let bytes = build_dialog();
+        let words = build_dialog_words();
+        assert_eq!(words.len(), bytes.len().div_ceil(4));
+        let packed: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&packed[..bytes.len()], &bytes[..]);
+        assert!(packed[bytes.len()..].iter().all(|&b| b == 0));
     }
 }

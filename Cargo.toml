@@ -8,6 +8,7 @@ members = [
     "crates/rongta-gui",
     "crates/rongta-driver",
     "crates/rongta-ui",
+    "crates/rongta-monreg",
     "crates/rongta-mon",
     "crates/rongta-tool",
 ]
@@ -15,7 +16,10 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+# Real MSRV. Needs >= 1.81 so a panic reaching an extern "C"/"system"
+# boundary aborts instead of unwinding into spoolsv.exe / the COM host (UB
+# before 1.81); rongta-gui's eframe/egui 0.38 dependencies need 1.95.
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -23,3 +27,11 @@ rongta-usb = { path = "crates/rongta-usb" }
 rongta-escpos = { path = "crates/rongta-escpos" }
 rongta-settings = { path = "crates/rongta-settings" }
 windows-sys = { version = "0.61", default-features = false }
+
+[profile.release]
+# Keep integer-overflow checks in the shipped binaries: rongta_mon.dll parses
+# spooler/XcvData/USB input inside spoolsv.exe, and a contained panic (the FFI
+# entry points use catch_unwind) is far better than a silently wrapped length.
+overflow-checks = true
+# Unwinding (not abort) so the catch_unwind guards at the FFI boundary work.
+panic = "unwind"

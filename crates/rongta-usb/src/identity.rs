@@ -11,8 +11,24 @@
 //!
 //! The identity is also embedded in the port name so every printer gets its
 //! own port and its own open handle.
+//!
+//! # Sanitized form
+//!
+//! Identity values come from the device (serial) or from Windows (instance
+//! path) and end up in port names and registry key names. Every value is
+//! therefore stored in a *sanitized form*:
+//!
+//! * A value made only of `[A-Za-z0-9-_.&]` and at most `max` characters long
+//!   is kept unchanged.
+//! * Anything else has every other character replaced by `_`, is truncated,
+//!   and gets `~` plus a 16-digit hash of the original value appended. `~`
+//!   never appears in an unchanged value, so two different raw values cannot
+//!   map to the same sanitized form unless their hashes collide.
+//!
+//! Identities are compared exactly (case-sensitively) on that form.
 
 use std::fmt;
+use std::str::FromStr;
 
 /// Prefix used by the original port monitor ("RongtaUSB PORT:").
 ///
@@ -20,7 +36,22 @@ use std::fmt;
 /// suffix is now the stable device identity instead of an enumeration index.
 pub const PORT_PREFIX: &str = "RongtaUSB PORT:";
 
+/// Longest sanitized serial number, including a hash suffix.
+pub const MAX_SERIAL_TOKEN_LEN: usize = 64;
+
+/// Longest sanitized instance path, including a hash suffix.
+pub const MAX_INSTANCE_TOKEN_LEN: usize = 128;
+
+/// Longest value kept for one IEEE-1284 field (characters).
+pub const MAX_1284_FIELD_LEN: usize = 256;
+
+/// `~` plus 16 hex digits.
+const HASH_SUFFIX_LEN: usize = 17;
+
 /// Parsed IEEE-1284 device identification string.
+///
+/// Every value has control characters (including NUL) removed, surrounding
+/// whitespace trimmed and is limited to [`MAX_1284_FIELD_LEN`] characters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ieee1284Id {
     pub manufacturer: Option<String>,
@@ -36,84 +67,149 @@ pub struct Ieee1284Id {
 impl Ieee1284Id {
     /// Parse a 1284 ID string such as `MFG:Rongta;MDL:RP80;CMD:ESC/POS;SN:42;`.
     ///
-    /// Keys are case-insensitive and may repeat; the last value wins, which is
-    /// what Windows' own parser does. Values that are legal HEX strings are
-    /// decoded as documented by IEEE 1284.
+    /// Keys are case-insensitive, accept the long IEEE 1284 spellings
+    /// (`MANUFACTURER`, `MODEL`, ...) and may repeat; the last value wins,
+    /// which is what Windows' own parser does. Values are taken literally:
+    /// IEEE 1284 defines no hex encoding of values, so none is applied.
     pub fn parse(raw: &str) -> Self {
         let mut id = Ieee1284Id::default();
         for field in raw.split(';') {
-            let Some((key, value)) = field.split_once(':') else { continue };
-            let key = key.trim();
+            let Some((key, value)) = field.split_once(':') else {
+                continue;
+            };
+            let key = clean_field(key);
             if key.is_empty() {
                 continue;
             }
-            let value = decode_value(value.trim());
+            let value = clean_field(value);
             match key.to_ascii_uppercase().as_str() {
-                "MFG" => id.manufacturer = Some(value),
-                "MDL" => id.model = Some(value),
-                "CMD" => id.command_set = Some(value),
-                "CLS" => id.class = Some(value),
-                "DES" => id.description = Some(value),
-                "SN" => id.serial = Some(value),
-                _ => id.extra.push((key.to_string(), value)),
+                "MFG" | "MANUFACTURER" => id.manufacturer = Some(value),
+                "MDL" | "MODEL" => id.model = Some(value),
+                "CMD" | "COMMAND SET" => id.command_set = Some(value),
+                "CLS" | "CLASS" => id.class = Some(value),
+                "DES" | "DESCRIPTION" => id.description = Some(value),
+                "SN" | "SERN" | "SERIALNUMBER" | "SERIAL NUMBER" => id.serial = Some(value),
+                _ => id.extra.push((key, value)),
             }
         }
         id
     }
 
+    /// Parse the raw output buffer of `IOCTL_USBPRINT_GET_1284_ID`.
+    ///
+    /// usbprint.sys returns the USB printer-class `GET_DEVICE_ID` response:
+    /// a 2-byte big-endian length followed by the ID string. IEEE 1284 says
+    /// the length includes the two length bytes; some firmware counts only
+    /// the string. Both are accepted by clamping the declared length to the
+    /// bytes actually returned. Bytes after the declared end are ignored.
+    ///
+    /// Like CUPS, a big-endian length that exceeds the bytes returned is
+    /// re-read as little-endian (some firmware sends it that way). Only when
+    /// neither reading fits and the buffer starts like `KEY:` is the
+    /// response taken to have no length prefix at all.
+    ///
+    /// Returns `None` when the buffer is too short or holds no ID.
+    pub fn from_device_response(buf: &[u8]) -> Option<Self> {
+        let [b0, b1, rest @ ..] = buf else {
+            return None;
+        };
+        let big = usize::from(u16::from_be_bytes([*b0, *b1]));
+        let little = usize::from(u16::from_le_bytes([*b0, *b1]));
+        let declared = [big, little].into_iter().find(|&n| n <= buf.len());
+        let body = match declared {
+            Some(n) => &rest[..n.min(rest.len())],
+            None if starts_with_key(buf) => buf,
+            None => rest,
+        };
+        let text = String::from_utf8_lossy(body);
+        let text = text.trim_end_matches('\0');
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(Self::parse(text))
+    }
+
     /// Serial number, trimmed and with empty values dropped.
     pub fn serial(&self) -> Option<&str> {
-        self.serial.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        self.serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
-/// IEEE-1284 values may be stored as hexadecimal when they contain `;`, `:`,
-/// control characters or non-ASCII bytes. Decode only unambiguous HEX values.
-fn decode_value(value: &str) -> String {
-    let is_hex = value.len() >= 2
-        && value.len() % 2 == 0
-        && value.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_hex {
-        let bytes: Vec<u8> = value
-            .as_bytes()
-            .chunks(2)
-            .filter_map(|pair| {
-                let hi = (pair[0] as char).to_digit(16)?;
-                let lo = (pair[1] as char).to_digit(16)?;
-                Some((hi * 16 + lo) as u8)
-            })
-            .collect();
-        if let Ok(text) = String::from_utf8(bytes) {
-            if text.chars().all(|c| !c.is_control()) {
-                return text;
-            }
-        }
-    }
-    value.to_string()
+/// True when `buf` starts with a 1284 key and its colon (`MFG:`,
+/// `COMMAND SET:`), i.e. it is an ID string without a length prefix.
+fn starts_with_key(buf: &[u8]) -> bool {
+    const MAX_KEY_LEN: usize = 32;
+    buf.iter()
+        .take(MAX_KEY_LEN + 1)
+        .position(|&b| b == b':')
+        .is_some_and(|colon| {
+            colon > 0
+                && buf[..colon]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b' ')
+        })
+}
+
+/// Remove control characters, trim and bound one key or value.
+fn clean_field(value: &str) -> String {
+    let cleaned: String = value.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(MAX_1284_FIELD_LEN).collect()
 }
 
 /// Stable identity of one physical USB printer.
+///
+/// Values built with [`DeviceId::serial`], [`DeviceId::instance`],
+/// [`DeviceId::from_parts`] or parsed with [`FromStr`] are always in the
+/// sanitized form described in the module documentation, so they can be
+/// compared with `==`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DeviceId {
-    /// Serial number reported by the printer firmware.
+    /// Serial number reported by the printer firmware (sanitized form).
     Serial(String),
-    /// USB instance path, used when no serial number is available.
+    /// USB instance path, used when no unique serial number is available
+    /// (sanitized form).
     Instance(String),
 }
 
 impl DeviceId {
+    /// Serial identity for a raw serial number.
+    pub fn serial(raw: &str) -> Self {
+        DeviceId::Serial(sanitize_component(raw.trim(), MAX_SERIAL_TOKEN_LEN))
+    }
+
+    /// Instance identity for a raw USB instance path.
+    pub fn instance(raw: &str) -> Self {
+        DeviceId::Instance(sanitize_component(raw, MAX_INSTANCE_TOKEN_LEN))
+    }
+
+    /// Serial identity when a non-empty serial exists, else instance identity.
     pub fn from_parts(serial: Option<&str>, instance: &str) -> Self {
         match serial.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(serial) => DeviceId::Serial(serial.to_string()),
-            None => DeviceId::Instance(instance.to_string()),
+            Some(serial) => DeviceId::serial(serial),
+            None => DeviceId::instance(instance),
+        }
+    }
+
+    /// This identity in sanitized form (a no-op for values built by the
+    /// constructors; normalizes values built from the variants directly).
+    pub fn normalized(&self) -> Self {
+        match self {
+            DeviceId::Serial(s) => DeviceId::serial(s),
+            DeviceId::Instance(s) => DeviceId::instance(s),
         }
     }
 
     /// Short, filesystem- and registry-safe token used in port names.
+    ///
+    /// Never contains a backslash, comma, colon, whitespace or control
+    /// character and is at most `3 + MAX_INSTANCE_TOKEN_LEN` characters.
     pub fn token(&self) -> String {
-        match self {
-            DeviceId::Serial(s) => format!("SN-{}", sanitize(s)),
-            DeviceId::Instance(s) => format!("ID-{}", sanitize(s)),
+        match self.normalized() {
+            DeviceId::Serial(s) => format!("SN-{s}"),
+            DeviceId::Instance(s) => format!("ID-{s}"),
         }
     }
 
@@ -132,17 +228,110 @@ impl fmt::Display for DeviceId {
     }
 }
 
-/// Replace characters that are not valid in a port or registry key name.
-fn sanitize(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
+/// Error returned when a string is not a `serial:` / `instance:` identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseDeviceIdError;
+
+impl fmt::Display for ParseDeviceIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("device identity must start with `serial:` or `instance:` and not be empty")
     }
-    out
+}
+
+impl std::error::Error for ParseDeviceIdError {}
+
+impl FromStr for DeviceId {
+    type Err = ParseDeviceIdError;
+
+    /// Parse the [`Display`](fmt::Display) form (`serial:<s>` or
+    /// `instance:<s>`), normalizing the value to the sanitized form.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(rest) = s.strip_prefix("serial:") {
+            if !rest.trim().is_empty() {
+                return Ok(DeviceId::serial(rest));
+            }
+        } else if let Some(rest) = s.strip_prefix("instance:") {
+            if !rest.is_empty() {
+                return Ok(DeviceId::instance(rest));
+            }
+        }
+        Err(ParseDeviceIdError)
+    }
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '&')
+}
+
+/// True when `value` already is a sanitized component of at most `max`
+/// characters: either plain token characters, or token characters followed
+/// by `~` and 16 lowercase hex digits.
+fn is_sanitized(value: &str, max: usize) -> bool {
+    if value.is_empty() || value.len() > max {
+        return false;
+    }
+    if value.chars().all(is_token_char) {
+        return true;
+    }
+    match value.rsplit_once('~') {
+        Some((body, hash)) => {
+            body.chars().all(is_token_char)
+                && hash.len() == HASH_SUFFIX_LEN - 1
+                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        None => false,
+    }
+}
+
+/// Map an arbitrary value to its sanitized form (see module docs).
+///
+/// Idempotent: a sanitized value is returned unchanged.
+pub(crate) fn sanitize_component(raw: &str, max: usize) -> String {
+    debug_assert!(max > HASH_SUFFIX_LEN);
+    if is_sanitized(raw, max) {
+        return raw.to_string();
+    }
+    let body: String = raw
+        .chars()
+        .map(|c| if is_token_char(c) { c } else { '_' })
+        .take(max - HASH_SUFFIX_LEN)
+        .collect();
+    format!("{body}~{:016x}", fnv1a64(raw.as_bytes()))
+}
+
+/// Token mapping used by versions before 0.2: every character outside
+/// `[A-Za-z0-9-_.]` became `_`, without a length bound or hash. Several
+/// values can map to one token (`5&2&0` and `5_2_0`), so this is only used to
+/// recognize ports and files that those versions created.
+pub fn legacy_token(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Port name that versions before 0.2 gave a device identified by its USB
+/// instance path (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). Those versions never
+/// obtained serial numbers, so every port they created has this form.
+pub fn legacy_instance_port_name(instance: &str) -> String {
+    format!("{PORT_PREFIX}ID-{}", legacy_token(instance))
+}
+
+/// 64-bit FNV-1a. Stable across Rust versions and platforms, unlike
+/// `DefaultHasher`, which matters because the result is persisted in port
+/// names and lock names.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes
+        .iter()
+        .fold(OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME))
 }
 
 /// Extract the USB instance path from a device interface path such as
@@ -173,6 +362,17 @@ pub fn vid_pid_from_path(path: &str) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
 
+    fn assert_port_name_safe(name: &str) {
+        let token = name.strip_prefix(PORT_PREFIX).expect("prefix");
+        assert!(name.len() < 200, "{name} too long");
+        assert!(
+            token
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, '\\' | ',' | ':' | '/' | ';')),
+            "unsafe token {token:?}"
+        );
+    }
+
     #[test]
     fn parses_typical_1284_string() {
         let id = Ieee1284Id::parse("MFG:Rongta;MDL:RP80;CMD:ESC/POS,ESCPOS;SN:ABC123;");
@@ -182,10 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn decodes_hex_values() {
-        let id = Ieee1284Id::parse("MFG:526f6e677461;MDL:52503830;");
+    fn parses_long_key_spellings() {
+        let id = Ieee1284Id::parse("MANUFACTURER:Rongta;MODEL:RP58;COMMAND SET:ESC/POS;");
         assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
-        assert_eq!(id.model.as_deref(), Some("RP80"));
+        assert_eq!(id.model.as_deref(), Some("RP58"));
+        assert_eq!(id.command_set.as_deref(), Some("ESC/POS"));
+    }
+
+    #[test]
+    fn does_not_hex_decode_values() {
+        let id = Ieee1284Id::parse("MFG:526f6e677461;SN:41424344;");
+        assert_eq!(id.manufacturer.as_deref(), Some("526f6e677461"));
+        assert_eq!(id.serial(), Some("41424344"));
+        assert_ne!(
+            DeviceId::from_parts(Some("41424344"), "x"),
+            DeviceId::from_parts(Some("ABCD"), "x")
+        );
     }
 
     #[test]
@@ -194,6 +406,107 @@ mod tests {
         assert_eq!(id.manufacturer.as_deref(), Some(""));
         assert_eq!(id.serial(), None);
         assert_eq!(id.description.as_deref(), Some("Thermal printer"));
+    }
+
+    #[test]
+    fn strips_control_characters_and_bounds_fields() {
+        let long = "M".repeat(5000);
+        let id = Ieee1284Id::parse(&format!("MFG:Ron\u{0}gta\r\n;MDL:{long};SN:\u{1b}X1\u{7};"));
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.model.as_ref().unwrap().len(), MAX_1284_FIELD_LEN);
+        assert_eq!(id.serial(), Some("X1"));
+    }
+
+    #[test]
+    fn device_response_strips_length_prefix() {
+        let body = b"MFG:Rongta;MDL:RP80;SN:X1;";
+        // IEEE 1284 convention: length includes the 2 prefix bytes.
+        let mut buf = ((body.len() + 2) as u16).to_be_bytes().to_vec();
+        buf.extend_from_slice(body);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), Some("X1"));
+        assert!(id.extra.is_empty());
+
+        // Length that counts only the string.
+        let mut buf = (body.len() as u16).to_be_bytes().to_vec();
+        buf.extend_from_slice(body);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), Some("X1"));
+    }
+
+    #[test]
+    fn device_response_serial_first_and_low_byte_is_separator() {
+        // 0x3A is ':' and 0x3B is ';' - the prefix must never be parsed.
+        let mut body = b"SN:ABC;MFG:Rongta;".to_vec();
+        body.resize(0x3A - 2, b' ');
+        let mut buf = vec![0x00, 0x3A];
+        buf.extend_from_slice(&body);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), Some("ABC"));
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+    }
+
+    #[test]
+    fn device_response_ignores_bytes_past_declared_length() {
+        let body = b"MFG:Rongta;";
+        let mut buf = ((body.len() + 2) as u16).to_be_bytes().to_vec();
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(b"SN:junk;");
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), None);
+    }
+
+    #[test]
+    fn device_response_with_little_endian_length() {
+        // 0x45 0x00: big-endian that is 17664, far more than was returned;
+        // little-endian it is the real length 69.
+        let mut body = b"MFG:Rongta;MDL:RP80;SN:LE1;".to_vec();
+        body.resize(0x45 - 2, b' ');
+        let mut buf = vec![0x45, 0x00];
+        buf.extend_from_slice(&body);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), Some("LE1"));
+        assert!(id.extra.is_empty(), "{:?}", id.extra);
+
+        // Serial first, length counting only the string, little-endian.
+        let body = b"SN:LE2;MFG:Rongta;".to_vec();
+        let mut buf = (body.len() as u16).to_le_bytes().to_vec();
+        buf.extend_from_slice(&body);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), Some("LE2"));
+        assert!(id.extra.is_empty(), "{:?}", id.extra);
+    }
+
+    #[test]
+    fn device_response_prefix_that_fits_nowhere_is_skipped() {
+        // Neither byte order fits and the buffer does not start like a key:
+        // the two bytes are a (bad) prefix, not part of the first key.
+        let mut buf = vec![0x7F, 0x7F];
+        buf.extend_from_slice(b"MFG:Rongta;SN:X;");
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), Some("X"));
+    }
+
+    #[test]
+    fn device_response_rejects_short_or_empty() {
+        assert_eq!(Ieee1284Id::from_device_response(&[]), None);
+        assert_eq!(Ieee1284Id::from_device_response(&[0x00]), None);
+        assert_eq!(Ieee1284Id::from_device_response(&[0x00, 0x02]), None);
+        assert_eq!(
+            Ieee1284Id::from_device_response(&[0x00, 0x10, 0, 0, 0]),
+            None
+        );
+    }
+
+    #[test]
+    fn device_response_without_prefix_is_accepted() {
+        let id = Ieee1284Id::from_device_response(b"MFG:Rongta;SN:Z9;").unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), Some("Z9"));
     }
 
     #[test]
@@ -207,7 +520,8 @@ mod tests {
     fn identity_falls_back_to_instance() {
         let id = DeviceId::from_parts(None, "5&2a5d1e1&0&2");
         assert_eq!(id, DeviceId::Instance("5&2a5d1e1&0&2".into()));
-        assert_eq!(id.port_name(), "RongtaUSB PORT:ID-5_2a5d1e1_0_2");
+        assert_eq!(id.port_name(), "RongtaUSB PORT:ID-5&2a5d1e1&0&2");
+        assert_port_name_safe(&id.port_name());
     }
 
     #[test]
@@ -219,8 +533,98 @@ mod tests {
     }
 
     #[test]
+    fn sanitizing_is_injective_for_distinct_raw_values() {
+        let raws = ["A:1", "A/1", "A 1", "A_1", "A\\1", "Ä1", "Ö1", "abc", "ABC"];
+        let names: Vec<String> = raws
+            .iter()
+            .map(|r| DeviceId::from_parts(Some(r), "x").port_name())
+            .collect();
+        for name in &names {
+            assert_port_name_safe(name);
+        }
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        let a = DeviceId::from_parts(None, "A&B");
+        let b = DeviceId::from_parts(None, "A_B");
+        assert_ne!(a.port_name(), b.port_name());
+    }
+
+    #[test]
+    fn identity_comparison_is_case_sensitive() {
+        assert_ne!(DeviceId::serial("abc"), DeviceId::serial("ABC"));
+        assert_ne!(
+            DeviceId::serial("abc").port_name(),
+            DeviceId::serial("ABC").port_name()
+        );
+    }
+
+    #[test]
+    fn long_serial_is_bounded_and_stable() {
+        let a = "S".repeat(1000);
+        let mut b = a.clone();
+        b.push('T');
+        let ia = DeviceId::serial(&a);
+        let ib = DeviceId::serial(&b);
+        assert_ne!(ia, ib);
+        assert_eq!(ia, DeviceId::serial(&a), "hash must be stable");
+        assert!(ia.token().len() <= 3 + MAX_SERIAL_TOKEN_LEN);
+        assert_port_name_safe(&ia.port_name());
+        let inst = DeviceId::instance(&"I&".repeat(500));
+        assert!(inst.token().len() <= 3 + MAX_INSTANCE_TOKEN_LEN);
+        assert_port_name_safe(&inst.port_name());
+    }
+
+    #[test]
+    fn sanitizing_is_idempotent() {
+        for raw in ["A:1", "plain", &"x".repeat(300), "a~b", "  sp  "] {
+            let once = sanitize_component(raw, MAX_SERIAL_TOKEN_LEN);
+            assert_eq!(sanitize_component(&once, MAX_SERIAL_TOKEN_LEN), once);
+            let id = DeviceId::serial(raw);
+            assert_eq!(id.normalized(), id);
+            assert_eq!(DeviceId::Serial(raw.to_string()).token(), id.token());
+        }
+    }
+
+    #[test]
+    fn display_round_trips_through_from_str() {
+        for id in [
+            DeviceId::serial("A:1 x"),
+            DeviceId::serial("ABC123"),
+            DeviceId::instance("5&2a5d1e1&0&2"),
+        ] {
+            let parsed: DeviceId = id.to_string().parse().unwrap();
+            assert_eq!(parsed, id);
+        }
+        // Legacy raw values are normalized on parse.
+        let legacy: DeviceId = "serial:A:1".parse().unwrap();
+        assert_eq!(legacy, DeviceId::serial("A:1"));
+        assert!("bogus".parse::<DeviceId>().is_err());
+        assert!("serial:".parse::<DeviceId>().is_err());
+    }
+
+    #[test]
+    fn legacy_port_names_match_earlier_versions() {
+        assert_eq!(legacy_token("5&2a5d1e1&0&2"), "5_2a5d1e1_0_2");
+        assert_eq!(legacy_token("A.b-c_d"), "A.b-c_d");
+        assert_eq!(legacy_token("x y\\z~"), "x_y_z_");
+        assert_eq!(
+            legacy_instance_port_name("5&2a5d1e1&0&2"),
+            "RongtaUSB PORT:ID-5_2a5d1e1_0_2"
+        );
+    }
+
+    #[test]
+    fn fnv_is_reference_value() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
     fn parses_instance_and_vid_pid_from_path() {
-        let path = r"\\?\usb#vid_0dd4&pid_0285#5&2a5d1e1&0&2#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
+        let path =
+            r"\\?\usb#vid_0dd4&pid_0285#5&2a5d1e1&0&2#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
         assert_eq!(instance_from_path(path).as_deref(), Some("5&2a5d1e1&0&2"));
         assert_eq!(vid_pid_from_path(path), Some((0x0dd4, 0x0285)));
     }
