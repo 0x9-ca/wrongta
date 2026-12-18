@@ -17,10 +17,15 @@ monitor and `ToolUseDll.dll` opens the `usbprint.sys` device interface with
 ## Crate map
 
 ```
-rongta-usb      device enumeration, identity, overlapped I/O
-rongta-escpos   ESC/POS encoding and status decoding
-rongta-mon      MONITOR2 port monitor (cdylib)       -> rongta_mon.dll
-rongta-tool     CLI + monitor management (bin)       -> rongta-tool.exe
+rongta-usb       device enumeration, identity, overlapped I/O
+rongta-escpos    ESC/POS encoding and status decoding
+rongta-settings  settings table, ESC/POS encoding, INI persistence, GPD model
+rongta-app       application state shared by the front ends (backend trait)
+rongta-mon       MONITOR2 port monitor (cdylib)      -> rongta_mon.dll
+rongta-driver    UniDrv GPD generation and Windows driver/queue installation
+rongta-ui        OEM UI plug-in for Windows properties -> rongta_ui.dll
+rongta-tool      CLI + monitor/driver management     -> rongta-tool.exe
+rongta-gui       egui desktop application            -> rongta-gui.exe
 ```
 
 ## Stable device identity (`rongta-usb`)
@@ -68,6 +73,51 @@ writes.
 * Port enumeration fills the caller-provided buffer (spooler heap), avoiding
   cross-allocator free bugs.
 
+## Settings (`rongta-settings`)
+
+The original configuration dialogs pushed commands through `ToolUseDll`. The
+settings are now one data table (`SETTING_DEFS`) with a type, range, default,
+GPD exposure and ESC/POS encoder per entry. The same table drives:
+
+* the GUI widgets and the INI file,
+* the ESC/POS stream sent by "Apply",
+* the GPD features installed into Windows,
+* the per-port registry values read by the port monitor's XcvData interface.
+
+## GUI (`rongta-gui`)
+
+`egui`/`eframe` application with a printer list and pages for Dashboard,
+Settings, Tools, Status, Windows printers and Activity. It is a thin view over
+`rongta-app::App`; all operations are also available from the CLI. The Windows
+page installs the port monitor, the driver and one queue per printer. The GUI
+runs on Windows x86/x64/ARM64 and can be built on Linux/macOS for development
+(`--demo` uses simulated printers, `--self-check` renders every page headless).
+
+## Windows driver exposure (`rongta-driver`)
+
+`rongta-tool install` (or the GUI's Windows page) performs what the vendor
+`DriverInstall.exe` did:
+
+1. copy `rongta_mon.dll` to the system directory and register it with
+   `AddMonitorW`,
+2. stage a generated GPD per driver variant next to the inbox UniDrv files and
+   register it with `AddPrinterDriverExW`,
+3. create a normal print queue per connected printer with `AddPrinterW`,
+   using the printer's own `RongtaUSB PORT:` port.
+
+The GPD is generated from the settings table, uses `*Name` for every feature
+and option (no Rongta resource DLL is needed), and sends plain ESC/POS commands.
+Windows therefore shows the settings in the standard printer property sheets
+and prints through the inbox UniDrv raster path. The non-printable device
+settings (black mark, heat, serial/network/Wi-Fi) are stored per port in the
+monitor registry key.
+
+`rongta-ui.dll` is the OEM UI plug-in listed in the generated `RONGTA_*.INI`
+(`OEMConfigFile1`). It implements `IPrintOemUI` and adds a **Rongta** page to
+the printer property sheet. The page lists every setting, reads its current
+value from the port registry and writes edits back, so the remaining device
+settings are also reachable from the normal Windows UI.
+
 ## Tool (`rongta-tool`)
 
 | Subcommand | Original equivalent |
@@ -79,6 +129,9 @@ writes.
 | `init`, `cut`, `send` | "80Cmd Test" control commands |
 | `ports` | port list |
 | `monitor install/uninstall/status` | `DriverInstall.exe` monitor setup |
+| `install` / `uninstall` / `queues` | `DriverInstall.exe` driver and queue setup |
+| `settings list/apply/save/load/export/import/set` | parameter dialogs |
+| `gui` | starts `rongta-gui` |
 
 ## Driver files
 

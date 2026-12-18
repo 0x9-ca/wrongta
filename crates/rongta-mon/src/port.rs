@@ -15,8 +15,8 @@ use windows_sys::Win32::Foundation::{
 
 use crate::monitor::{
     AddPortExFn, ClosePortFn, ConfigurePortFn, DeletePortFn, EndDocPortFn, EnumPortsFn, Monitor2,
-    OpenPortFn, ReadPortFn, SetPortTimeOutsFn, ShutdownFn, StartDocPortFn, WritePortFn, XcvClosePortFn,
-    XcvDataPortFn, XcvOpenPortFn,
+    OpenPortFn, ReadPortFn, SetPortTimeOutsFn, ShutdownFn, StartDocPortFn, WritePortFn,
+    XcvClosePortFn, XcvDataPortFn, XcvOpenPortFn,
 };
 use crate::registry::{self, PortConfig};
 
@@ -323,7 +323,12 @@ unsafe extern "system" fn start_doc_port(
     }
 }
 
-unsafe extern "system" fn write_port(handle: HANDLE, buffer: *const u8, cb: u32, written: *mut u32) -> BOOL {
+unsafe extern "system" fn write_port(
+    handle: HANDLE,
+    buffer: *const u8,
+    cb: u32,
+    written: *mut u32,
+) -> BOOL {
     if written.is_null() || (buffer.is_null() && cb != 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -350,7 +355,12 @@ unsafe extern "system" fn write_port(handle: HANDLE, buffer: *const u8, cb: u32,
     }
 }
 
-unsafe extern "system" fn read_port(handle: HANDLE, buffer: *mut u8, cb: u32, read: *mut u32) -> BOOL {
+unsafe extern "system" fn read_port(
+    handle: HANDLE,
+    buffer: *mut u8,
+    cb: u32,
+    read: *mut u32,
+) -> BOOL {
     if read.is_null() || (buffer.is_null() && cb != 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -437,7 +447,11 @@ unsafe extern "system" fn add_port_ex(
     }
 }
 
-unsafe extern "system" fn configure_port(_hmonitor: HANDLE, _name: *const u16, _hwnd: *mut std::ffi::c_void) -> BOOL {
+unsafe extern "system" fn configure_port(
+    _hmonitor: HANDLE,
+    _name: *const u16,
+    _hwnd: *mut std::ffi::c_void,
+) -> BOOL {
     // Nothing to configure interactively; settings live in the registry and
     // are managed by `rongta-tool`.
     TRUE
@@ -511,12 +525,17 @@ unsafe extern "system" fn xcv_data_port(
                 return ERROR_INVALID_PARAMETER;
             }
             if !input.is_null() && input_len > 0 {
-                let value = String::from_utf16_lossy(
-                    &std::slice::from_raw_parts(input as *const u16, (input_len / 2) as usize)
-                );
+                let value = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    input as *const u16,
+                    (input_len / 2) as usize,
+                ));
                 let mut cfg = config;
                 cfg.device_path = Some(value.trim_end_matches('\0').to_string());
-                return if registry::save_port(&xcv.port_name, &cfg) { 0 } else { 5 };
+                return if registry::save_port(&xcv.port_name, &cfg) {
+                    0
+                } else {
+                    5
+                };
             }
             let path = config.device_path.unwrap_or_default();
             let bytes: Vec<u8> = wide(&path).iter().flat_map(|u| u.to_le_bytes()).collect();
@@ -532,7 +551,10 @@ unsafe extern "system" fn xcv_data_port(
                 return ERROR_INVALID_PARAMETER;
             }
             let identity = config.identity.unwrap_or_default();
-            let bytes: Vec<u8> = wide(&identity).iter().flat_map(|u| u.to_le_bytes()).collect();
+            let bytes: Vec<u8> = wide(&identity)
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
             *output_needed = bytes.len() as u32;
             if output.is_null() || output_len < bytes.len() as u32 {
                 return 122;
@@ -540,7 +562,54 @@ unsafe extern "system" fn xcv_data_port(
             ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
             0
         }
-        _ => ERROR_INVALID_PARAMETER,
+        _ => {
+            // Every setting from the shared table is readable/writable by
+            // name, plus "PortSettings" for the whole set as `id=value` text.
+            if name != "PortSettings" && rongta_settings::def(&name).is_none() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            if output_needed.is_null() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            if !input.is_null() && input_len > 0 {
+                let value = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    input as *const u16,
+                    (input_len / 2) as usize,
+                ));
+                let value = value.trim_end_matches('\0');
+                let stored = if name == "PortSettings" {
+                    // Store every id=value line.
+                    let mut ok = true;
+                    for line in value.lines() {
+                        if let Some((id, val)) = line.split_once('=') {
+                            if rongta_settings::def(id.trim()).is_some() {
+                                ok &= registry::save_setting(&xcv.port_name, id.trim(), val.trim());
+                            }
+                        }
+                    }
+                    ok
+                } else {
+                    registry::save_setting(&xcv.port_name, &name, value)
+                };
+                return if stored { 0 } else { 5 };
+            }
+            let text = if name == "PortSettings" {
+                registry::list_settings(&xcv.port_name)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                registry::load_setting(&xcv.port_name, &name).unwrap_or_default()
+            };
+            let bytes: Vec<u8> = wide(&text).iter().flat_map(|u| u.to_le_bytes()).collect();
+            *output_needed = bytes.len() as u32;
+            if output.is_null() || output_len < bytes.len() as u32 {
+                return 122; // ERROR_INSUFFICIENT_BUFFER
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+            0
+        }
     }
 }
 

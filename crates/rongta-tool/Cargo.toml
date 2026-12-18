@@ -9,6 +9,9 @@ description = "Command-line replacement for Rongta's PrinterTool"
 [dependencies]
 rongta-usb = { workspace = true }
 rongta-escpos = { workspace = true }
+rongta-settings = { workspace = true }
+rongta-app = { path = "../rongta-app" }
+rongta-driver = { path = "../rongta-driver" }
 clap = { version = "4", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]

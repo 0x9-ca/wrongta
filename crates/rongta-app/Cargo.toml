@@ -1,0 +1,12 @@
+[package]
+name = "rongta-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared application state for the rongta CLI and GUI"
+
+[dependencies]
+rongta-usb = { workspace = true }
+rongta-escpos = { workspace = true }
+rongta-settings = { workspace = true }

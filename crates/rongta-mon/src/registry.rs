@@ -15,14 +15,15 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 /// Registry key of the monitor (must match the name used when the monitor is
 /// registered with the spooler).
-pub const MONITOR_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor";
+pub const MONITOR_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor";
 
 /// One port's stored configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -227,23 +228,114 @@ pub fn save_port(port: &str, config: &PortConfig) -> bool {
     ok
 }
 
-/// Remove a port from the registry.
+/// Read a value stored directly under the monitor's registry key.
+pub fn load_global(name: &str) -> Option<String> {
+    let path = wide(MONITOR_KEY);
+    let mut key: HKEY = null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let key = Key(key);
+    read_string(&key, name)
+}
+
+/// Store a value directly under the monitor's registry key.
+pub fn save_global(name: &str, value: &str) -> bool {
+    let path = wide(MONITOR_KEY);
+    let mut key: HKEY = null_mut();
+    let mut disposition = 0u32;
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            std::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return false;
+    }
+    let key = Key(key);
+    write_string(&key, name, value)
+}
+
+/// Store one named setting for a port (`Ports\<port>\Settings\<name>`).
+///
+/// The names are the setting ids from `rongta-settings`, so the GUI, the
+/// installer and the XcvData interface all agree on the layout.
+pub fn save_setting(port: &str, name: &str, value: &str) -> bool {
+    let Some(key) = create_key(&format!(r"Ports\{port}\Settings")) else {
+        return false;
+    };
+    write_string(&key, name, value)
+}
+
+/// Read one named setting of a port.
+pub fn load_setting(port: &str, name: &str) -> Option<String> {
+    let key = open_key(&format!(r"Ports\{port}\Settings"), KEY_READ)?;
+    read_string(&key, name)
+}
+
+/// All stored settings of a port.
+pub fn list_settings(port: &str) -> Vec<(String, String)> {
+    let Some(key) = open_key(&format!(r"Ports\{port}\Settings"), KEY_READ) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        let rc = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        if let Some(value) = read_string(&key, &name) {
+            result.push((name, value));
+        }
+        index += 1;
+    }
+    result
+}
+
+/// Remove a port and its stored settings from the registry.
 pub fn delete_port(port: &str) -> bool {
+    // Remove the settings subkey first so the port key can be deleted on
+    // every supported Windows version.
+    let settings = wide(&format!(r"{MONITOR_KEY}\Ports\{port}\Settings"));
+    unsafe {
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, settings.as_ptr());
+    }
     let parent = wide(&format!(r"{MONITOR_KEY}\Ports"));
     let name = wide(port);
-    unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, parent.as_ptr()) == ERROR_SUCCESS || {
-        // RegDeleteKeyW with a full path is not supported on all Windows
-        // versions; fall back to opening the parent key.
-        let mut key: HKEY = null_mut();
-        let rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, parent.as_ptr(), 0, KEY_WRITE, &mut key);
-        if rc != ERROR_SUCCESS {
-            false
-        } else {
-            let rc = RegDeleteKeyW(key, name.as_ptr());
-            RegCloseKey(key);
-            rc == ERROR_SUCCESS
-        }
-    } }
+    let mut key: HKEY = null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, parent.as_ptr(), 0, KEY_WRITE, &mut key) };
+    if rc != ERROR_SUCCESS {
+        return false;
+    }
+    let rc = unsafe { RegDeleteKeyW(key, name.as_ptr()) };
+    unsafe { RegCloseKey(key) };
+    rc == ERROR_SUCCESS
 }
 
 /// True when the registry has a configured entry for the port.

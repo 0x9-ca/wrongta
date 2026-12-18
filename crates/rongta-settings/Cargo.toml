@@ -1,0 +1,10 @@
+[package]
+name = "rongta-settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Printer settings model shared by the GUI, CLI and Windows driver"
+
+[dependencies]
+rongta-escpos = { workspace = true }

@@ -76,7 +76,9 @@ jobs:
           name="rongta-${version}-${{ matrix.arch }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/rongta-tool.exe" "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/rongta-gui.exe" "dist/${name}/"
           cp "target/${{ matrix.target }}/release/rongta_mon.dll" "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/rongta_ui.dll" "dist/${name}/"
           cp README.md "dist/${name}/"
           (cd dist && zip -r "${name}.zip" "${name}")
           rm -rf "dist/${name}"
