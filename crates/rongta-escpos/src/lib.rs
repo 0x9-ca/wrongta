@@ -1,0 +1,19 @@
+//! ESC/POS command builder and status parser.
+//!
+//! This replaces the command-generation parts of the original `PrinterTool`
+//! dialogs ("80Cmd Test", "Set Printer", ...) with a small, testable library.
+
+mod commands;
+mod status;
+
+pub use commands::{Align, BarcodeKind, CutMode, EscPos, QrErrorCorrection};
+pub use status::{ErrorStatus, OfflineStatus, PaperStatus, PrinterStatus, StatusReport};
+
+/// ESC (0x1B), the escape introducer.
+pub const ESC: u8 = 0x1B;
+/// GS (0x1D), the group separator introducer.
+pub const GS: u8 = 0x1D;
+/// DLE (0x10), the data link escape introducer.
+pub const DLE: u8 = 0x10;
+/// FS (0x1C), the file separator introducer.
+pub const FS: u8 = 0x1C;

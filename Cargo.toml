@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rongta-usb",
+    "crates/rongta-escpos",
+    "crates/rongta-mon",
+    "crates/rongta-tool",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rongta-usb = { path = "crates/rongta-usb" }
+rongta-escpos = { path = "crates/rongta-escpos" }
+windows-sys = { version = "0.61", default-features = false }

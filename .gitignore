@@ -1,0 +1,13 @@
+# Rust build output
+/target
+
+# Original Rongta driver code and installers - proprietary, not part of this project
+/vendor
+/thermal-printer-driver-windows.zip
+
+# Reverse-engineering output: decompiled proprietary code and extracted payloads
+/work
+
+# Local editor/OS noise
+.DS_Store
+*.swp
