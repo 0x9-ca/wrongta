@@ -9,17 +9,15 @@ use rongta_settings::{Kind, SettingDef, SETTING_DEFS};
 pub struct SettingRow {
     pub id: &'static str,
     pub label: &'static str,
-    /// Raw value as stored in the registry.
+    /// This holds the raw profile value or its default for non-secret settings.
     pub value: String,
     /// Human readable value.
     pub display: String,
-    /// Secret setting (Wi-Fi key): never stored in the registry, never
-    /// shown, so `value` is always empty.
+    /// The page hides secret values, so `value` is empty when this flag is set.
     pub secret: bool,
 }
 
-/// Text shown for a secret setting. Secrets are never persisted in the
-/// port registry (which every user can read), so there is nothing to show.
+/// The page displays this placeholder because it never reads secret values.
 pub const SECRET_DISPLAY: &str = "(not stored)";
 
 /// Format a stored value for the UI.
@@ -50,14 +48,15 @@ pub fn display_value(def: &SettingDef, raw: &str) -> String {
     }
 }
 
-/// Build the rows for every known setting, using stored values where
-/// available and the definition's default otherwise.
+/// Build rows in definition order using profile values or their defaults.
+/// Profiles cannot store Windows queue settings or one-shot actions.
 ///
-/// Secret settings never take a value from `stored`: the row carries an
-/// empty value and [`SECRET_DISPLAY`], whatever a (legacy) registry holds.
+/// Secret rows always carry an empty value and [`SECRET_DISPLAY`] so that
+/// even a secret supplied in `stored` stays hidden.
 pub fn rows(stored: &BTreeMap<String, String>) -> Vec<SettingRow> {
     SETTING_DEFS
         .iter()
+        .filter(|def| !def.in_queue() && !rongta_settings::is_action(def.id))
         .map(|def| {
             let secret = def.is_secret();
             let value = if secret {
@@ -92,9 +91,16 @@ mod tests {
     }
 
     #[test]
-    fn every_setting_has_a_row() {
+    fn rows_exclude_queue_settings_and_actions_in_definition_order() {
         let rows = rows(&BTreeMap::new());
-        assert_eq!(rows.len(), SETTING_DEFS.len());
+        let mut ids = rows.iter().map(|row| row.id);
+        for def in SETTING_DEFS {
+            if def.in_queue() || rongta_settings::is_action(def.id) {
+                continue;
+            }
+            assert_eq!(ids.next(), Some(def.id));
+        }
+        assert_eq!(ids.next(), None);
         assert!(rows.iter().all(|r| !r.id.is_empty() && !r.label.is_empty()));
     }
 

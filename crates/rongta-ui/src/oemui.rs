@@ -654,7 +654,12 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
     let (printer, port_list) = unsafe { printer_and_ports(param) };
     let target = policy::classify_port_with(&printer, &port_list, printer_for_usb_port);
     let editable = target.editable_port().is_some();
-    let info_text = target.describe(&printer);
+    let mut info_text = target.describe(&printer);
+    if editable {
+        info_text.push_str(
+            " To change the settings of the Windows queue, use the Windows queue settings tab in the Wrongta Printer Tool.",
+        );
+    }
     let id = PAGES.register(PageState {
         target,
         editable,
