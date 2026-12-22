@@ -440,8 +440,24 @@ them everywhere) but only used by `info`, `id`, `status`, `test`, `init`,
 the wait for the device lock of the commands that talk to the printer
 (`status`, `test`, `init`, `cut`, `send`, `settings apply`, `settings set
 --apply`). It does not affect `list`, `info` or `id`. The GUI has no timeout
-option and uses 3 s. Before opening the device, both programs refuse
-access if a local queue on its Windows USB port has jobs.
+option and uses 3 s.
+
+Before opening the device, the GUI and CLI check local queues on its
+Windows USB port. Finished and paused jobs allow direct access. Active
+jobs block both device commands and the `status` query. This includes
+stopped jobs that Windows still marks as printing because even a status
+query could insert bytes into the print data. Once Windows clears the
+printing flag, a stopped job allows `status` and still blocks other
+commands because Windows can resume the job automatically.
+
+For a stopped job, the message indicates whether Windows reports that
+the printer is out of paper or offline, that user action is needed or
+that a printer error has occurred. If the port is busy and Windows
+reports none of these causes, the message identifies the queue and
+gives the job count.
+
+If the queue service is unavailable, Wrongta treats the port as idle only
+when Windows confirms that the Print Spooler service has stopped.
 
 ### Exit status and output
 
@@ -457,8 +473,8 @@ access if a local queue on its Windows USB port has jobs.
   monitor is registered. An architecture mismatch produces a warning if
   the tool can start. Both x86 programs refuse to run on 64-bit Windows.
 * `gui` exits 0 as soon as the GUI process has started.
-* `settings set --apply` saves the profile before sending the settings, so
-  a failed send can leave a saved profile.
+* For a profile setting, `settings set --apply` saves the profile after
+  validation and before sending, so a failed send can leave a saved change.
 * `install` exits 1 on installation errors or if printer selectors differ
   only in letter case. It skips those printers during queue creation.
 * `wrongta-gui`: an unknown argument exits 1, `--help` exits 0,
@@ -491,7 +507,17 @@ Use **Settings > Windows queue settings** or `wrongta-tool queue-settings
 Cash drawer and panel button settings apply to every user. The CLI requires
 elevation and `--all-users` to change them.
 
-The optional Rongta property page saves to the current user's profile.
+The optional Rongta property page in Windows saves changes to your profile
+and omits queue settings and actions. When the profile is editable, the
+page directs you to the **Windows queue settings** tab in the Wrongta
+Printer Tool.
+
+"Save for every user (administrator)" starts `wrongta-tool.exe` with
+elevated privileges. The property page's "Open full tool" button starts
+`wrongta-gui.exe`. Both launch only the installed copy in
+`%ProgramFiles%\Wrongta` after checking the ownership and write permissions
+of the folder and executable.
+
 Versions up to v0.3.0 kept machine-wide settings under the old port
 monitor's registry key, which the installer leaves in place (see
 [Uninstalling](#uninstalling)). Versions before v0.3.0 could store a Wi-Fi
@@ -530,8 +556,18 @@ report each setting they skip for this reason.
 * `settings save/set/import/reset` write the INI profile only. `settings
   import` saves at once. To change a Windows queue setting, use
   `queue-settings` with the exact queue name from `queues`.
-* `settings apply` sends the configuration to the printer only. It never
-  feeds, cuts, beeps or opens the cash drawer.
+* `settings apply` and the GUI's "Send now (lasts until the next job)"
+  send only the profile's mode settings, currently just paper width.
+  They omit queue settings and skip `ESC @` because initializing the
+  printer would reset modes controlled by the queue. Neither operation
+  feeds paper, cuts it, sounds the buzzer or opens the cash drawer.
+* For a queue mode, `settings set <id> <value> --apply` sends the profile's
+  mode settings followed by that one queue setting without saving any changes.
+* Before saving or sending anything, `settings set --apply` rejects
+  unsupported settings, stored-only settings, physical actions and any
+  value it cannot send. It also rejects individual configuration group
+  settings because the printer stores the whole group together. Check
+  all values in the group and use its **Apply** button in the GUI.
 * `settings load` shows which profile file is used and the loaded values.
   "none saved for <port> (using ...default.ini)" is printed even when
   `default.ini` does not exist either (the built-in defaults are then used).
@@ -544,14 +580,8 @@ report each setting they skip for this reason.
 
 ### Settings that are stored but never sent
 
-"Send now (lasts until the next job)" and `settings apply` send the mode
-settings (paper width, code page, font, Chinese mode, panel buttons,
-alignment, inverse and left margin). Profiles store only the paper width from
-this list, so the other values are sent as built-in defaults.
-`settings set <id> <value> --apply` sends one of them without saving it.
-Windows jobs use the queue's Paper
-Cut, Feed after print, Buzzer and Cash drawer settings. The profile's
-auto cut setting has no effect on those jobs.
+Windows jobs use the queue's Paper Cut, Feed after print, Buzzer and Cash
+drawer settings. The profile's auto cut setting has no effect on those jobs.
 
 The GUI labels serial settings (baud, bits, parity, stop bits and handshake)
 and auto reprint "stored only, not sent". The "Print stored logo" button
@@ -622,7 +652,7 @@ exports as secrets, or clear the key before sharing them.
 | Defaults / reset | resets the editor only; Save to keep | `settings reset` saves |
 | Send settings | "Send now (lasts until the next job)" sends settings without saving | `settings apply` sends settings without saving |
 | `default.ini` | cannot be edited (Save and Load need a selected printer) | used whenever no printer is selected |
-| Export/import path | defaults to the relative `rongta-settings.ini`, resolved against the GUI's working directory (System32 or `%ProgramFiles%\Wrongta` when started from the property page or a shortcut); type an absolute path | the `--file` path |
+| Export/import path | The default path is `rongta-settings.ini` in the GUI's working directory. The property page starts the GUI in `%ProgramFiles%\Wrongta`, so use an absolute path to select another folder. | The CLI uses the `--file` path. |
 | Barcode, QR, logo, formatted text, editable test page, built-in self test | Tools page and the "Self test" button on the Dashboard | not available (use `send`) |
 
 ## Installing the printers in Windows
@@ -666,6 +696,19 @@ has allowed. It skips printers whose `--port` names differ only in letter
 case and reports an error. For printers with missing or shared serial
 numbers, see [Queues, ports and serial numbers](#queues-ports-and-serial-numbers).
 
+When standard input and output are both terminals, `install` checks for
+possible queue moves before installing drivers. For each eligible connected
+printer whose Windows USB port has no queue, it asks whether to move an
+existing Rongta queue to that port. It offers only queues that use the
+printer's driver variant and print to a single USB port that matches no
+connected printer.
+
+The default answer is **no**. Keep that answer if the queue's own printer
+is only switched off or unplugged. After the move, jobs waiting in the
+queue will print on the new printer. Enter `y` or `yes` to approve a move.
+Without a terminal, `install` moves no queues. In either case, the installer
+prints a warning for each Rongta queue that remains unmatched on a single USB port.
+
 1. The installer checks that the package matches the Windows architecture
    and copies `wrongta-gui.exe`, `wrongta-tool.exe` and `wrongta_ui.dll`
    to `%ProgramFiles%\Wrongta`.
@@ -680,6 +723,10 @@ numbers, see [Queues, ports and serial numbers](#queues-ports-and-serial-numbers
    `HKLM\SOFTWARE\wrongta\Ports` key of development builds and sets up
    one queue per eligible printer on its Windows USB port. The default
    driver uses the standard UniDrv property pages.
+
+If the installer stops the Print Spooler to restore driver files in use,
+it always tries to restart the service, even if the stop times out or
+the restore fails.
 
 If a program file is in use during replacement, the installer renames the
 old copy to `<name>.<pid>-<ns>.old` and tries to schedule its deletion at
@@ -715,12 +762,11 @@ Printing Support" before retrying.
 3. Check the result with `wrongta-tool ports`. Once no queue uses the old
    monitor, follow the [monitor removal instructions](#uninstalling).
 
-During queue setup, the installer keeps a Rongta queue already on the
-Windows USB port. Otherwise it looks for a Rongta queue on the printer's
-current or earlier `RongtaUSB PORT:` name and switches it to the Windows
-USB port. If Windows does not list or accept the port, the installer warns
-and leaves that queue in place. If no queue matches, it creates one.
-Check for stale queues if a printer was disconnected or changed sockets.
+The installer leaves queues on old `RongtaUSB PORT:` ports in place.
+If Windows assigned a printer a different USB port, `install` may
+[offer to move its queue](#install). After any confirmed moves, the
+installer keeps an existing Rongta queue on each eligible printer's
+Windows USB port or creates one if none exists.
 
 Manual cleanup after upgrading:
 
@@ -805,7 +851,7 @@ In short:
 * **The device lock is advisory.** A local user can block direct access
   by holding the lock or creating an object with its name. Windows print
   jobs do not take this lock. The GUI and CLI check for queued jobs before
-  opening a device, so a job that arrives after the check can overlap
+  opening a device, so a job that starts or resumes after the check can overlap
   direct USB traffic.
 * **USB enumeration is slow for silent devices.** The GUI and CLI can
   spend about 3 s querying the IEEE-1284 ID of an unresponsive printer.
@@ -843,11 +889,12 @@ In short:
 
 The following items remain unverified on hardware.
 
+* Moving a queue to another Windows USB port during installation remains
+  unverified on hardware.
 * IEEE-1284 ID queries (`IOCTL_USBPRINT_GET_1284_ID` = `0x220034`), response
   formats and length-prefix handling
 * Overlapped I/O, timeouts, cancellation and partial-write counts
 * The cross-process device lock, including use across sessions and its DACL
-* Migration of existing queues to Windows USB ports
 * The optional Rongta property page, including "Open full tool", saving
   from an unelevated property sheet and whether Windows loads
   `wrongta_ui.dll` inside `spoolsv.exe`

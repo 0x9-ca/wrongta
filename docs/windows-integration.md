@@ -11,7 +11,7 @@ short form (it is the only document in the release zip).
 |-----------|--------------|----------|
 | GUI, tool, OEM UI DLL | `install_program_files` | `%ProgramFiles%\Wrongta` (owner Administrators, protected DACL: SYSTEM/Administrators full control, Users and ALL APPLICATION PACKAGES read/execute) |
 | Driver (UniDrv + GPD) | `AddPrinterDriverW` | The installer stages files in `spool\drivers\<env>` and Windows installs them in `<env>\3`. The installer deletes only files it wrote that remain unchanged. |
-| Print queues | `AddPrinterW` | Each supported printer connected at installation gets a queue on its Windows USB port. |
+| Print queues | `install` | The installer keeps an existing Rongta queue on the printer's USB port, moves a compatible queue there with confirmation, or creates one with `AddPrinterW`. |
 | Settings | the GUI, the tool and the OEM UI page | each user's INI files in `%APPDATA%\Wrongta` |
 | OEM UI plug-in | `AddPrinterDriverW` (only with `install --ui-plugin`) | UniDrv loads `wrongta_ui.dll` as specified in `WRONGTA_*.INI`. |
 
@@ -19,6 +19,9 @@ Before adding a driver, the installer backs up the existing version-3 files
 that the driver names in
 `%ProgramFiles%\Wrongta\driver-backup-<pid>-<nanoseconds>`. It refuses to
 reuse an existing backup folder and keeps the backup if the add fails.
+If the installer stops the Print Spooler to restore driver files in use,
+it always tries to restart the service, even if the stop times out or
+the restore fails.
 
 The installer selects each Microsoft UniDrv file (`UNIDRV.DLL`,
 `UNIDRVUI.DLL`, `UNIRES.DLL` and `STDNAMES.GPD`) separately. It prefers a
@@ -104,6 +107,11 @@ and the optional **Rongta** page share the current user's INI profiles in
 * Each Windows job starts with `ESC @` and sends the queue's mode settings
   at `DOC_SETUP`. This can reset changes sent directly to the printer.
 
+The GUI's "Send now (lasts until the next job)" button and
+`wrongta-tool settings apply` send only the ESC/POS mode settings in the
+profile. They omit `ESC @` and all queue settings. For a queue mode,
+`wrongta-tool settings set <id> <value> --apply` sends the profile's mode
+settings followed by that one mode. It does not save the queue value.
 To change how Windows jobs print, change the queue's printing preferences.
 
 ### Device-only settings
@@ -114,6 +122,13 @@ print-job settings. The GUI, `wrongta-tool settings set` and the optional
 property page save device settings in the user's profile. The GUI has
 separate Apply buttons for black mark, paper save, print width mode,
 Ethernet address, Ethernet MAC address and the sound and light alarm.
+
+`settings set --apply` rejects any setting or value it cannot send before
+saving or sending anything. This includes actions, unsupported settings,
+settings stored only in the profile and individual settings in configuration
+groups. Because the printer stores each group as a unit, check all values
+in the group and use its Apply button in the GUI.
+
 Density, speed, heat, page mode, the TCP port and Wi-Fi are not supported
 on the RP332 and never sent. The user's INI profile stores the Wi-Fi key
 in plain text.
@@ -129,19 +144,20 @@ adds a **Rongta** page to the printer property sheet. It is listed in the
 generated `WRONGTA_*.INI` (only with `install --ui-plugin`) as `OEMConfigFile1=wrongta_ui.dll`, so Unidrv loads it
 together with the driver.
 
-* The page lists every setting from the shared table. It loads the printer's
-  profile, falling back to the user's default profile and then to built-in
-  defaults. It validates changes and saves them in the user's printer
-  profile. Queue settings and actions cannot be saved here.
+* The page omits queue settings and actions. When the page is editable,
+  it directs users to the **Windows queue settings** tab in the Wrongta
+  Printer Tool. It loads the printer's profile, falling back to the user's
+  default profile and then to built-in defaults. It validates changes and
+  saves them in the user's printer profile.
 * A local queue on a single Windows USB port is editable when exactly one
   connected Rongta printer matches that port. The page also accepts a
   single valid legacy `RongtaUSB PORT:` name. Pooled queues, remote
   connections and queues with unresolved ports are read-only.
 * The Wi-Fi key row shows "(not stored)" and cannot be edited.
-* "Open full tool" starts only `%ProgramFiles%\Wrongta\wrongta-gui.exe`. It
-  refuses if the folder or exe is a link or junction, is not owned by
-  SYSTEM/Administrators/TrustedInstaller, or can be written by any other
-  account.
+* "Open full tool" starts only `%ProgramFiles%\Wrongta\wrongta-gui.exe`.
+  The page refuses to launch the program if the folder or executable is a
+  link or junction, or if any account outside SYSTEM, Administrators and
+  TrustedInstaller owns either item or has write access to it.
 
 ## Ports
 
@@ -156,29 +172,55 @@ list with `--port`. Windows queue matching ignores letter case.
 If Windows cannot distinguish printers by USB serial number, their queues
 follow the USB sockets. Keep each printer in its assigned socket.
 
-Before opening a printer directly, the GUI and CLI check for pending jobs
-on local queues that use its USB port. Windows printing does not take
-Wrongta's device lock, so a job that starts after the check can overlap
-with a command.
+Before opening a printer directly, the GUI and CLI check local queues
+that use its USB port. Wrongta blocks commands and real-time status queries
+while Windows marks a job as printing, even if the job has stopped, because
+a query could insert bytes into the print data. Unknown job status flags
+also block both operations.
+
+Once Windows clears the printing flag, a stopped job allows real-time
+status queries but still blocks other commands because Windows resumes
+the job automatically. Finished and paused jobs leave the port free.
+
+When a stopped job blocks access, the message says whether Windows
+reports that the printer is out of paper or offline, that user action is
+needed or that a printer error has occurred. If Windows reports no such
+cause for a busy port, the message lists the port, queue and job count.
+
+If the spooler is unreachable, Wrongta treats the port as idle only when
+Windows confirms that the Print Spooler service has stopped. Windows
+printing does not take Wrongta's device lock, so a job that starts or
+resumes after the check can overlap with a command.
 
 ## Upgrading from v0.3.0 and earlier
 
 Run `wrongta-tool install` with the printers connected to the same USB
-sockets. The driver of an earlier version differs from the current one, so
-`install` names it and stops before changing any queues. Remove the drivers
-named in the error using Print Management or `printui /s /t2`, then run
-`install` again. Windows may require you to remove the queues that use a
-driver first.
+sockets. Before checking the drivers, `install` offers to move queues
+when both standard input and standard output are terminals. For each
+connected printer without a queue on its USB port, `install` asks whether
+to move a compatible Rongta queue there if the spooler lists the port.
+It offers only queues that use the printer's driver variant and a single USB port
+that Windows cannot match to any connected printer.
 
-After installing the drivers, the installer keeps a Rongta queue already
-on the Windows USB port. Otherwise it moves a matching Rongta queue from
-its old port to the Windows USB port, preserving the queue name. If the
-old name no longer matches the connected printer, the installer creates
-a new queue.
+Accept the default answer of no if the queue's own printer is only
+switched off or unplugged, because moving the queue would redirect its
+jobs to another printer. To confirm a move, enter `y` or `yes`.
 
-If the spooler cannot list or accept the new port, the installer warns
-and leaves the queue on its old port. Run `install` again once the port is
-available.
+Without a terminal, `install` moves no queues. With or without a terminal,
+it warns about each remaining unmatched queue because its printer may be
+off or Windows may have assigned it another port.
+
+Confirmed moves remain in effect if the driver check fails. The driver
+from an earlier version differs from the current one, so `install` names
+it and stops before creating queues. Windows requires the removal of all
+queues that use a driver before the driver can be removed, so note their
+names, sharing options and settings first. Remove those queues, then
+remove the drivers named in the error using Print Management or
+`printui /s /t2`.
+
+Run `install` again to create new queues for connected printers. The
+installer keeps any remaining Rongta queues on Windows USB ports or
+legacy `RongtaUSB PORT:` ports.
 
 Versions before v0.3.0 could store a Wi-Fi key in plain text below the old
 monitor's registry key, which every user of the PC can read. `install` deletes
@@ -227,7 +269,7 @@ wrongta-tool uninstall --monitor
 ```
 
 * `install` copies the program files to `%ProgramFiles%\Wrongta`, installs
-  the drivers and creates queues for connected printers. It handles USB ID
+  the drivers and sets up queues for connected printers. It handles USB ID
   `0FE6:811E` automatically. Use `install --include-id VID:PID` to allow
   another known receipt printer ID for this and future runs.
 * If the tool offers to set `IgnoreHWSerNum` and you agree, it sets the
@@ -239,7 +281,7 @@ wrongta-tool uninstall --monitor
 * On a repeated run, `install` keeps an installed driver when its
   registration and files match the ones this version would install, and goes
   on to the queues. If a driver differs, `install` stops after copying the
-  program files and before installing any drivers or changing any queues.
+  program files and before installing any drivers or creating any queues.
   The error names each difference. Use Print Management or `printui /s /t2`
   to remove that driver before retrying. Windows may require you to remove
   the queues that use it first. `wrongta-tool uninstall` leaves the drivers
@@ -295,12 +337,13 @@ and tests the removal of the old `Ports` key and of old Wi-Fi keys against
 the real registry on an elevated Windows runner. The x86 and ARM64 packages have been built and
 have never been run.
 
-The following remain unverified:
+Moving a queue to another USB port has not been verified on hardware.
+The following items also remain unverified.
 
 * The IEEE-1284 ID IOCTL (`0x220034`) and its response format, overlapped
   I/O, cancellation, partial writes, the device lock across sessions and
   its DACL, and `DLE EOT` responses from Rongta firmware.
-* Queue migration, the Rongta property page and its GUI launch, and
+* The Rongta property page and its GUI launch,
   UniDrv raster band spacing, per-page feed and cut order, and paper sizes.
 * Whether paper save and print width mode persist after power-off.
 * Whether the other configuration groups work on the printer.
@@ -311,6 +354,8 @@ Wrongta keeps these 11 settings in the Windows queue and omits them from the use
 
 * Document settings (paper cut, feed after print, buzzer, code page, font, Chinese mode, left margin, alignment, inverse) are part of the queue's print ticket. Each user can have their own (GetPrinter level 9, kept in the user's registry), and the queue has a default for every user (GetPrinter level 8). A user's own settings win over the default for that user's jobs.
 * The GUI's Settings page has a tab of its own for them, "Windows queue settings", next to the tabs of the saved settings. "Show and edit" picks the scope: "Your own settings" or "Default for every user". The drop-downs show the values of that scope, and a change is counted against them. "Save for me" changes your own. "Save for every user (administrator)" changes the queue default through `wrongta-tool queue-settings QUEUE --set ... --all-users`, started as administrator.
+  The GUI launches only `%ProgramFiles%\Wrongta\wrongta-tool.exe` after
+  the folder and executable pass the same checks as "Open full tool".
 * Cash drawer and panel buttons are printer properties of the queue, the same for every user. They are read and written through the PrintManagement provider (`MSFT_PrinterProperty`, the class behind Get-PrinterProperty and Set-PrinterProperty) and never through the registry. Changing them needs the Manage Printers right, so they can be changed only in the "Default for every user" view. Values are V0 (off) and V1 (on).
 * Every write is read back by the GUI itself from the scope it wrote (the default for every user after an administrator save). A value that did not take is reported, and the outcome stays under the buttons until the next save. When the elevated wrongta-tool fails, the message gives the exact command to run in an administrator window to see the reason.
 * `wrongta-tool queue-settings QUEUE` lists your own settings (or the default when you have none, as its heading says). `wrongta-tool queue-settings QUEUE --all-users` lists the default for every user and needs no administrator rights. Both list the printer properties and the options.

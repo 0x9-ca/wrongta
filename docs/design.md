@@ -138,9 +138,29 @@ The GUI and CLI wait up to their I/O timeout for the lock. They report
 
 Windows' USB port monitor does not take this lock. After acquiring it,
 `UsbBackend` calls `rongta_app::spooler::check_idle` before opening the
-device. If the USB port is known, the check rejects the operation when
-any local queue on that port has jobs or the queue list cannot be read.
-A job that starts after the check can still interleave with a command.
+device. For a known USB port, the check examines jobs in every local
+queue that uses the port.
+
+* A job with the printing flag or any unknown status flag blocks both
+  commands and status queries. If Windows still marks a stopped job as
+  printing, even a status query could insert bytes into the job's raster
+  data.
+* In the absence of those flags, finished jobs, paused jobs and jobs in
+  paused queues allow direct access. A job stopped by a printer fault
+  allows status queries but blocks commands because Windows can resume
+  it automatically. All other active jobs block both operations.
+* If queue enumeration reports that the RPC server is unavailable and
+  Windows confirms that the Print Spooler has stopped, the check treats
+  the port as idle. Other failures to read queues or jobs block access.
+
+For a stopped job, the refusal message lists each cause Windows reports,
+even when the printing flag remains set. The printer may be out of paper
+or offline, user action may be needed, or a printer error may have occurred.
+The message treats a blocked queue as a printer error. When Windows reports
+no such cause, the busy message gives the queue name and job count.
+
+A job that starts or resumes after the check can still interleave with a
+command.
 
 ## Printing through Windows' USB ports
 
@@ -188,7 +208,7 @@ GPD exposure and ESC/POS encoder per entry. The same table drives:
 * the ESC/POS stream sent by "Send now (lasts until the next job)" and
   `settings apply`,
 * the GPD features installed into Windows,
-* the settings shown on the Rongta property page.
+* the profile settings shown on the Rongta property page.
 
 Rules:
 
@@ -289,8 +309,16 @@ Rules:
   Each register requires exactly one valid byte. An invalid answer gets
   one retry and an I/O error ends the query immediately.
 * The GUI's "Send now (lasts until the next job)" button and the CLI's
-  `settings apply` send configuration only. Neither operation feeds, cuts,
-  beeps or kicks the drawer.
+  `settings apply` send only the ESC/POS mode settings in the profile.
+  They omit queue settings and physical actions. They also omit `ESC @`
+  because it would reset modes controlled by the Windows queue.
+* For a queue mode, `settings set <id> <value> --apply` sends the profile
+  modes followed by the requested mode without saving the queue setting.
+  Before saving or sending anything, the command checks that the requested
+  value has a mode command. It rejects actions, unsupported settings,
+  stored-only settings and any other value it cannot send. For a
+  configuration setting, it directs the user to the group's Apply button
+  in the GUI because the printer stores the whole group together.
 * Windows profiles live in `%APPDATA%\Wrongta`. Other hosts use
   `$XDG_CONFIG_HOME/wrongta` or `~/.config/wrongta`. The fallback without
   these environment variables is a relative `wrongta` folder.
@@ -344,9 +372,11 @@ ticked.
   (narrower images are not enlarged), rejected if then taller than 8000
   dots, and sent as `GS v 0` bands of at most 2047 rows.
 * On the Windows queue settings tab, "Save for me" updates personal
-  preferences. "Save for every user (administrator)" starts the adjacent
-  `wrongta-tool.exe` with elevation to change the queue defaults or
-  printer properties. The GUI reads the settings back after saving.
+  preferences. "Save for every user (administrator)" elevates only
+  `%ProgramFiles%\Wrongta\wrongta-tool.exe` to change queue defaults or
+  printer properties. Before launch, the GUI applies the same checks to
+  the folder and executable as the Rongta property page does when opening
+  the GUI. The GUI reads the settings back after saving.
 * On the Windows printers page, "Check" looks for an old Wrongta monitor
   registration. "Install driver + create queues" calls `install_all` with
   the printer list from the last Refresh. "List queues" lists Rongta queues and
@@ -371,9 +401,21 @@ and remove real queues. The simulated printers lack Windows USB ports.
 
 The elevated `wrongta-tool install` command saves any `--include-id`
 options before enumeration and skips printers whose Wrongta port names
-collide case-insensitively. The GUI uses its last Refresh and reports
-serial warnings without changing the USB flag. Both call the same
-installer for the following steps.
+collide case-insensitively. Before calling the shared installer, the CLI
+looks for connected printers without queues. For each such printer with
+a USB port listed by the Print Spooler, the CLI asks whether to move
+each eligible Rongta queue to that port until the user accepts a move
+or declines all offers. The queue must use the printer's driver variant
+and print to a single USB port that matches no connected printer.
+
+Accept the default answer of no if the queue's own printer is only
+switched off or unplugged. After the move, jobs waiting in the queue
+will print on the new printer. Unless standard input and standard output
+are both terminals, the CLI skips the prompts and moves no queues.
+
+The GUI uses its last Refresh and reports serial warnings without changing
+the USB flag. Both front ends call the same installer for the following
+steps.
 
 1. Check that the package architecture matches Windows. Copy the supplied
    `wrongta-gui.exe`, `wrongta_ui.dll` and `wrongta-tool.exe` into
@@ -385,6 +427,9 @@ installer for the following steps.
    step. `rongta_monreg::monitor_secrets` deletes only the values of secret
    settings, refuses registry links and never reads the values. Warn if an
    old Wrongta monitor is still registered and leave it in place.
+   Print a warning for each Rongta queue whose single USB port still
+   matches no connected printer, even when the CLI runs without a terminal.
+   The printer may be off or Windows may have assigned it another port.
 2. Select the driver variants for the connected printers, or all variants
    if none are detected. Keep a driver that is already installed only when
    `driver_files::existing_driver_problems` finds no difference: its
@@ -405,9 +450,12 @@ installer for the following steps.
    directory DACL.
    Register each driver with `AddPrinterDriverW` and verify its registration
    and files. On failure, attempt to remove the affected new driver and
-   restore changed files. Recovery can stop and restart the Print Spooler
-   to restore files in use. Cleanup removes only staging files written by
-   this run. A failed driver step stops installation before queue setup.
+   restore changed files. Recovery can stop the Print Spooler to restore
+   files in use. Once Windows accepts the stop request or reports that the
+   service is already stopped, recovery always attempts a restart, even if
+   the wait times out or the restore fails. Cleanup removes only staging
+   files written by this run. A failed driver step stops installation
+   before queue setup.
 4. Remove `HKLM\SOFTWARE\wrongta\Ports` in the 64-bit registry view.
    Development builds after v0.3.0 used this key for port records.
    `rongta_monreg::legacy::remove_legacy_ports` refuses registry links and
@@ -415,11 +463,9 @@ installer for the following steps.
    removed names. The parent key and USB ID list remain intact. Failure
    produces a warning and queue setup continues.
 5. Require a valid Windows USB port for each printer. Keep an existing
-   Rongta queue on that port or migrate one from the printer's old
-   `RongtaUSB PORT:` name. Migration preserves other ports in a pool and
-   is deferred with a warning if the spooler cannot list the new port
-   or reports it as unknown. If no queue matches, create one with
-   `AddPrinterW` on the USB port.
+   Rongta queue on that port or create one with `AddPrinterW` if none
+   matches. Only moves confirmed at the CLI prompt change existing port
+   assignments. Queues on legacy `RongtaUSB PORT:` ports stay in place.
 
 ### Install folder
 
@@ -523,8 +569,11 @@ The driver uses UniDrv's property pages by default. The hidden
   enumerates printers and requires exactly one match. The page also
   accepts a single valid legacy `RongtaUSB PORT:` name. Pooled queues,
   remote connections and unresolved ports are read-only.
-* The page uses the current user's INI profile. `rongta_app::save_port_setting`
-  validates an edit and preserves the other settings. It rejects secrets,
+* The page lists settings from the current user's INI profile and omits
+  queue settings and actions. When the profile is editable, the page
+  directs users to the Windows queue settings tab in the Wrongta Printer
+  Tool. `rongta_app::save_port_setting` validates an edit and preserves
+  the other settings. It rejects secrets,
   queue settings and actions, and refuses to rewrite a profile that loaded
   with warnings. The Wi-Fi key row shows "(not stored)".
 * "Open full tool" launches only `%ProgramFiles%\Wrongta\wrongta-gui.exe`
@@ -608,8 +657,7 @@ so the driver needs no vendor render DLL.
 * The elevated installer checks the owner and DACL of the source folder
   and each program file it copies. It verifies PE architecture and does
   not check signatures on Wrongta binaries. Use an administrator-controlled
-  package directory because `wrongta-tool gui` looks there first and the
-  GUI launches the adjacent tool with elevation for shared queue changes.
+  package directory because `wrongta-tool gui` looks there first.
 * Versions before v0.3.0 could store a plaintext Wi-Fi key under the old
   monitor's registry key, which every user can read. Installation deletes
   that value. If the deletion fails, installation reports it and the key
@@ -687,7 +735,8 @@ and package signature verification. Clippy is a manual step
 * The 1284 IOCTL response format and length-prefix heuristics, the
   `CancelIoEx` cancellation and completion path, partial-write counts,
   cross-session `DeviceLock` behaviour and its DACL remain unverified.
-  Other unverified cases include queue migration, the OEM UI page and
-  its GUI launch with pinned handles,
+  Warnings for unmatched queues and moves between USB ports remain
+  unverified on hardware. Other unverified cases include
+  the OEM UI page and its GUI launch with pinned handles,
   `DLE EOT` responses from Rongta firmware, and the exact per-page feed
   and cut order, paper sizes and blank-band spacing on UniDrv.
