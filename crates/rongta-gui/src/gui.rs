@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -900,6 +901,8 @@ struct Jobs {
     tx: Sender<JobDone>,
     rx: Receiver<JobDone>,
     running: HashMap<JobKey, String>,
+    /// Jobs that must finish before the program ends, with their threads.
+    must_finish: HashMap<JobKey, Option<JoinHandle<()>>>,
     /// Woken when a job finishes.
     repaint: Option<egui::Context>,
     /// Run jobs inline (headless self-check and tests).
@@ -913,6 +916,7 @@ impl Jobs {
             tx,
             rx,
             running: HashMap::new(),
+            must_finish: HashMap::new(),
             repaint,
             synchronous,
         }
@@ -926,6 +930,20 @@ impl Jobs {
         self.running.is_empty()
     }
 
+    /// Forget a job whose result has arrived.
+    fn finished(&mut self, key: &JobKey) {
+        self.running.remove(key);
+        self.must_finish.remove(key);
+    }
+
+    /// The label of a running job that closing the window would cut off.
+    fn blocks_closing(&self) -> Option<&str> {
+        self.must_finish
+            .keys()
+            .find_map(|key| self.running.get(key))
+            .map(String::as_str)
+    }
+
     /// Start `work` unless a job with the same key is running.
     fn start(
         &mut self,
@@ -933,6 +951,29 @@ impl Jobs {
         label: &str,
         work: impl FnOnce() -> JobOutput + Send + 'static,
     ) -> Result<(), String> {
+        self.spawn(key, label, work).map(|_| ())
+    }
+
+    /// [`Jobs::start`] for work whose clean-up must run: the window stays
+    /// open for it, and the program waits for its thread before it ends.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn start_must_finish(
+        &mut self,
+        key: JobKey,
+        label: &str,
+        work: impl FnOnce() -> JobOutput + Send + 'static,
+    ) -> Result<(), String> {
+        let thread = self.spawn(key.clone(), label, work)?;
+        self.must_finish.insert(key, thread);
+        Ok(())
+    }
+
+    fn spawn(
+        &mut self,
+        key: JobKey,
+        label: &str,
+        work: impl FnOnce() -> JobOutput + Send + 'static,
+    ) -> Result<Option<JoinHandle<()>>, String> {
         if let Some(running) = self.running.get(&key) {
             return Err(format!("{running} is still running; wait for it to finish"));
         }
@@ -952,16 +993,28 @@ impl Jobs {
                 ctx.request_repaint();
             }
         };
-        if self.synchronous {
+        let thread = if self.synchronous {
             task();
+            None
         } else {
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("rongta-job".into())
                 .spawn(task)
                 .map_err(|e| format!("cannot start {label}: {e}"))?;
-        }
+            Some(thread)
+        };
         self.running.insert(key, label.to_string());
-        Ok(())
+        Ok(thread)
+    }
+}
+
+impl Drop for Jobs {
+    /// The window can still go away while such a job runs, for example when
+    /// it was started in the frame that closes the window.
+    fn drop(&mut self) {
+        for thread in self.must_finish.drain().filter_map(|(_, thread)| thread) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1348,7 +1401,7 @@ impl RongtaGui {
     /// Apply the results of finished jobs.
     fn poll_jobs(&mut self) {
         while let Ok(done) = self.jobs.rx.try_recv() {
-            self.jobs.running.remove(&done.key);
+            self.jobs.finished(&done.key);
             match done.output {
                 Ok(output) => self.finish_job(&done.label, output),
                 Err(panic) => self.report_error(format!("{} failed: {panic}", done.label)),
@@ -3651,6 +3704,21 @@ impl RongtaGui {
         }
     }
 
+    /// [`Self::start_windows_task`] for a task that changes Windows.
+    #[cfg(windows)]
+    fn start_windows_change(
+        &mut self,
+        label: &str,
+        work: impl FnOnce() -> WindowsOutcome + Send + 'static,
+    ) {
+        if let Err(e) = self
+            .jobs
+            .start_must_finish(JobKey::Windows, label, move || JobOutput::Windows(work()))
+        {
+            self.toast(e, false);
+        }
+    }
+
     #[cfg(windows)]
     fn check_monitor(&mut self) {
         self.start_windows_task("Checking the port monitor", || WindowsOutcome {
@@ -3664,7 +3732,7 @@ impl RongtaGui {
     #[cfg(windows)]
     fn install_all(&mut self) {
         let printers = self.app.printers.clone();
-        self.start_windows_task("Installing Windows printers", move || {
+        self.start_windows_change("Installing Windows printers", move || {
             let report = rongta_driver::install::install_all(&printers);
             let ok = report.ok();
             let message = if ok {
@@ -3712,7 +3780,7 @@ impl RongtaGui {
 
     #[cfg(windows)]
     fn remove_queues(&mut self) {
-        self.start_windows_task("Removing queues", || {
+        self.start_windows_change("Removing queues", || {
             Self::removal_outcome(rongta_driver::install::remove_all_queues())
         });
     }
@@ -3781,6 +3849,20 @@ impl RongtaGui {
 }
 
 impl eframe::App for RongtaGui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_jobs();
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        // Ending the process now could leave the Print Spooler stopped.
+        if let Some(label) = self.jobs.blocks_closing() {
+            let message =
+                format!("{label} is still running. Close the window when it has finished.");
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(message, false);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -5051,6 +5133,58 @@ mod tests {
         assert!(long_columns[0][2] - long_columns[0][1] > short_columns[0][2] - short_columns[0][1] + 100.0);
     }
 
+
+    #[test]
+    fn closing_waits_only_for_jobs_that_must_finish() {
+        let mut gui = demo_gui("close_windows");
+        let ctx = egui::Context::default();
+        for (must_finish, running) in [(true, true), (false, true), (true, false)] {
+            let start = if must_finish { Jobs::start_must_finish } else { Jobs::start };
+            start(&mut gui.jobs, JobKey::Windows, "Installing Windows printers", || {
+                JobOutput::Windows(WindowsOutcome { ok: true, quiet: true, ..Default::default() })
+            })
+            .unwrap();
+            if running {
+                // Hold the result back, as if the thread had not finished.
+                while gui.jobs.rx.try_recv().is_ok() {}
+            }
+            gui.toast = None;
+            let mut input = sized(900., 560.);
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.events.push(egui::ViewportEvent::Close);
+            let mut frame = eframe::Frame::_new_kittest();
+            let output = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut gui, ctx, &mut frame));
+            let cancelled = output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .into_iter()
+                .flatten()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose));
+            assert_eq!(cancelled, must_finish && running);
+            assert_eq!(gui.toast.is_some(), cancelled);
+            gui.jobs.finished(&JobKey::Windows);
+            assert_eq!(gui.jobs.blocks_closing(), None);
+        }
+    }
+
+    #[test]
+    fn dropping_the_jobs_waits_for_work_that_must_finish() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let (release, wait) = channel::<()>();
+        let mut jobs = Jobs::new(None, false);
+        let flag = done.clone();
+        jobs.start_must_finish(JobKey::Windows, "Installing", move || {
+            let _ = wait.recv();
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::SeqCst);
+            JobOutput::Windows(WindowsOutcome::default())
+        })
+        .unwrap();
+        release.send(()).unwrap();
+        drop(jobs);
+        assert!(done.load(Ordering::SeqCst));
+    }
 
     fn sized(w: f32, h: f32) -> egui::RawInput {
         egui::RawInput {

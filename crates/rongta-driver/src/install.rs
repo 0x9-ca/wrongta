@@ -2777,6 +2777,7 @@ pub fn remove_queue(name: &str) -> Result<(), String> {
 /// Delete every Rongta queue. Every queue is attempted; when some fail, the
 /// error lists both the removed and the failed ones.
 pub fn remove_all_queues() -> Result<Vec<String>, String> {
+    let _uninterrupted = crate::interrupt::Guard::new();
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for queue in list_queues()? {
@@ -2812,6 +2813,9 @@ pub fn install_all(printers: &[UsbPrinter]) -> InstallReport {
 /// [`install_all`] with explicit driver-add options
 /// (`wrongta-tool install --ui-plugin` adds the UI plug-in to the driver).
 pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
+    // Ending the process here could skip the restore of shared driver files
+    // or leave the Print Spooler stopped.
+    let _uninterrupted = crate::interrupt::Guard::new();
     let mut report = InstallReport::default();
     if let Err(e) = check_architecture() {
         report.errors.push(e);
