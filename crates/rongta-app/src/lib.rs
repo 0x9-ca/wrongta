@@ -724,7 +724,10 @@ impl App {
         // the printer stays busy while storing images and may restart afterward.
         // The command set gives no duration, and none was measured on the RP332.
         conn.set_timeout(self.timeout.max(Duration::from_secs(30)));
-        let bytes = command.len();
+        // ESC @ clears any buffered text so FS q starts at the beginning of a line.
+        let mut esc = EscPos::new();
+        esc.init().raw(command);
+        let bytes = esc.len();
         let description = match count {
             0 => format!("the clear command with 1 blank logo ({bytes} bytes)"),
             1 => format!("the upload command for 1 logo ({bytes} bytes)"),
@@ -734,7 +737,7 @@ impl App {
         // bypass the device lock and could supply image data between writes.
         // rongta-usb issues another request only if Windows reports success
         // for fewer bytes than requested. No such case is known.
-        if let Err(cause) = conn.write_all(command) {
+        if let Err(cause) = conn.write_all(esc.as_bytes()) {
             self.log.push(LogEntry::error(format!(
                 "The write failed while sending {description}."
             )));
@@ -1694,16 +1697,21 @@ mod tests {
         backend.answer(&[HEALTHY]);
         backend.answer(&[HEALTHY]);
         let logo = NvLogo::from_raster(1, &[0x80]).unwrap();
-        app.define_stored_logos(&mut backend, &[logo]).unwrap();
+        let logos = [logo];
+        app.define_stored_logos(&mut backend, &logos).unwrap();
+        assert_eq!(&backend.written()[5..20], nv_logo_define(&logos).unwrap());
         assert_eq!(
             backend.written(),
-            [0x10, 4, 1, 0x1c, 0x71, 1, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x10, 4, 1]
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
         );
         assert_eq!(backend.device.borrow().writes, 1);
         assert!(backend.device.borrow().timeouts[3] >= Duration::from_secs(30));
         assert_eq!(
             app.log.last().unwrap().message,
-            "Sent the upload command for 1 logo (15 bytes)."
+            "Sent the upload command for 1 logo (17 bytes)."
         );
     }
 
@@ -1713,9 +1721,13 @@ mod tests {
         backend.answer(&[HEALTHY]);
         backend.answer(&[HEALTHY]);
         app.clear_stored_logos(&mut backend).unwrap();
+        assert_eq!(&backend.written()[5..20], nv_logo_clear());
         assert_eq!(
             backend.written(),
-            [0x10, 4, 1, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 4, 1]
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
         );
         assert_eq!(backend.opened, 1);
         assert_eq!(backend.device.borrow().writes, 1);
@@ -1746,7 +1758,8 @@ mod tests {
             assert_eq!(
                 backend.written(),
                 [
-                    0x10, 4, 1, 0x10, 4, 1, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x10, 4, 1, 0x10, 4, 1,
+                    0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0x10, 4, 1
                 ]
             );
@@ -1845,7 +1858,7 @@ mod tests {
         assert_eq!(
             &app.log[start..],
             &[LogEntry::error(
-                "The write failed while sending the clear command with 1 blank logo (15 bytes)."
+                "The write failed while sending the clear command with 1 blank logo (17 bytes)."
             )]
         );
         assert_eq!(backend.device.borrow().writes, 1);
@@ -1869,7 +1882,7 @@ mod tests {
         assert_eq!(
             &app.log[start..],
             &[LogEntry::error(
-                "The write failed while sending the upload command for 2 logos (27 bytes)."
+                "The write failed while sending the upload command for 2 logos (29 bytes)."
             )]
         );
         assert_eq!(backend.device.borrow().writes, 1);
@@ -1894,7 +1907,10 @@ mod tests {
         assert_eq!(backend.device.borrow().writes, 1);
         assert_eq!(
             backend.written(),
-            [0x10, 4, 1, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 4, 1]
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
         );
     }
 

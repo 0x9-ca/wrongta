@@ -339,6 +339,20 @@ to a multiple of eight dots. `define_stored_logos` sends the entire list
 in one `FS q` command. `clear_stored_logos` sends the same command with
 one blank image measuring 8 by 8 dots.
 
+For uploads and clears, Wrongta sends `ESC @` first, followed by `FS q` in
+the same write. Rongta's command set for the RP325 to RP328 says that in
+standard mode `FS q` works only at the beginning of a line. The manual
+does not specify what happens otherwise. Any program may have left text
+in the printer's line buffer without sending a line feed. Separate writes
+would let Windows print jobs send data between the two commands because
+those jobs do not take the device lock. According to Rongta's command
+set, `ESC @` discards text that another program sent without a line feed
+and resets the print modes,
+which can affect a receipt another program is printing. The logo commands
+accept these effects to start `FS q` at the beginning of a line, while
+"Send now" and `settings apply` omit `ESC @` so that the modes set by the
+queue stay in place.
+
 Wrongta sends an upload or clear command only after the printer reports
 that it is online. If either operation is interrupted, switch the printer
 off and on before anything is printed because it may still be waiting for
@@ -351,9 +365,9 @@ RP80 command set limits height to 288 units of eight dots each (2,304
 dots). Because the RP332's logo memory capacity is untested, Wrongta
 limits the total image data to 65,536 bytes, including padding.
 
-The app writes the command in one call to `write_all` and waits for
-printer status. A successful status check cannot verify the stored images.
-Use "Print stored logo" to check a slot.
+After the single call to `write_all`, the app waits for printer status.
+A successful status check cannot verify the stored images. Use "Print
+stored logo" to check a slot.
 
 The PNG copies in the settings folder show the last upload that Wrongta
 completed and saved. For example, `logos/<printer>/01-of-03.png` holds
@@ -366,7 +380,8 @@ if the user's token is split (`TokenElevationTypeFull`). Unelevated
 programs of that user can change the profile and could redirect the folder.
 If Windows cannot report the token type, the controls stay off as well.
 
-In a GUI test on Windows 11 26H2 (x64), a USB RP332 accepted two logos
+The following GUI test predates the addition of `ESC @` to uploads and
+clears. On Windows 11 26H2 (x64), a USB RP332 accepted two logos
 (200 x 96 and 200 x 128 dots) in one `FS q` command via "Upload to
 printer". With "Print stored logo", both images printed complete and
 upright from slots 1 and 2. The RP332 stored and printed the second
@@ -378,6 +393,16 @@ After Wrongta restarted, the list showed both logos again. "Clear all
 logos" emptied the list and deleted the saved copies. "Print stored logo"
 then printed no logo. With the cover open, the GUI refused an upload
 and reported that the printer was not ready and nothing was sent.
+
+In a separate test on Windows 11, a USB RP332 received text without a
+line feed before each upload. Without `ESC @`, the printer stored one
+logo, and "Print stored logo" printed it in full. With `ESC @`, the
+printer stored two logos, and "Print stored logo" printed the second
+one in full from slot 2. No stray characters appeared in either case.
+
+The RP332 did not show the fault that the command set allows for.
+Wrongta still sends `ESC @` because the command set does not say what
+happens if `FS q` starts in the middle of a line.
 
 Interrupted uploads and larger logos remain untested.
 

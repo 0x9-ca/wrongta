@@ -6975,11 +6975,11 @@ mod tests {
         }
         for (op, expected) in [
             (DeviceOp::UploadLogos(list), vec![
-                0x1c, 0x71, 2,
+                0x1b, 0x40, 0x1c, 0x71, 2,
                 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
                 1, 0, 1, 0, 0xe0, 0xe0, 0, 0, 0, 0, 0, 0,
             ]),
-            (DeviceOp::ClearLogos, vec![0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (DeviceOp::ClearLogos, vec![0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         ] {
             DEMO_WRITES.with_borrow_mut(Vec::clear);
             let outcome = run_device_op(
