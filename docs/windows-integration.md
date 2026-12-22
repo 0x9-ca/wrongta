@@ -9,42 +9,36 @@ short form (it is the only document in the release zip).
 
 | Component | Installed by | Location |
 |-----------|--------------|----------|
-| GUI, tool, OEM UI DLL, monitor DLL copy | `install_program_files` | `%ProgramFiles%\Rongta` (owner Administrators, protected DACL: SYSTEM/Administrators full control, Users and ALL APPLICATION PACKAGES read/execute) |
-| `ToolPath` | `install_program_files` | `HKLM\...\Monitors\RongtaUSB Printer Monitor\ToolPath` = `%ProgramFiles%\Rongta\rongta-gui.exe`. Written when `rongta-gui.exe` was copied into `%ProgramFiles%\Rongta` by this install, or was already there and none ships next to the installer; nothing in this project reads it |
-| Port monitor | `AddMonitorW` | `%SystemRoot%\System32\rongta_mon.dll` (owner Administrators) |
-| Driver (UniDrv + GPD) | `AddPrinterDriverExW` | Windows driver directory, as four drivers "Rongta Receipt 58mm/76mm/80mm/80mm 180dpi". Staged from an admin-only `%ProgramFiles%\Rongta\staging-<pid>-<nanoseconds>` folder that is deleted afterwards (left behind with a warning if the delete fails) |
-| Print queues | `AddPrinterW` | one per printer connected at install time, on its own `RongtaUSB PORT:` port |
-| Port records | `rongta-monreg` | `HKLM\SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor\Ports\<port>` (`Identity`, `DevicePath`, `Timeout`) |
-| Per-port settings | `rongta-monreg` | `...\Ports\<port>\Settings` (validated, canonical, never secrets) |
-| OEM UI plug-in | `AddPrinterDriverExW` | `rongta_ui.dll`, loaded from `RONGTA_*.INI` |
+| GUI, tool, OEM UI DLL | `install_program_files` | `%ProgramFiles%\Wrongta` (owner Administrators, protected DACL: SYSTEM/Administrators full control, Users and ALL APPLICATION PACKAGES read/execute) |
+| Driver (UniDrv + GPD) | `AddPrinterDriverW` | The installer stages files in `spool\drivers\<env>` and Windows installs them in `<env>\3`. The installer deletes only files it wrote that remain unchanged. |
+| Print queues | `AddPrinterW` | Each supported printer connected at installation gets a queue on its Windows USB port. |
+| Settings | the GUI, the tool and the OEM UI page | each user's INI files in `%APPDATA%\Wrongta` |
+| OEM UI plug-in | `AddPrinterDriverW` (only with `install --ui-plugin`) | UniDrv loads `wrongta_ui.dll` as specified in `WRONGTA_*.INI`. |
 
-The staging folder name is predictable, not random. It is safe because
-creating it fails if it already exists, and only administrators can create
-folders in `%ProgramFiles%\Rongta`.
+Before adding a driver, the installer backs up the existing version-3 files
+that the driver names in
+`%ProgramFiles%\Wrongta\driver-backup-<pid>-<nanoseconds>`. It refuses to
+reuse an existing backup folder and keeps the backup if the add fails.
 
-The Microsoft UniDrv files (`UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL`) are
-inbox components. They are taken from the `ntprint.inf` driver-store package
-(`SetupGetInfDriverStoreLocationW`, then a `DriverStore\FileRepository`
-scan), then `spool\drivers\<env>\3`, then System32. All three must come from
-one folder and match the native architecture. No Rongta binary from the
-vendor package is used.
-
-`%ProgramData%\Rongta`, used by v0.2.0 and earlier, is no longer used. Those
-versions staged GPDs and UniDrv copies in `%ProgramData%\Rongta\driver` and
-copied `rongta-gui.exe` to `%ProgramData%\Rongta`, with `ToolPath` pointing
-there. Nothing in this version references the folder, and it is safe to
-delete. It is user-writable, so the installer does not delete it (an elevated
-recursive delete there could be redirected); remove it by hand. Until an
-install finds `rongta-gui.exe` in `%ProgramFiles%\Rongta` (copied by that
-run, or already there and none shipped next to the installer), `ToolPath`
-keeps pointing at the user-writable copy (nothing in this project starts it from there). Install
-also deletes stored secrets (old plaintext `wifi_key` values) from the port
-registry, and the monitor does the same at every spooler start.
+The installer selects each Microsoft UniDrv file (`UNIDRV.DLL`,
+`UNIDRVUI.DLL`, `UNIRES.DLL` and `STDNAMES.GPD`) separately. It prefers a
+verified Microsoft copy in `spool\drivers\<env>\3`. Otherwise it selects the
+highest available verified version from the `ntprint.inf` driver store and
+System32. The DLLs must match the native architecture. No Rongta binary from
+the vendor package is used.
 
 ## Driver variants
 
-A UniDrv GPD is generated for each combination of paper width and dot density
-found in the vendor tree:
+The installer generates a UniDrv GPD for each paper width and dot density
+needed by the connected printers it handles. If there are none, it installs
+all four variants.
+
+Each GPD starts with `*Include: "StdNames.gpd"`, and the driver registers
+Microsoft's `STDNAMES.GPD` as a dependent file. Without the
+include, Windows cannot build the queue's print capabilities:
+`Get-PrintConfiguration` and `PTGetPrintCapabilities` fail with 0x80004005,
+and apps that ask for them (WPF and XPS printing, the modern print dialog)
+may fail too.
 
 | Driver | Paper | DPI | Printable dots |
 |--------|-------|-----|----------------|
@@ -55,8 +49,9 @@ found in the vendor tree:
 
 The model is matched from the IEEE-1284 ID string, first its `MDL:` field and
 then its `MFG:` field, case-insensitively, by the exact model name or an alias
-contained in the field and not followed by a digit (e.g. `rp8`); anything else uses the 80 mm/203 dpi driver. A queue uses the variant that matches its printer.
-`rongta-tool driver models` lists the models and variants, and `rongta-tool
+contained in the field and not followed by a digit (e.g. `rp8`). If no model
+matches, the queue uses the 80 mm/203 dpi driver.
+`wrongta-tool driver models` lists the models and variants, and `wrongta-tool
 driver gpd --paper 80 --dpi 203` prints a generated GPD.
 
 Queue names are `Rongta <model> (<serial or device token>)`, restricted to
@@ -72,307 +67,250 @@ The GPD is generated from the same table as the GUI
 `<XX>`. Printer properties and printing preferences offer:
 
 * Paper Size (sends `GS W` with the dot count for the variant's resolution
-  and sets the raster width), print density and speed, code page, font,
-  Chinese mode, alignment, inverse, line spacing, panel buttons and left
+  and sets the raster width), code page, font,
+  Chinese mode, alignment, inverse, panel buttons and left
   margin. (Bold and underline are not options: the GPD only defines the
   `CmdBoldOn/Off` and `CmdUnderlineOn/Off` device-font commands, which
   UniDrv sends for device-font text.) These mode settings are sent at the start of every
   document (`DOC_SETUP`). Every variant offers all three paper sizes (58, 76
   and 80 mm), whatever the printer's head width.
 * Paper Cut: "Partial cut after each page" or "Full cut after each page"
-  (`PAGE_FINISH`), "Partial cut at end of document" (there is no full cut
-  at the end; `DOC_FINISH`), or "Do not cut" (sends nothing). The default comes from the
+  (`PAGE_FINISH`), "Partial cut at end of document" (`DOC_FINISH`),
+  or "Do not cut" (sends nothing). The default comes from the
   built-in `auto_cut`/`cut_mode` defaults.
-* Feed Lines (0-10): at the end of every page, before the cut, also when the
-  cut is at the end of the document or off.
+* Feed after print (none, or 1 to 30 mm, default 11 mm): an exact feed with
+  `ESC J` at the end of every page, before the cut, also when the cut is at
+  the end of the document or off.
 * Buzzer and Cash drawer: at the end of the document, after the
   end-of-document cut.
 
 Cut, feed, buzzer and drawer are end-of-job *actions*. They are never sent at
-document setup and never by "Apply settings" in the GUI/CLI. There is no
-separate paper-width feature, because Paper Size controls the width, and
-ESC/POS has no italic command.
+document setup, by "Send now (lasts until the next job)" in the GUI or by
+`wrongta-tool settings apply`. There is no separate paper-width feature,
+because Paper Size controls the width, and ESC/POS has no italic command.
 
 Because the options send plain ESC/POS commands, no OEM render DLL is needed:
 UniDrv rasterizes the page (`GS v 0`, 24-row bands, blank bands skipped with
-`ESC J`), and the port monitor forwards the bytes to the printer.
+`ESC J`), and Windows sends the data through the printer's USB port.
 
 ### Two separate stores
 
-The queue's print settings above and the Rongta per-port settings (the
-**Rongta** page, `rongta-tool settings`, the GUI) are separate:
+Windows keeps print settings in the queue. The GUI, `wrongta-tool settings`
+and the optional **Rongta** page share the current user's INI profiles in
+`%APPDATA%\Wrongta`.
 
 * Queues are created with no initial DEVMODE, and the GPDs are generated
-  from the built-in defaults plus the paper width. A queue's defaults
-  therefore never come from a user's profile or the port's values.
-* Every Windows print job sends the queue's mode settings at `DOC_SETUP`. A
-  density set on the Rongta page or with `rongta-tool settings set density
-  12 --apply` lasts on the printer only until the next Windows job.
-* The port monitor never sends the per-port values; it only exposes them
-  through XcvData.
+  from the built-in defaults plus the paper width.
+* Each Windows job starts with `ESC @` and sends the queue's mode settings
+  at `DOC_SETUP`. This can reset changes sent directly to the printer.
 
 To change how Windows jobs print, change the queue's printing preferences.
 
 ### Device-only settings
 
-Device-only settings (black mark geometry, heat time, serial/Wi-Fi/Ethernet
-parameters, logo slot, paper save, auto reprint, print mode) are not
-print-job settings. They are stored per port in the monitor registry key and
-edited in the GUI, with `rongta-tool settings set`, or on the property page.
-The port monitor exposes them through its XcvData interface (`PortSettings`,
-or one setting id at a time; sets need `SERVER_ACCESS_ADMINISTER`).
-**This version has no ESC/POS encoding for them, so neither the GUI nor the
-CLI can send them to the printer**: they are stored only. The Wi-Fi key is a
-secret and is never stored in the registry; it is kept only in the user's
-own INI profile, in plain text.
+Device-only settings (black mark, paper save, print width mode,
+serial/Ethernet parameters, alarm, logo slot, auto reprint) are not
+print-job settings. The GUI, `wrongta-tool settings set` and the optional
+property page save device settings in the user's profile. The GUI has
+separate Apply buttons for black mark, paper save, print width mode,
+Ethernet address, Ethernet MAC address and the sound and light alarm.
+Density, speed, heat, page mode, the TCP port and Wi-Fi are not supported
+on the RP332 and never sent. The user's INI profile stores the Wi-Fi key
+in plain text.
+
+Tests on an RP332 confirmed that paper save and print width mode each
+affected the printed output even after `ESC @`. For each setting, the
+restore command worked in the same job.
 
 ### The Rongta property page
 
-`rongta_ui.dll` implements the UniDrv OEM UI interface (`IPrintOemUI`) and
+`wrongta_ui.dll` implements the UniDrv OEM UI interface (`IPrintOemUI`) and
 adds a **Rongta** page to the printer property sheet. It is listed in the
-generated `RONGTA_*.INI` as `OEMConfigFile1=rongta_ui.dll`, so Unidrv loads it
+generated `WRONGTA_*.INI` (only with `install --ui-plugin`) as `OEMConfigFile1=wrongta_ui.dll`, so Unidrv loads it
 together with the driver.
 
-* The page lists every setting from the shared table and shows the stored
-  value from the monitor registry key.
-* It edits only when the queue has exactly one well-formed `RongtaUSB PORT:`
-  port registered with the monitor. Pooled queues, foreign ports (`USB001`,
-  `LPT1:`, TCP), printer connections (`\\server\queue`) and unregistered
-  ports are shown read-only with an explanation.
-* Writes go straight to the registry (not through XcvData), so they are
-  protected by the ACL the `Ports\<port>` keys inherit from the spooler's
-  `Monitors` key: only an elevated administrator can write. Under UAC an
-  administrator's unelevated process (the usual case when printer
-  properties are opened from Settings or Control Panel) gets the permission
-  error too; open the printer properties elevated (for example through
-  "Change Properties" or `printui` from an elevated prompt). A permission
-  error gets a specific message. This has not been verified on Windows. Values are validated and stored in canonical form.
+* The page lists every setting from the shared table. It loads the printer's
+  profile, falling back to the user's default profile and then to built-in
+  defaults. It validates changes and saves them in the user's printer
+  profile. Queue settings and actions cannot be saved here.
+* A local queue on a single Windows USB port is editable when exactly one
+  connected Rongta printer matches that port. The page also accepts a
+  single valid legacy `RongtaUSB PORT:` name. Pooled queues, remote
+  connections and queues with unresolved ports are read-only.
 * The Wi-Fi key row shows "(not stored)" and cannot be edited.
-* The GUI and CLI read these values: they are laid over the user's INI when
-  a printer is selected (see "How a profile is loaded" in the README for the
-  `.lastsync` rules). The GUI and CLI write back only changed values: the
-  CLI on `settings save/set/import/reset`, the GUI on Save **and** after a
-  successful "Apply to printer". The GUI does not overwrite a value that was
-  changed on the page since it was loaded; it asks the user to press Load.
-* "Open full tool" starts only `%ProgramFiles%\Rongta\rongta-gui.exe`. It
+* "Open full tool" starts only `%ProgramFiles%\Wrongta\wrongta-gui.exe`. It
   refuses if the folder or exe is a link or junction, is not owned by
   SYSTEM/Administrators/TrustedInstaller, or can be written by any other
-  account. `ToolPath` is not used.
+  account.
 
 ## Ports
 
-The monitor lists one port per connected printer plus every port recorded in
-the registry, so queues keep their port while a printer is unplugged. Port
-names are `RongtaUSB PORT:SN-<serial>` when the printer reports a unique
-serial, otherwise `RongtaUSB PORT:ID-<USB instance>` (for example
-`RongtaUSB PORT:ID-5&2a5d1e1&0&2`).
+Queues use the USB ports Windows assigns to printers, such as `USB001` and
+`USB003`. The design document explains
+[why Wrongta removed its port monitor](design.md#printing-through-windows-usb-ports).
 
-Which devices get a port: every `usbprint` device whose VID/PID is in the
-table inherited from the original driver (`rongta-usb::usb_ids`). That table
-includes some IDs of other brands (for example `04B8:0202`, `0A5F:00DC`), so
-such a device also gets a RongtaUSB port, and `install` creates a Rongta
-queue for it.
+`wrongta-tool ports` lists connected printers, their Windows USB ports and
+the queues using those ports. Use the exact Wrongta port name shown in the
+list with `--port`. Windows queue matching ignores letter case.
 
-Name comparison:
+If Windows cannot distinguish printers by USB serial number, their queues
+follow the USB sockets. Keep each printer in its assigned socket.
 
-* Exact (case-sensitive): `--port` in the CLI, port-name lookups in the
-  GUI/CLI application layer, and the monitor's port-name match when
-  resolving a device.
-* Case-insensitive: registry lookups (stored ports, their settings, `ports
-  delete`, the property page's "registered" check), `EnumPorts`
-  de-duplication, recognising v0.2.0-style names, matching queues to ports
-  during install, and checking whether the spooler lists a port. XcvData
-  `AddPort` of a name that differs only in case from a stored port gives
-  `ERROR_ALREADY_EXISTS`.
+Before opening a printer directly, the GUI and CLI check for pending jobs
+on local queues that use its USB port. Windows printing does not take
+Wrongta's device lock, so a job that starts after the check can overlap
+with a command.
 
-Because registry keys are case-insensitive, serials that differ only in
-letter case are treated as a conflict and use the instance form. That check
-only sees printers connected at the same time: a printer reporting serial
-`AB12` connected while `SN-ab12` is only a stored record gets port `SN-AB12`,
-which opens the same registry key, and `install` then overwrites that
-record's identity.
+## Upgrading from v0.3.0 and earlier
 
-The Windows Add/Configure/Delete Port dialogs are not supported for this
-monitor: those `MONITOR2` slots are obsolete and NULL, and no monitor UI DLL
-is shipped (the client asks the monitor for its UI DLL through XcvData
-`MonitorUI`, which gives `ERROR_INVALID_PARAMETER`). What the dialogs then
-show has not been observed on Windows. Ports appear automatically. Instead:
+Run `wrongta-tool install` with the printers connected to the same USB
+sockets. The driver of an earlier version differs from the current one, so
+`install` names it and stops before changing any queues. Remove the drivers
+named in the error using Print Management or `printui /s /t2`, then run
+`install` again. Windows may require you to remove the queues that use a
+driver first.
 
-* No command adds a port. Ports for printers that are not connected exist
-  only if `install` recorded them. XcvData `AddPort` (administrator) works,
-  but needs a custom client.
-* `rongta-tool ports delete <name>` removes a recorded port and its settings.
-  It refuses while a queue uses the port and edits the registry directly, so
-  the spooler may keep listing the port until it restarts. XcvData
-  `DeletePort` (administrator) deletes the port **even while queues use it**.
-* XcvData sets (`DevicePath`, `Identity`, `Timeout`, `PortSettings`, single
-  settings) create the port's key if it does not exist yet.
-* To move a queue to another port, use the Ports tab of the printer's
-  properties.
+After installing the drivers, the installer keeps a Rongta queue already
+on the Windows USB port. Otherwise it moves a matching Rongta queue from
+its old port to the Windows USB port, preserving the queue name. If the
+old name no longer matches the connected printer, the installer creates
+a new queue.
 
-When a job starts, the monitor finds the printer by its serial, then its USB
-instance, then the recorded device path (only if that device still has one
-of the port's identities), then by port name (including the name v0.2.0 and
-earlier gave it). A port named after a serial (`SN-...`) is only used with a
-device that reports that serial: a device in the same USB socket that reports
-another serial, or none (for example while its 1284 query fails), is never
-used through the socket alone, and `StartDocPort` fails so that the spooler
-retries (the retry behaviour has not been observed on Windows). An `ID-`
-port has no serial to check: it prints to whatever known printer is in that
-USB socket, including a different unit.
+If the spooler cannot list or accept the new port, the installer warns
+and leaves the queue on its old port. Run `install` again once the port is
+available.
 
-The monitor holds a cross-process device lock until the job ends, so the GUI
-and CLI never interleave bytes with a print job. They wait for the job, up to
-their timeout, and then report "busy". The lock is advisory:
+Versions before v0.3.0 could store a Wi-Fi key in plain text below the old
+monitor's registry key, which every user of the PC can read. `install` deletes
+only that value, because the vendor's driver uses the same key. It does so
+before the driver step, so the value is deleted even when a driver from
+another version stops the installation. If the deletion fails, `install` names the location in
+a warning and continues.
 
-* If another program holds it, `StartDocPort` waits 15 s and fails with
-  `ERROR_BUSY`; the second consecutive 15 s timeout on the same port handle
-  prints the job without the lock. While the lock stays held, every later job
-  on that handle waits 15 s once and then prints unlocked. The count is reset
-  when the lock is taken, and also when the spooler opens the port again
-  (`OpenPort`); if the spooler reopened the port between retries, a job
-  would keep failing with `ERROR_BUSY`. Each wait blocks a spooler thread.
-* If the lock cannot be opened at all (access denied, the name taken by
-  another object type), the job prints without it at once.
-* The GUI and CLI do not fall back: while someone holds or squats the lock
-  they fail with "busy" or "cannot lock".
+After the driver step succeeds, `install` removes the
+`HKLM\SOFTWARE\wrongta\Ports` key, which only development builds after v0.3.0
+used. The records of published versions are under the old monitor's registry
+key, which `install` leaves in place. The removal uses the 64-bit registry view, refuses
+links and preserves the parent key. If removal fails, installation continues with a warning. Wrongta
+no longer writes port records. It neither reads nor writes the legacy
+`ToolPath` value.
 
-After the job the monitor tells the spooler the job was sent to the printer
-(`JOB_CONTROL_SENT_TO_PRINTER`), through the spooler router (`spoolss.dll`).
+The `%ProgramData%\Rongta` folder used by Wrongta v0.2.0 and earlier is
+no longer in use. The installer leaves it in place because users can
+write to it. You can delete the folder by hand.
 
-## Upgrading from v0.2.0 and earlier
-
-Re-run `rongta-tool install` with the printers connected in the same USB
-sockets. A Rongta queue on an old-style port (`ID-5_2a5d1e1_0_2`) is moved to
-the printer's current port and the old port is removed when no other queue
-uses it, so no second queue is created. Limits:
-
-* Only connected printers are matched, through their current USB instance. A
-  queue whose printer is unplugged, or now in another socket, is not moved
-  and keeps an old port that no device matches; the moved printer gets a
-  second queue.
-* The move needs the new port monitor to be running. When `install` had to
-  replace a loaded `rongta_mon.dll` (it asks for a Print Spooler restart), or
-  the running monitor does not report the new port, the queue stays on its
-  old port for now (the new monitor still prints to it) and `install` warns.
-* New printers can get no queue in that state too: the queue would be
-  created on a port the running (old) monitor does not report, which is
-  expected to fail.
-
-In both cases restart the Print Spooler and run `install` again. Then delete
-`%ProgramData%\Rongta` (see above).
+Installation leaves any existing "RongtaUSB Printer Monitor" registration
+in place. Run `wrongta-tool monitor status` to check which DLL is registered.
+Once no queue uses the old monitor, run `wrongta-tool monitor uninstall`
+to remove an earlier Wrongta registration without removing the new queues.
+If the vendor's driver registered a different DLL, use the vendor's
+uninstaller.
 
 ## Usage
 
-Run an elevated prompt with the `rongta-tool.exe` matching the Windows
+Neither the GUI nor the CLI has an application manifest, so Windows does
+not automatically prompt for elevation.
+
+Run an elevated prompt with the `wrongta-tool.exe` matching the Windows
 architecture (x64 on 64-bit Intel/AMD Windows, ARM64 on ARM64 Windows, x86 on
-32-bit Windows). Neither program has a manifest, so Windows does not prompt
-for elevation by itself. Run it from a folder that only administrators can
-modify, such as the unpacked release under `%ProgramFiles%`. Remove the
-vendor's Rongta driver first: its monitor has the same name,
-"RongtaUSB Printer Monitor", and while it is registered `install` leaves it
-in place (see the README).
+32-bit Windows). Run it from a folder that only administrators can
+modify, such as the unpacked release under `%ProgramFiles%`.
 
 ```text
-rongta-tool install              # uses rongta_mon.dll next to the tool
-rongta-tool install --dll rongta_mon.dll
-rongta-tool queues
-rongta-tool uninstall            # remove the queues
-rongta-tool uninstall --monitor  # also remove the port monitor
+wrongta-tool install
+wrongta-tool queues
+wrongta-tool ports
+wrongta-tool monitor status
+wrongta-tool monitor uninstall
+wrongta-tool uninstall
+wrongta-tool uninstall --monitor
 ```
 
-* `install` copies the program files to `%ProgramFiles%\Rongta`, but
-  registers the monitor from the `rongta_mon.dll` next to the tool or from
-  `--dll`, which it copies into System32. `--dll` is needed only when
-  `rongta_mon.dll` is not next to the tool and the monitor is not registered
-  yet. The file is loaded by the spooler as SYSTEM and checked only for its
-  architecture, so it must come from an administrator-only folder.
-* Without administrator rights, `install` reports errors for the
-  program-files copy, the System32 copy, the monitor and the driver, and
-  creates no queue. `queues`, `ports` and `monitor status` work unelevated.
-* Architecture check: `install`, `monitor install/uninstall` and the GUI's
-  install buttons refuse a mismatched build (including x86 under WOW64 and
-  x64 on ARM64). `uninstall` and `queues` do not check, so a mismatched
-  `uninstall --monitor` removes the queues and is then refused at the monitor
-  step; `ports delete` does not check either, and `monitor status` only
-  prints a warning.
-* Queues are created only for printers connected at install time; with none
-  connected, `install` succeeds without creating a queue. Run it again after
-  connecting another printer.
-* Re-running `install` keeps existing Rongta queues and adds queues for new
-  printers. For every connected printer it also rewrites the port record
-  (`Identity`, `DevicePath`, `Timeout` reset to 3000 ms) and the port's
-  settings from the user's profile merged with the stored values, except
-  for a printer whose old queue's move to its new port is postponed until a
-  spooler restart: its port record and settings are left unchanged until
-  the next `install` run.
-* If `install` replaces a file that is in use, the old file is renamed to
-  `<name>.<pid>-<ns>.old` and its deletion is scheduled for the next reboot.
-  If scheduling fails, the `.old` file stays (for the System32 monitor DLL
-  without a warning). For `rongta_mon.dll` the tool then asks you to restart
-  the Print Spooler (`net stop spooler && net start spooler`, or reboot); it
-  asks whenever a registered monitor's DLL changed. A running
-  `rongta-gui.exe`/`rongta-tool.exe` in `%ProgramFiles%\Rongta` is replaced
-  the same way (with a warning) and keeps running the old version until
-  restarted.
-* Ports whose names differ only in letter case get no queue, and `install`
-  exits non-zero.
+* `install` copies the program files to `%ProgramFiles%\Wrongta`, installs
+  the drivers and creates queues for connected printers. It handles USB ID
+  `0FE6:811E` automatically. Use `install --include-id VID:PID` to allow
+  another known receipt printer ID for this and future runs.
+* If the tool offers to set `IgnoreHWSerNum` and you agree, it sets the
+  flag for that USB ID and revision and stops before installing drivers
+  or queues. Unplug and reconnect the printers, then run `install` again.
+* If Windows has yet to assign a USB port, check that the printer uses
+  "USB Printing Support" in Device Manager and run `install` again.
+  Repeat `install` after connecting another printer.
+* On a repeated run, `install` keeps an installed driver when its
+  registration and files match the ones this version would install, and goes
+  on to the queues. If a driver differs, `install` stops after copying the
+  program files and before installing any drivers or changing any queues.
+  The error names each difference. Use Print Management or `printui /s /t2`
+  to remove that driver before retrying. Windows may require you to remove
+  the queues that use it first. `wrongta-tool uninstall` leaves the drivers
+  installed.
+* The CLI skips printers whose Wrongta port names differ only in letter
+  case and reports an installation error.
+* If a program file is in use during replacement, the installer renames
+  the old copy to `<name>.<pid>-<ns>.old` and requests deletion at the
+  next reboot. A running program uses the old copy until restarted.
+* `queues`, `ports` and `monitor status` work unelevated. Installation and
+  monitor removal require a native build. A mismatched build warns on
+  `monitor status` and can remove queues with `uninstall --monitor` before
+  failing at the monitor step.
 
 Uninstalling:
 
 * `uninstall` asks for no confirmation and removes only queues whose driver
   is a "Rongta Receipt ..." driver. If any removal fails, it stops before the
   `--monitor` step.
-* Remove every queue that prints to a `RongtaUSB PORT:` port before removing
-  the monitor, whatever its driver (a Generic/Text queue an administrator
-  pointed at the port, vendor queues), and let pending jobs drain: Windows
-  only marks a queue with jobs for deletion. Otherwise `uninstall --monitor`
-  fails with `ERROR_PRINT_MONITOR_IN_USE` ("remove the Rongta queues first")
-  even though it has just removed the Rongta queues.
-* `uninstall --monitor` deletes `System32\rongta_mon.dll`, or schedules the
-  deletion for the next reboot if the spooler still has it loaded. Removing a
-  monitor that is not registered is not an error.
-* Left behind: the four "Rongta Receipt ..." drivers (no code calls
-  `DeletePrinterDriver`; remove them in Print Management or `printui /s /t2`),
-  `%ProgramFiles%\Rongta`, the monitor's registry key with `ToolPath`, port
-  records and Rongta-page settings (whether the spooler deletes it on
-  `DeleteMonitor` has not been verified), per-user `%APPDATA%\Rongta`
-  profiles, and any `*.old` files. Delete them by hand if needed.
+* `uninstall --monitor` then performs the same cleanup as `monitor uninstall`.
+  Windows can return `ERROR_PRINT_MONITOR_IN_USE` if any queue still uses
+  the old monitor, including a queue with another driver.
+* Both commands remove the registration only if the DLL name matches
+  `rongta_mon.dll`. If another DLL is registered, they leave it registered,
+  attempt to delete `System32\rongta_mon.dll` and report an error.
+  They also delete that file after successful removal or if the registration
+  is absent. If the file is in use, they schedule deletion at the next reboot.
+* Uninstalling leaves the drivers, `%ProgramFiles%\Wrongta`, per-user
+  `%APPDATA%\Wrongta` profiles and any `IgnoreHWSerNum` flag in place.
 
-The GUI's Windows page (run the GUI elevated) offers the same building
-blocks, with these differences:
+Run the GUI elevated to manage queues on the **Windows printers** tab.
 
-* "Install port monitor" copies the shipped files to `%ProgramFiles%\Rongta`
-  and registers the DLL from there. It is the only button that installs or
-  updates the monitor: press it first, also after an upgrade.
-* "Install driver + create queues" requires an already registered monitor
-  (otherwise it records "the Rongta port monitor is not installed" and still
-  installs the drivers and tries the queues), uses the printer list from the
-  last Refresh, and does not skip ports that differ only in letter case.
-* There is no monitor removal. Removing all queues asks for confirmation.
-* The monitor status is cached and refreshed with the Check button.
-* In `--demo` mode the page still acts on the real system: it creates real
-  queues and port records for the simulated printers.
+* "Install driver + create queues" copies the program files, installs
+  the drivers and uses the printer list from the last refresh.
+* "List queues" shows the Rongta queues. "Remove all Rongta queues" asks
+  for confirmation.
+* "Check" refreshes the status of the old Wrongta monitor. Use the CLI
+  to remove it.
+* In `--demo` mode these controls still act on the real Windows system.
 
 ## Verification status
 
-* Host tests cover the GPD generator (every command byte, feature
-  placement), the settings model, queue naming, the dialog template, the OEM
-  UI port policy and page ownership, and the monitor's port resolution and
-  XcvData handling.
-* CI builds the whole workspace for the release targets
-  `i686-pc-windows-msvc`, `x86_64-pc-windows-msvc` and
-  `aarch64-pc-windows-msvc` with `cargo xwin`, and runs the host tests. The
-  `*-windows-gnu` targets also build but are for development only. CI runs no
-  clippy; `cargo clippy --workspace --locked --target <target>` is a manual
-  step.
-* Nothing has been run on a Windows machine with a printer. Not verified:
-  the 1284 ID IOCTL (`0x220034`) and its response format; overlapped I/O,
-  cancellation and partial writes; the device lock across sessions and its
-  DACL; the monitor as loaded by `spoolsv.exe` (including the x86 calling
-  convention), `SetJob` through `spoolss.dll` and the spooler's retries after
-  `ERROR_BUSY`/`ERROR_DEVICE_NOT_CONNECTED`; `AddMonitorW`,
-  `AddPrinterDriverExW`, UniDrv file discovery and queue migration; the
-  property page and its GUI launch; `DLE EOT` answers from Rongta firmware;
-  and the GPD on a real UniDrv (raster band spacing, per-page feed/cut order,
-  paper sizes).
+Tests on Windows 11 26H2 (x64) with two Rongta RP332 printers connected by
+USB covered driver installation, creation of one queue per printer on its
+Windows USB port and printing through those queues. The tests also covered
+the settings app, saving Windows queue settings for the current user and
+for every user, and saving the cash drawer and panel button settings.
+Printing a stored logo with `FS p n 0` and the paper save and print width
+mode groups were also tested.
+
+CI runs the host tests on Linux, builds the x86, x64 and ARM64 packages
+and tests the removal of the old `Ports` key and of old Wi-Fi keys against
+the real registry on an elevated Windows runner. The x86 and ARM64 packages have been built and
+have never been run.
+
+The following remain unverified:
+
+* The IEEE-1284 ID IOCTL (`0x220034`) and its response format, overlapped
+  I/O, cancellation, partial writes, the device lock across sessions and
+  its DACL, and `DLE EOT` responses from Rongta firmware.
+* Queue migration, the Rongta property page and its GUI launch, and
+  UniDrv raster band spacing, per-page feed and cut order, and paper sizes.
+* Whether paper save and print width mode persist after power-off.
+* Whether the other configuration groups work on the printer.
+
+## Queue settings
+
+Wrongta keeps these 11 settings in the Windows queue and omits them from the user's INI profile.
+
+* Document settings (paper cut, feed after print, buzzer, code page, font, Chinese mode, left margin, alignment, inverse) are part of the queue's print ticket. Each user can have their own (GetPrinter level 9, kept in the user's registry), and the queue has a default for every user (GetPrinter level 8). A user's own settings win over the default for that user's jobs.
+* The GUI's Settings page has a tab of its own for them, "Windows queue settings", next to the tabs of the saved settings. "Show and edit" picks the scope: "Your own settings" or "Default for every user". The drop-downs show the values of that scope, and a change is counted against them. "Save for me" changes your own. "Save for every user (administrator)" changes the queue default through `wrongta-tool queue-settings QUEUE --set ... --all-users`, started as administrator.
+* Cash drawer and panel buttons are printer properties of the queue, the same for every user. They are read and written through the PrintManagement provider (`MSFT_PrinterProperty`, the class behind Get-PrinterProperty and Set-PrinterProperty) and never through the registry. Changing them needs the Manage Printers right, so they can be changed only in the "Default for every user" view. Values are V0 (off) and V1 (on).
+* Every write is read back by the GUI itself from the scope it wrote (the default for every user after an administrator save). A value that did not take is reported, and the outcome stays under the buttons until the next save. When the elevated wrongta-tool fails, the message gives the exact command to run in an administrator window to see the reason.
+* `wrongta-tool queue-settings QUEUE` lists your own settings (or the default when you have none, as its heading says). `wrongta-tool queue-settings QUEUE --all-users` lists the default for every user and needs no administrator rights. Both list the printer properties and the options.

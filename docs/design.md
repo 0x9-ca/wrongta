@@ -2,20 +2,19 @@
 
 ## Goals
 
-1. Reimplement the Rongta-specific code in Rust for x86 (32/64-bit) and ARM64
-   Windows.
-2. Fix the inability to use multiple identical USB printers.
-3. Keep the Microsoft-supplied printing components (UniDrv) where they are
-   not Rongta code.
+1. Implement the Rongta printer driver and settings tools in Rust for
+   Windows on x86, x64 and ARM64.
+2. Support multiple identical USB printers with a separate queue for each.
+3. Use Microsoft's UniDrv and the USB printing components supplied with Windows.
 
-Version note: "v0.2.0 and earlier" in this document means the releases
-tagged `v0.2.0` and before; this document describes v0.3.0.
+This document describes v0.4.0. References to v0.2.0 and earlier cover
+releases through the `v0.2.0` tag.
 
-## Why a port monitor and not a kernel driver
+## Why no custom kernel driver is needed
 
-The original USB path is entirely user mode: `RongtaUSBMon.dll` is a port
-monitor and `ToolUseDll.dll` opens the `usbprint.sys` device interface with
-`CreateFileW`. Reimplementing it in Rust does not require a kernel driver.
+Windows already exposes the USB printer interface through `usbprint.sys`.
+The GUI and CLI open it from user mode with `CreateFileW` for direct
+commands. Windows handles queued printing through UniDrv and its USB ports.
 
 ## Crate map
 
@@ -24,26 +23,26 @@ rongta-usb       device enumeration, identity, overlapped I/O, device lock
 rongta-escpos    ESC/POS encoding and status decoding
 rongta-settings  settings table, ESC/POS encoding, INI persistence, GPD model
 rongta-app       application state shared by the front ends (backend trait)
-rongta-monreg    monitor constants, port-name/setting validators, registry (rlib)
-rongta-mon       MONITOR2 port monitor (cdylib only)  -> rongta_mon.dll
+rongta-monreg    legacy monitor names, validators and USB ID opt-in store
 rongta-driver    UniDrv GPD generation and Windows driver/queue installation
-rongta-ui        OEM UI plug-in for Windows properties -> rongta_ui.dll
-rongta-tool      CLI + monitor/driver management     -> rongta-tool.exe
-rongta-gui       egui desktop application            -> rongta-gui.exe
+rongta-ui        OEM UI plug-in for Windows properties -> wrongta_ui.dll
+rongta-tool      CLI + driver/queue management       -> wrongta-tool.exe
+rongta-gui       egui desktop application            -> wrongta-gui.exe
 ```
 
-`rongta-mon` is a `cdylib` and nothing links it. Everything the other crates
-share with the monitor (monitor name, DLL name, registry key, `PortConfig`,
-validators and the registry helpers) lives in the `rongta-monreg` rlib, so
-`InitializePrintMonitor2` is exported by `rongta_mon.dll` only.
-`rongta_ui.dll` exports only `DllGetClassObject` and `DllCanUnloadNow`.
+Wrongta removed the `rongta-mon` crate in v0.4.0. `rongta-monreg` retains
+the name `RongtaUSB Printer Monitor` and the DLL name `rongta_mon.dll`
+so the tool can recognise and remove an old registration.
+
+`wrongta_ui.dll` exports only `DllGetClassObject` and `DllCanUnloadNow`.
 
 ## Stable device identity (`rongta-usb`)
 
 The original code addressed printers by VID/PID, then took the first matching
 device interface path. The replacement computes an identity per device:
 
-1. `SN` field of the IEEE-1284 device ID, queried from `usbprint.sys` with
+1. Serial field (`SN`, `SERN`, `SERIALNUMBER` or `SERIAL NUMBER`)
+   of the IEEE-1284 device ID, queried from `usbprint.sys` with
    `IOCTL_USBPRINT_GET_1284_ID` = `0x00220034`
    (`CTL_CODE(FILE_DEVICE_UNKNOWN, USBPRINT_IOCTL_INDEX + 13,
    METHOD_BUFFERED, FILE_ANY_ACCESS)` in `usbprint.h`). Identity:
@@ -68,32 +67,25 @@ The 1284 query:
   the buffer starts like `KEY:` is it taken to have no prefix;
 * takes values literally (IEEE 1284 defines no hex encoding), removes all
   control characters including NUL, and caps each field at 256 characters;
-* caches the last good ID per interface path, tagged with the device's
-  `DEVPKEY_Device_LastArrivalDate`. A transient failure reuses the cached ID
-  only for the same arrival, so the identity does not flip between Serial
-  and Instance, and a different device plugged into the same port never
-  inherits a stale serial. Limits: when the arrival date is unavailable (or
-  not a FILETIME) nothing is cached, so a transient failure still flips the
-  identity to Instance; the cache is per process (the spooler, the GUI and
-  the CLI each have their own); it is pruned at every `enumerate()` to the
-  paths seen; and a successful answer without an `SN` field is used as is,
-  never replaced by a cached serial.
+* caches successful replies by normalised interface path and
+  `DEVPKEY_Device_LastArrivalDate`. Each process reuses a cached reply
+  without querying the device again while the arrival time matches.
+  Enumeration prunes paths that have disappeared. Without a valid FILETIME,
+  every enumeration queries the device and a failed query can change the
+  identity to Instance.
 
-Every `enumerate()` queries the 1284 ID of every matching device, so a
-device that does not answer adds up to about 3 s (1.5 s, retried once). The
-monitor enumerates in `EnumPorts`, `OpenPort`, `StartDocPort` (while holding
-the port's state mutex) and XcvData `AddPort`. Each `rongta-app` device
-operation enumerates once (the identity check after opening, inside the
-device lock). The CLI also enumerates once beforehand to select the
-printer; the GUI uses the list from its last Refresh.
+An uncached device that does not answer can add about 3 s to enumeration.
+The CLI enumerates printers for selection and the GUI uses its last Refresh.
+Both enumerate again after opening the device to check its identity.
 
-Only `usbprint` interfaces whose VID/PID is in `usb_ids::KNOWN_USB_PRINTER_IDS`
-are enumerated. The 33-entry table is the 32 IDs from the original `ToolUseDll.dll` plus
-`0DD4:F10D` from the original ARM64 `RongtaUSBMon.dll`, and includes some IDs of other brands (for example `04B8:0202`,
-`0A5F:00DC`), which are therefore treated as Rongta printers too.
+`usb_ids::is_handled` limits enumeration to the RP332 (`0FE6:811E`) and
+other IDs from `KNOWN_USB_PRINTER_IDS` that an administrator has allowed.
+The table includes devices from other brands, so allowing an ID also
+enables direct commands and queue creation for those devices.
 
-The identity is the port name suffix: `RongtaUSB PORT:SN-<token>` or
-`RongtaUSB PORT:ID-<token>`. Token rules:
+Wrongta uses `RongtaUSB PORT:SN-<token>` or `RongtaUSB PORT:ID-<token>`
+for printer selection and profile names. Windows assigns the USB port
+used by the queue independently (see [Ports](windows-integration.md#ports)).
 
 * A value made only of `[A-Za-z0-9-_.&]` and within the bound (serial 64,
   instance 128 characters) is used unchanged. Instance port names therefore
@@ -106,213 +98,85 @@ The identity is the port name suffix: `RongtaUSB PORT:SN-<token>` or
   gets the same token as the serial `A:`. Values without `~` collide only if
   their hashes do. Tokens never contain `\`, `,`, `:`, whitespace or control
   characters.
-* Identities and port names are compared exactly (case-sensitively) in the
-  identity code. Registry keys, `EnumPorts` de-duplication, legacy-name
-  recognition and the installer's queue/port matching compare
-  case-insensitively (see `windows-integration.md`, "Ports").
+* Identity matching and the CLI's `--port` selector are case-sensitive.
+  The installer compares queue ports and legacy names case-insensitively.
 
-If two connected devices report the same serial, or serials whose port names
-differ only in letter case (registry keys and NTFS names are
-case-insensitive), both fall back to their Instance identity and are flagged
-`serial_conflict`. This also catches two sanitized tokens that collide. A
-cloned or constant serial can therefore never steer one printer's jobs to
-another, and no two devices *connected at the same time* share a registry
-key. The check cannot see stored records of absent printers: a printer
-reporting `AB12` connected while port `SN-ab12` exists only in the registry
-gets port `SN-AB12`, which opens the same key, and `install` then overwrites
-its `Identity`/`DevicePath`, after which the `SN-ab12` queue can resolve to
-that printer.
-
-`enumerate()` always returns *all* matching devices, with unique ids and port
-names. Nothing in the API is "first match"; callers select by identity or
-port name.
+If connected printers have the same serial token after ASCII case folding,
+`enumerate()` flags each with `serial_conflict` and uses its Instance
+identity. This also covers collisions after sanitising. The check covers
+only connected printers.
 
 ## I/O
 
-`Connection` opens the device with `FILE_FLAG_OVERLAPPED` and one
-manual-reset event per connection, reset before every request. Every request
-goes through a single helper. It issues the request, waits with a bounded
-timeout and, on timeout, calls `CancelIoEx` and then always reaps the request
-with `GetOverlappedResult(bWait = TRUE)` before returning. The kernel
-therefore never references a stack `OVERLAPPED` or a caller buffer after the
-call returns. Timeouts are saturated to `[1 ms, INFINITE - 1]`.
-`write_all_counted` reports the bytes actually transferred, even on error.
-A single `write`/`read` returns a partial count when a timeout follows a
-partial transfer.
+The GUI and CLI use `Connection` for direct USB commands. It opens the
+device with `FILE_FLAG_OVERLAPPED` and resets a manual-reset event before
+each request. The wait timeout is clamped to `[1 ms, INFINITE - 1]`.
+On timeout the helper calls `CancelIoEx`. It reaps each pending request
+with `GetOverlappedResult(bWait = TRUE)` and waits for completion before
+returning so the kernel can safely finish using the buffers and stack
+`OVERLAPPED`. This final wait can extend beyond the timeout.
+
+A single `write` or `read` returns the count if any bytes transferred,
+even on error. `write_all_counted` retries short writes and returns the
+total byte count together with the first error or a successful result.
 
 ## Concurrency: the device lock
 
-`usbprint.sys` gives no opener exclusivity, so the monitor (from
-`StartDocPort` to `EndDocPort`), the GUI and the CLI (for each device
-operation) serialize through `DeviceLock`:
+The GUI and CLI use `DeviceLock` to serialise direct operations on the
+same device because `usbprint.sys` allows concurrent opens. The mutex
+name is `Global\RongtaUSB-Device-<hash>`, where the hash is the 16-digit
+hexadecimal FNV-1a-64 hash of the normalised interface path.
 
-* a named mutex `Global\RongtaUSB-Device-<16 hex FNV-1a-64 of the lowercased
-  interface path>`;
-* DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)(A;;0x00100001;;;AU)`,
-  so non-elevated front ends can open it with `SYNCHRONIZE |
-  MUTEX_MODIFY_STATE`;
-* `WAIT_ABANDONED` counts as acquired, and `Duration::ZERO` means "try once";
-* a helper thread owns the mutex, so the guard can be dropped on any thread.
-  The spooler does not promise to call `StartDocPort` and `EndDocPort` on
-  the same thread.
+The DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)(A;;0x00100001;;;AU)`
+allows non-elevated front ends to open the mutex with `SYNCHRONIZE |
+MUTEX_MODIFY_STATE`. A helper thread owns the mutex so any thread can drop
+the guard. `WAIT_ABANDONED` counts as acquisition and `Duration::ZERO`
+requests a single attempt without waiting.
 
-The monitor waits up to 15 s and otherwise fails `StartDocPort` with
-`ERROR_BUSY`, so the spooler retries. The lock is cooperative and any local
-user can hold it, or create an object with its name first, so it must never
-stop printing: after two consecutive timeouts on a port, and at once when
-the lock cannot be opened (access denied, name taken by another object
-type), the monitor prints the job without the lock.
+The GUI and CLI wait up to their I/O timeout for the lock. They report
+"busy" on timeout or "cannot lock" on other errors and abandon the operation.
 
-* The timeout counter saturates and is reset only when the lock is taken.
-  While the lock stays held, every later job therefore waits one 15 s
-  timeout and then prints unlocked (no further `ERROR_BUSY`). Each wait
-  blocks a spooler thread inside `StartDocPort` while holding the port's
-  state mutex.
-* The counter lives in the per-handle `PortState` and starts at 0 at every
-  `OpenPort`. The two-wait bound assumes the spooler keeps the port handle
-  open across `StartDocPort` retries; if it closed and reopened the port, a
-  job would fail with `ERROR_BUSY` every time. This has not been observed on
-  Windows.
+Windows' USB port monitor does not take this lock. After acquiring it,
+`UsbBackend` calls `rongta_app::spooler::check_idle` before opening the
+device. If the USB port is known, the check rejects the operation when
+any local queue on that port has jobs or the queue list cannot be read.
+A job that starts after the check can still interleave with a command.
 
-The front ends fail closed: they wait up to their I/O timeout and then report
-"busy" (timeout) or "cannot lock <port>: ..." (any other error, such as a
-squatted name), with no unlocked fallback. A local user can therefore block
-the GUI and CLI for as long as they hold or squat the lock.
+## Printing through Windows' USB ports
 
-## Port monitor (`rongta-mon`)
+Windows loads a port monitor into the Print Spooler as SYSTEM, so a fault
+in the monitor can stop printing for the whole PC. Windows' own USB port
+monitor already provides the ports that queues need, such as `USB001` and
+`USB003`. Wrongta uses these ports with its generated GPD and Microsoft's
+UniDrv. Installation registers no port monitor.
 
-* Exports `InitializePrintMonitor2` only. It checks `MONITORINIT.cbSize`
-  and refuses non-local (clustered) spoolers (`bLocal == FALSE`): the port
-  store is the local HKLM key shared with the GUI, the CLI and the OEM UI, so
-  `hckRegistryRoot`/`pMonitorReg` are not used.
-* `MONITOR2` and `MONITORINIT` match `winsplp.h` exactly, with
-  compile-time size checks. Implemented callbacks: `EnumPorts`, `OpenPort`,
-  `StartDocPort`, `WritePort`, `ReadPort`, `EndDocPort`, `ClosePort`,
-  `SetPortTimeOuts`, `XcvOpenPort`, `XcvDataPort`, `XcvClosePort`,
-  `Shutdown`. `SetPortTimeOuts` only validates the handle and ignores its
-  `COMMTIMEOUTS`: the I/O timeout always comes from the port's registry
-  `Timeout`. The obsolete `AddPort`, `AddPortEx`, `ConfigurePort` and
-  `DeletePort` slots are NULL, as the MONITOR2 contract requires, and no
-  monitor UI DLL is shipped (`MonitorUI` returns `ERROR_INVALID_PARAMETER`),
-  so the Windows Add/Configure/Delete Port dialogs are not supported for
-  this monitor. The exact message Windows shows has not been observed. Ports for connected printers appear automatically, and
-  administration goes through XcvData or `rongta-tool` (`ports delete`
-  removes a configured port that no queue uses).
-* Every entry point runs inside `catch_unwind`. A panic gives
-  `ERROR_INTERNAL_ERROR` (NULL from `InitializePrintMonitor2`, FALSE plus
-  `SetLastError` from BOOL callbacks). Allocation failure, stack overflow and
-  a panic during unwinding are not panics that can be caught: they abort
-  `spoolsv.exe`.
-* Port and Xcv handles are keys into handle tables that hold `Arc`s. Handle
-  values come from one process-wide counter (never an object address), so a
-  closed handle never names a later port or Xcv object. Unknown or closed
-  handles give `ERROR_INVALID_HANDLE`. Per-port state is behind a
-  mutex, so `WritePort`/`ReadPort`/`StartDocPort`/`EndDocPort` on one port
-  are serialized.
-* `EnumPorts` reports the union of connected devices and registry-configured
-  ports, deduplicated case-insensitively (the live spelling wins), and fills
-  the caller-provided buffer with checked arithmetic.
-* Port resolution at `StartDocPort`, in order:
-  1. a serial identity that exactly one connected device reports;
-  2. an instance identity;
-  3. the recorded `DevicePath`, only if the device there still carries one of
-     the port's identities (this tells apart units with the same serial);
-  4. an exact port-name match, or the name v0.2.0 and earlier gave the
-     device's instance (`ID-5_2a5d1e1_0_2`, compared case-insensitively).
+* `rongta-usb` reads `Port Number` and `Base Name` from the USB printer
+  interface's `Device Parameters` key with `SetupDiOpenDeviceInterfaceRegKey`
+  and sets `UsbPrinter::usb_port`. The optional Rongta property page
+  enumerates USB devices to find the printer on the queue's port.
+  Installation writes no settings records or `UsbPort` value.
+* `wrongta-tool usb-ids add` and `install --include-id` persist additional
+  USB IDs in `IncludeUsbIds` (REG_MULTI_SZ) under `HKLM\SOFTWARE\wrongta`
+  in the 64-bit view. A new key grants full access to SYSTEM and
+  Administrators and read access to Users and ALL APPLICATION PACKAGES.
+  Wrongta accepts the list only when ownership and write access are
+  limited to SYSTEM, Administrators and TrustedInstaller.
+* Without a unique USB serial number, a queue can follow the USB socket.
+  `serials::check_serials` checks for missing or shared serials only on
+  the RP332. When all connected units have the same known revision, the
+  CLI can offer to set `IgnoreHWSerNum` (REG_BINARY 01 under
+  `HKLM\SYSTEM\CurrentControlSet\Control\usbflags\<vvvvpppprrrr>`).
+  On confirmation it sets the flag and exits so the user can reconnect
+  the printers or restart Windows and run `install` again.
+  After the installation attempt, the CLI offers an identification receipt
+  for each queue on an affected port and asks before printing each one.
 
-  Whether an instance identity belongs to a USB socket depends on the
-  device (Windows behaviour, not verified with these printers): for a
-  device without a USB serial-number descriptor (`iSerialNumber`), Windows
-  derives the instance ID from the location (`5&...&0&N`) and it belongs to
-  the socket. For a device that has one (and is not listed in
-  `IgnoreHWSerNum`), the instance ID is that USB serial: it and the device
-  path follow the unit to another socket, and clones that share a USB
-  serial can collide. Composite devices take an instance derived from the
-  parent. The statements below about sockets assume the location-based
-  case.
-
-  Instance identities and device paths can belong to a USB socket rather
-  than to a printer, so for a port known by serial, steps 2 to 4 only accept a device
-  that reports one of the port's serials. A device that reports another
-  serial or none at all (no SN field, or a failed 1284 query) is skipped;
-  the job waits and is retried rather than risk printing on another printer
-  in the same socket. After a successful open only the device's instance identity is
-  learned, never its serial: a serial seen on an instance-identified port
-  may be shared by several units. A pinned path never overrides a serial
-  after re-cabling. Learned identities and the device path are kept in the
-  in-memory port state only: they are never written to the registry and
-  are rebuilt from the port name, the stored `Identity` and the live device
-  at each `OpenPort` (lost at `ClosePort` and at spooler restart).
-
-  A port without a serial identity (`ID-...`, or a serial that was shared at
-  install time) accepts any known printer at its instance or device path:
-  for a location-based instance such ports follow the USB socket, not the
-  unit, and print to a different printer plugged into that socket even if
-  it has a unique serial (with a USB serial-number descriptor the instance
-  follows the unit instead; see above).
-* `StartDocPort` opens the spooler printer first, then takes the device
-  lock and opens the device. `EndDocPort` closes the device, releases the
-  lock and then calls `SetJob(JOB_CONTROL_SENT_TO_PRINTER)`. `OpenPrinter`,
-  `SetJob` and `ClosePrinter` are the router exports of `spoolss.dll`
-  (resolved at run time), not the `winspool.drv` client API, which would be
-  an RPC back into the same spooler.
-* `WritePort` reports the exact number of bytes sent. After a partial
-  transfer it returns TRUE with that count, so the spooler resumes after
-  them. When nothing was sent, the OS error code is passed through as is
-  (for a device lost mid-job, whatever usbprint reports), a timeout gives
-  `ERROR_SEM_TIMEOUT`, and `ERROR_DEVICE_NOT_CONNECTED` means only that no
-  job is open on the port. `WritePort` never takes the device lock. The
-  not-found mapping (`ERROR_DEVICE_NOT_CONNECTED` when no device resolves)
-  and lock contention (`ERROR_BUSY`) belong to `StartDocPort`.
-* At spooler start the monitor deletes stale plaintext secret values that
-  older versions stored under any port, including port keys whose names the
-  current validation rejects (each opened by its enumerated name).
-
-### Registry layout
-
-`HKLM\SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor\Ports\<port>`
-holds:
-
-* `Identity` (REG_SZ, display form `serial:...`/`instance:...`; legacy bare
-  instance strings are still read);
-* `DevicePath` (REG_SZ, a `\\?\` interface path);
-* `Timeout` (REG_DWORD, clamped to 100..120000 ms, default 3000);
-* a `Settings` subkey with one canonical REG_SZ per non-secret setting:
-  toggles `1`/`0`, numbers in decimal, text verbatim.
-
-Every value is validated, and reads are type-checked and bounded. Port names
-must be `RongtaUSB PORT:` followed by a token of `[A-Za-z0-9-_.&~]`, at most
-200 characters in total. Malformed subkeys are ignored. Secret settings
-(`wifi_key`) are never stored.
-
-### XcvData
-
-| Scope | Commands |
-|-------|----------|
-| Monitor (`,XcvMonitor RongtaUSB Printer Monitor`) | `MonitorUI` (always `ERROR_INVALID_PARAMETER`: no UI DLL), `PortIsValid`, `AddPort`, `DeletePort` |
-| Port (`,XcvPort <port>`) | the above, plus `DevicePath`, `Identity`, `Timeout`, `PortSettings` (`id=value` lines) and each setting id |
-
-* Non-empty input means "set".
-* Sets, `AddPort` and `DeletePort` require `SERVER_ACCESS_ADMINISTER`;
-  otherwise they fail with `ERROR_ACCESS_DENIED`.
-* A secret id as a single command gives `ERROR_ACCESS_DENIED` (checked
-  before the scope). Secret lines inside `PortSettings` input are skipped
-  silently, so a full settings dump can be sent unchanged.
-* Invalid values give `ERROR_INVALID_DATA`. An unknown command, an unknown id
-  in `PortSettings`, or a port-scope command (`DevicePath`, `Identity`,
-  `Timeout`, `PortSettings`, a setting id) on the monitor scope gives
-  `ERROR_INVALID_PARAMETER`.
-* `PortSettings` validates every line first and then stores the values one
-  by one; a store failure part-way leaves the earlier values written.
-* Sets do not check that the port is stored: they create its key (the kind
-  of phantom key the OEM UI avoids).
-* Input is capped at 64 KiB and decoded strictly from UTF-16LE.
-* Xcv object names must be well-formed port names.
-* `AddPort` of a name that differs only in case from a stored port gives
-  `ERROR_ALREADY_EXISTS`.
-* `DeletePort` removes the whole key tree, even while queues use the port
-  (unlike `rongta-tool ports delete`, which refuses). If the port is not
-  stored, it gives `ERROR_UNKNOWN_PORT`.
+Several details remain unverified on hardware. These include whether
+USB ports follow printers with distinct serials across reconnections and
+restarts, how socket-based instances behave when printers move and when
+Windows applies `IgnoreHWSerNum`. The forms of `pDLLName` and port values
+across Windows versions also remain unverified, as does whether
+`UNIDRVUI.DLL` loads `wrongta_ui.dll` inside `spoolsv.exe` for some calls.
 
 ## Settings (`rongta-settings`)
 
@@ -321,30 +185,51 @@ settings are now one data table (`SETTING_DEFS`) with a type, range, default,
 GPD exposure and ESC/POS encoder per entry. The same table drives:
 
 * the GUI widgets and the INI file,
-* the ESC/POS stream sent by "Apply",
+* the ESC/POS stream sent by "Send now (lasts until the next job)" and
+  `settings apply`,
 * the GPD features installed into Windows,
-* the per-port registry values (monitor XcvData, OEM UI page, GUI and CLI).
+* the settings shown on the Rongta property page.
 
 Rules:
 
-* **Stored-only settings** (`Apply::Stored`: Wi-Fi, network, serial, black
-  mark, heat, `logo_slot`, `paper_save`, `auto_reprint`, `print_mode`,
-  `auto_cut`) have no ESC/POS encoder. Nothing sends them to the printer.
-  `auto_cut` is read only by `action_escpos` and by the GPD's default cut
-  option, and neither sees a user's or port's value (see below).
+* **Stored-only settings** (`Apply::Stored`) have no encoder in the
+  configuration stream. "Print stored logo" uses `logo_slot` separately
+  to select the image for `FS p n 0`. The GPD derives its cut option from
+  the built-in defaults. Changing `auto_cut` in a profile has no effect on
+  the queue.
+* **Configuration groups** (`Apply::Config`, `ConfigGroup`: black mark,
+  paper save, print width mode, Ethernet, MAC, alarm) use the frames of
+  Rongta's PrinterTool (`rongta_escpos::rp332`). They are sent only by an
+  explicit Apply of the whole group, every frame is built and checked before
+  the first write, and no frame may start with `1F 77`. Paper save and
+  print width mode are confirmed on the RP332 (`ConfigGroup::confirmed`).
+  Persistence after power-off is untested.
+* **Unsupported settings** (`Apply::Unsupported`: density, speed, heat,
+  `print_mode`, the old `paper_save`, `network_port`, Wi-Fi) have no working
+  command on the RP332 and are never sent. The `1F 68` frame writes the
+  printer's heat ON value, as shown on the self-test page's HEAT line.
+  Changing heat had no visible effect on the printout, and the speed test
+  showed no change. Density requires Rongta's base write `1F 73`. Because
+  it also rewrites baud, parity, code page, font and other settings without
+  read-back, `rp332::base_write` remains unused.
 * `paper_width` is encoded as the 203 dpi dot count (384/512/576) for every
   printer; the GPD's Paper Size, by contrast, uses the variant's dpi.
-* **Action settings** (`cut_mode`, `feed_lines`, `buzzer`, `drawer_kick`) are
-  never part of "Apply" (`to_escpos`) or of the `DOC_SETUP` GPD features.
-  `PrinterSettings::action_escpos` encodes them as an end-of-job sequence
-  (feed, cut only when `auto_cut` is on, drawer kick, buzzer), but it has no
-  caller in this version outside tests: the GUI, CLI and monitor never send
-  it. The GPD's `PaperCut`, Feed Lines, Buzzer and Cash drawer features
-  (`PAGE_FINISH`/`DOC_FINISH`) take their defaults from
-  `GpdConfig::for_variant`, i.e. from `PrinterSettings::default()` alone. A
-  user's or port's `auto_cut`, `cut_mode`, `feed_lines`, `buzzer` and
-  `drawer_kick` values are therefore stored only and never reach the
-  printer or the queue; the queue's own printing preferences decide.
+* `feed_mm` (0 to 30 mm, default 11) replaces `feed_lines` (ESC d) and
+  `line_spacing` (ESC 3) of earlier versions. It is one exact feed with
+  `ESC J n`, n = round(mm x dpi / 25.4), split into more than one `ESC J`
+  above 255 dots, as the vendor's own FeedPaper feature does. Plain ESC/POS
+  uses 203 dpi, the GPD the variant's dpi. A LineSpacing GPD feature with
+  256 options made AddPrinter fail with error 1003 on Windows 11 26H2.
+  Queue creation succeeded with 261 or fewer options across the GPD and
+  failed with 355. Microsoft documents no such limit, so a host
+  test keeps every feature at 64 options or fewer and the GPD at 200 or
+  fewer. The INI reader skips the retired `feed_lines` and `line_spacing`
+  keys and all queue settings, including `feed_mm`.
+* **Action settings** (`cut_mode`, `feed_mm`, `buzzer`, `drawer_kick`) are
+  excluded from `to_escpos` and `DOC_SETUP`. Only tests call
+  `PrinterSettings::action_escpos`. For queued jobs the GPD takes its
+  defaults from `PrinterSettings::default()` and Windows supplies the
+  selected options at `PAGE_FINISH` and `DOC_FINISH`.
 * **Secret settings** (`wifi_key`) never reach the registry. `to_ini`
   still writes them to the user's own file; `to_ini_without_secrets` omits
   them.
@@ -386,62 +271,61 @@ Rules:
 
 ## Application layer (`rongta-app`)
 
-* No implicit selection: a printer is selected automatically only when
-  exactly one is connected. A selection whose printer disappears is cleared,
-  not moved, and unsaved edits survive a refresh.
-* Every device operation holds the device lock for its duration, waits at
-  most `App.timeout`, then re-enumerates and checks that the device at the
-  cached interface path still has the selected identity. If it does not, the
-  user is asked to refresh, which protects printers without a serial that
-  are swapped on the same port.
-* Status query: drain pending input, send `DLE EOT n`, and require exactly
-  one valid status byte per register (one retry). A partial or invalid answer
-  is an error, never a default report.
-* "Apply settings" sends configuration only and never feeds, cuts, beeps or
-  kicks the drawer.
-* Settings files (`%APPDATA%\Rongta` on Windows, from the `APPDATA`
-  environment variable; when it is unset, a relative `rongta` folder in the
-  current directory. Elsewhere `$XDG_CONFIG_HOME/rongta` or
-  `~/.config/rongta`): `RongtaUSB_PORT_<token>.ini` when the
-  token is `[A-Z0-9-.]` only, otherwise `<readable prefix>~<16 hex FNV-1a of
-  the port name>.ini`. Load order: that file, the legacy names below,
-  `default.ini`, the built-in defaults. v0.2.0 and earlier only wrote files for `ID-` ports
-  (`&` as `_`); such a file is still read for an `ID-` token of
-  `[A-Za-z0-9-.&]` (its legacy name then contains `_` or is the same USB
-  instance, so on case-insensitive NTFS it can never be another port's
-  file), and for a connected printer the file named after its USB instance
-  is read too (it may now have an `SN-` port). Other tokens get no legacy
-  fallback.
-* The GUI and CLI overlay the port's registry settings (edited on the
-  property page) on the INI and write back only values that changed. A
-  registry value is overlaid only when it differs from
-  `<settings file>.lastsync`, the registry values recorded when the user last
-  saved that port, or when there is no such record. So property page edits
-  are picked up, while a user who cannot write the registry keeps their own
-  values instead of having them reverted on every load. The GUI refuses to
-  overwrite a value that was changed on the property page since it was
-  loaded.
-* The `.lastsync` snapshot counts only while the port's own current-name
-  profile file exists. If the profile came from a legacy name or
-  `default.ini`, every registry value is overlaid. The snapshot is written
-  only when a printer is selected and its port has a registry key, so before
-  `install` creates the key no snapshot exists, and the first load after
-  `install` overlays every registry value.
-* Writers of the registry store: the CLI's `settings save/set/import/reset`,
-  the GUI's Save and the GUI's "Apply to printer" (after a successful apply
-  it writes the changed values without saving the INI or the snapshot, so
-  the next load treats them as property-page changes), the OEM UI page,
-  XcvData, and `install` (from the profile merged with the stored values).
-  The CLI's `settings apply` does not write it.
+* No implicit selection in the library and the CLI: a printer is selected
+  automatically only when exactly one is connected. A selection whose
+  printer disappears is cleared, not moved, and unsaved edits survive a
+  refresh.
+* The GUI always marks the printer whose settings it shows. If several
+  printers are listed and none is selected, the GUI selects the first one.
+  The Windows queue settings tab always shows the queue of the selected
+  printer. Nothing is selected only when a printer with unsaved edits has
+  gone away, and the Settings tab then says that no printer is selected.
+* For direct I/O, `UsbBackend` waits up to `App.timeout` for the lock,
+  checks the queues and opens the device. It then verifies the identity
+  and Wrongta port name at the selected path by enumerating again. A
+  mismatch prompts a refresh. A replacement printer with the same
+  socket-based identity can pass this check.
+* A status query drains pending input before each `DLE EOT n` request.
+  Each register requires exactly one valid byte. An invalid answer gets
+  one retry and an I/O error ends the query immediately.
+* The GUI's "Send now (lasts until the next job)" button and the CLI's
+  `settings apply` send configuration only. Neither operation feeds, cuts,
+  beeps or kicks the drawer.
+* Windows profiles live in `%APPDATA%\Wrongta`. Other hosts use
+  `$XDG_CONFIG_HOME/wrongta` or `~/.config/wrongta`. The fallback without
+  these environment variables is a relative `wrongta` folder.
+  The file name is `RongtaUSB_PORT_<token>.ini` when the
+  token contains at most 96 characters from `[A-Z0-9-.]`. Other names use
+  `<readable prefix>~<16 hex FNV-1a of the port name>.ini`.
+  The app tries the current profile, legacy names, `default.ini` and
+  built-in defaults in order. It checks the v0.2.0 instance file with
+  `&` replaced by `_` for `ID-` tokens containing only `[A-Za-z0-9-.&]`.
+  For a connected printer it also checks the legacy file for its USB
+  instance, even when its current name uses `SN-`.
+* The GUI and CLI use INI profiles for application settings. They no
+  longer synchronise with the old registry store or use `.lastsync`
+  snapshots. Windows keeps nine document settings in the queue's print
+  ticket. `rongta-app` saves the resulting DEVMODE with `SetPrinter`
+  at level 9 for the current user or level 8 for the default for every
+  user. Cash drawer and panel button settings are printer properties
+  shared by every user. The app uses `MSFT_PrinterProperty` to change them.
 
-## GUI (`rongta-gui`)
+## GUI (`wrongta-gui`)
 
 `egui`/`eframe` application with a printer list and pages for Dashboard,
-Settings, Tools, Status, Windows printers and Activity. It is a thin view over
-`rongta-app::App`. The Tools page has operations the CLI lacks: barcodes (9
-symbologies), QR codes, logo/image printing, formatted text
-(align/bold/inverse), an editable test page and the printer's built-in self
-test (`GS ( A`). The CLI's closest equivalent is raw `send`.
+Settings, Tools, Status, Windows printers and Activity. Each list entry shows
+the printer's Windows print queues with their current names, its Windows USB
+port and its serial number. Refresh reads the USB printers and the Rongta
+driver's queues together, and a queue belongs to the printer whose USB port it
+prints to (never matched by name), so a queue renamed in Windows shows its new
+name after Refresh. The program calls itself "Wrongta Printer Tool" (window
+title, heading, `wrongta-tool --help`): it is this project, not Rongta's
+software. "Rongta" stays where it names the printers, the driver "Rongta
+Receipt 80mm" and other Windows objects. It is a thin view over
+`rongta-app::App`. The Tools page supports nine barcode symbologies,
+QR codes, image printing, formatted text and an editable test page.
+"Self test" on the Dashboard invokes the printer's built-in test
+(`GS ( A`). The CLI can send the corresponding bytes with `send`.
 
 Settings workflows differ from the CLI: Import loads a file without saving
 it, Defaults resets the editor only, Save/Load need a selected printer (so
@@ -459,67 +343,87 @@ ticked.
   (transparent prints white), scaled down to the printable width if wider
   (narrower images are not enlarged), rejected if then taller than 8000
   dots, and sent as `GS v 0` bands of at most 2047 rows.
-* "Install port monitor" copies the shipped files to `%ProgramFiles%\Rongta`
-  and registers the monitor from there. There is no free-text DLL path.
-  "Install driver + create queues" calls `install_all(None, ...)`: it never
-  installs the monitor and needs one already registered, uses the printer
-  list from the last Refresh, and does not filter ports that differ only in
-  case. There is no monitor removal. Neither binary has a manifest, so the
-  GUI must be started elevated for these buttons.
-* Every error reaches the Activity log and the error banner.
-* At start-up the GUI, like `rongta-tool`, restricts run-time DLL loading
+* On the Windows queue settings tab, "Save for me" updates personal
+  preferences. "Save for every user (administrator)" starts the adjacent
+  `wrongta-tool.exe` with elevation to change the queue defaults or
+  printer properties. The GUI reads the settings back after saving.
+* On the Windows printers page, "Check" looks for an old Wrongta monitor
+  registration. "Install driver + create queues" calls `install_all` with
+  the printer list from the last Refresh. "List queues" lists Rongta queues and
+  "Remove all Rongta queues" asks for confirmation. Installation and
+  removal require an elevated GUI.
+* The Activity log records job outcomes. Queue saves report their result
+  below the tab's buttons. Other failures appear in the error banner.
+* At start-up the GUI, like `wrongta-tool`, restricts run-time DLL loading
   to System32 (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`). If an
   OpenGL driver ever fails to load, check this first
   (`rongta_driver::harden_dll_search`). Failures of those two calls are
   ignored, leaving the default search order.
 
-The GUI runs on Windows x86/x64/ARM64 and can be built on Linux/macOS for
-development. `--self-check` renders every page and dialog headless. `--demo`
-uses simulated printers but is not sandboxed: it uses the real settings
-folder (Save writes INI and `.lastsync` files for the fake ports), and on
-Windows the Windows page passes the fake printers to `install_all`, creating
-real queues and port keys for devices that do not exist.
+The GUI targets Windows x86, x64 and ARM64 and can be built on Linux/macOS
+for development. The x86 GUI and CLI refuse to run under WOW64.
+`--self-check` renders the pages and dialogs headlessly.
+`--demo` simulates printers and supplies an empty queue list on Refresh. Save still
+writes real INI files, and the Windows printers page can install drivers
+and remove real queues. The simulated printers lack Windows USB ports.
 
 ## Windows driver exposure (`rongta-driver`)
 
-`rongta-tool install` does what the vendor `DriverInstall.exe` did (the
-GUI's Windows page splits it into "Install port monitor" and "Install driver
-+ create queues"; see above):
+The elevated `wrongta-tool install` command saves any `--include-id`
+options before enumeration and skips printers whose Wrongta port names
+collide case-insensitively. The GUI uses its last Refresh and reports
+serial warnings without changing the USB flag. Both call the same
+installer for the following steps.
 
-1. refuse to run when the package architecture differs from Windows (WOW64,
-   or x64 on ARM64), and check every installed binary's PE machine type;
-2. copy `rongta-gui.exe`, `rongta-tool.exe`, `rongta_ui.dll` and
-   `rongta_mon.dll` to `%ProgramFiles%\Rongta` (see below);
-3. copy `rongta_mon.dll` (the CLI: the copy next to the tool or `--dll`; the
-   GUI: the `%ProgramFiles%\Rongta` copy) to System32 and register it with
-   `AddMonitorW` (explicit native environment). Only the monitor *name* is
-   checked, so a vendor monitor registered under the same name stays
-   registered with its own DLL, and the spooler keeps loading that. The old file is renamed to
-   `<name>.<pid>-<ns>.old` (deletion scheduled at reboot; a scheduling
-   failure is not reported for this file) only when it is in use, i.e. the
-   in-place replace fails because the spooler has it loaded; otherwise it is
-   replaced in place. The user is told to restart the Print Spooler whenever
-   the DLL changed and the monitor was already registered, or the replaced
-   file was in use;
-4. stage a generated GPD per driver variant together with the UniDrv files
-   in an admin-only `staging-<pid>-<ns>` folder (predictable, but created
-   with fail-if-exists inside the admin-only install folder), register it
-   with `AddPrinterDriverExW` and delete the staging folder (a failed delete
-   leaves it behind with a warning);
-5. create a normal print queue per connected printer with `AddPrinterW` on
-   the printer's own `RongtaUSB PORT:` port. An existing Rongta queue on that
-   port is kept, but the port record is rewritten every time (`Identity`,
-   `DevicePath`, `Timeout` reset to 3000 ms) and so are the port's settings.
-   Exception: when an old queue's move to its new port is postponed
-   (`QueuePlan::MigrateLater`), nothing is written for that printer on that
-   run.
-   Only `QueuePlan::Migrate` waits for a pending spooler restart; a new queue
-   on a port the running monitor does not report yet is expected to fail.
-   With no printer connected nothing is created and nothing is reported.
+1. Check that the package architecture matches Windows. Copy the supplied
+   `wrongta-gui.exe`, `wrongta_ui.dll` and `wrongta-tool.exe` into
+   `%ProgramFiles%\Wrongta` after checking each PE machine type. The tool
+   is optional and an installed copy can supply a missing GUI or UI DLL.
+   Report copy errors and continue with the driver checks. Delete old
+   plain-text Wi-Fi keys below the old monitor's registry key at this point,
+   because a driver from another version stops the installation in the next
+   step. `rongta_monreg::monitor_secrets` deletes only the values of secret
+   settings, refuses registry links and never reads the values. Warn if an
+   old Wrongta monitor is still registered and leave it in place.
+2. Select the driver variants for the connected printers, or all variants
+   if none are detected. Keep a driver that is already installed only when
+   `driver_files::existing_driver_problems` finds no difference: its
+   registration names exactly the expected files in the version-3 folder,
+   the UniDrv files carry a valid Microsoft signature and match the
+   processor architecture, and the generated files match byte for byte. The
+   UniDrv files are not compared by hash, because Windows updates replace
+   them. An installed driver that differs or
+   cannot be read stops the installation, because replacing it could affect
+   the queues that use it. Check the owner and DACL of the driver
+   directories on every run. If drivers are missing, also check the shared
+   files and any pending UniDrv replacements in `3\New` before writing
+   driver files.
+3. Stage the generated `WRONGTA_*.GPD` files and missing dependencies in
+   the spooler's driver directory. Reuse identical Wrongta files and
+   reject conflicting copies. Back up existing version-3 files named by
+   the driver in a `driver-backup-<pid>-<ns>` folder with the install
+   directory DACL.
+   Register each driver with `AddPrinterDriverW` and verify its registration
+   and files. On failure, attempt to remove the affected new driver and
+   restore changed files. Recovery can stop and restart the Print Spooler
+   to restore files in use. Cleanup removes only staging files written by
+   this run. A failed driver step stops installation before queue setup.
+4. Remove `HKLM\SOFTWARE\wrongta\Ports` in the 64-bit registry view.
+   Development builds after v0.3.0 used this key for port records.
+   `rongta_monreg::legacy::remove_legacy_ports` refuses registry links and
+   unexpectedly large or deep trees, checks that the key is gone and reports the
+   removed names. The parent key and USB ID list remain intact. Failure
+   produces a warning and queue setup continues.
+5. Require a valid Windows USB port for each printer. Keep an existing
+   Rongta queue on that port or migrate one from the printer's old
+   `RongtaUSB PORT:` name. Migration preserves other ports in a pool and
+   is deferred with a warning if the spooler cannot list the new port
+   or reports it as unknown. If no queue matches, create one with
+   `AddPrinterW` on the USB port.
 
 ### Install folder
 
-`%ProgramFiles%\Rongta` is resolved with `SHGetKnownFolderPath`, never from
+`%ProgramFiles%\Wrongta` is resolved with `SHGetKnownFolderPath`, never from
 environment variables. It is created with owner `Administrators` and the
 protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AC)`
 (SYSTEM and Administrators full control; Users and ALL APPLICATION PACKAGES
@@ -532,38 +436,32 @@ read and execute).
   target, given the `Administrators` owner and renamed over it.
 * The owner is always set explicitly, because the OEM UI accepts only
   SYSTEM, Administrators or TrustedInstaller as owner.
-* `HKLM ToolPath` records the GUI path when the install folder holds the
-  GUI after this run: copied now, or already present when no
-  `rongta-gui.exe` ships next to the running program. A failed copy leaves
-  it unchanged.
-  Nothing in this project reads it (the OEM UI uses the known-folder API).
-  It is kept for compatibility; an install from v0.2.0 pointed it at the
-  user-writable `%ProgramData%\Rongta`.
+* Installation leaves any old `ToolPath` value untouched. The OEM UI
+  resolves the GUI path with the known-folder API.
 * `%ProgramData%\Rongta` is no longer used. Old copies there are not deleted
   automatically (the folder is user-writable), and users may delete them by
   hand.
 
 ### UniDrv core files
 
-`UNIDRV.DLL`, `UNIDRVUI.DLL` and `UNIRES.DLL` come from the first folder
-that has all three with the native PE machine type, in this order:
-
-1. the active `ntprint.inf` driver-store package
-   (`SetupGetInfDriverStoreLocationW`);
-2. a scan of `System32\DriverStore\FileRepository\ntprint.inf_<arch>_*`,
-   newest first;
-3. `spool\drivers\<env>\3`;
-4. System32 (older Windows).
+The installer selects `UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL` and
+`STDNAMES.GPD` individually. It verifies Microsoft signatures on all four
+files and the native machine type of each DLL. It prefers a verified copy in
+`spool\drivers\<env>\3` and rejects an unverified copy there. Otherwise
+it selects the highest available file version from the active `ntprint.inf`
+package, matching driver-store packages and System32. Ties favour the first
+candidate. If a name is taken in the driver directory, the installer uses
+the full path of the verified version-3 copy when available. Without one,
+the file occupying that name must itself pass Microsoft verification.
 
 A package-aware INF (`Needs=UNIDRV.OEM`) was not used because it needs a
 signed catalog: either Authenticode-signed with a certificate the machine
 trusts (for example through the Trusted Publishers store), or signed by
 Microsoft (WHQL) for distribution through Windows Update. Neither variant
-has been tested with this driver. The non-package
-`AddPrinterDriverExW`/`DRIVER_INFO_3` path needs no signature at all, which
-is why code signing is optional (README, "Code signing"). Its costs: the
-driver cannot be distributed through Windows Update, and Point and Print
-cannot install it as a package. (With the default
+has been tested with this driver. The `AddPrinterDriverW`/`DRIVER_INFO_3`
+path requires no signed catalog for Wrongta, so signing is optional
+(README, "Code signing"). The driver cannot be distributed through
+Windows Update, and Point and Print cannot install it as a package. (With the default
 `RestrictDriverInstallationToAdministrators=1` since 2021, Point and Print
 needs an administrator for package-aware drivers too, and Windows Protected
 Print Mode excludes every third-party driver, so neither is specific to
@@ -571,14 +469,23 @@ this choice.)
 
 ### Queues and GPD
 
-Queue names are `Rongta <model> (<serial or device token>)`, restricted to
-ASCII letters, digits, space and `- _ . + # ( )` (`[A-Za-z0-9 _.+#()-]`;
-everything else becomes `_`) and at most 128 characters. The device token is
-used when serials collide. Removal opens queues with `PRINTER_ALL_ACCESS`,
-attempts every queue and reports partial results. Removing the monitor
-deletes `System32\rongta_mon.dll`, or schedules its deletion at reboot. A
-monitor that is not registered is not an error; one still in use asks the
-user to remove the queues first.
+Queue names follow `Rongta <model> (<serial or device token>)` and use
+the device token when serials collide. The installer collapses whitespace,
+keeps ASCII letters, digits, spaces and `- _ . + # ( )`, and substitutes
+`_` for other characters. It adds a numeric suffix to avoid duplicate
+names and limits the result to 128 characters.
+
+The `uninstall` command attempts to remove every local queue using a
+Rongta driver. It opens each with `PRINTER_ALL_ACCESS` and reports partial
+results. Drivers, program files, settings and USB flags remain in place.
+
+`monitor status` checks the registered name and DLL file name.
+`monitor uninstall` and `uninstall --monitor` remove an old Wrongta
+registration and delete `System32\rongta_mon.dll` or schedule deletion at
+reboot. An absent registration is harmless. A registration still in use
+requires queue removal first. If the registered DLL has a different file
+name, cleanup leaves the registration intact, attempts to remove Wrongta's
+DLL and reports an error.
 
 The GPD is generated from the settings table and uses `*Name` for every
 feature and option, so no Rongta resource DLL is needed.
@@ -591,37 +498,36 @@ feature and option, so no Rongta resource DLL is needed.
 * Paper Cut: `PartialAfterPage` and `FullAfterPage` at `PAGE_FINISH.5`,
   `AfterDocument` (always a partial cut, `GS V 1`) at `DOC_FINISH.5`, and
   `NoCut` (empty command). The default is derived from the built-in
-  `auto_cut`/`cut_mode` defaults. Feed Lines runs at `PAGE_FINISH.4` on every
+  `auto_cut`/`cut_mode` defaults. Feed after print runs at `PAGE_FINISH.4` on every
   page, also with `AfterDocument` or `NoCut`. Drawer and Buzzer run at
   `DOC_FINISH.(10+index)`, after the end-of-document cut.
-* Queues are created with a null DEVMODE, so their defaults come from the
-  GPD (built-in defaults), never from a user's profile or the port's
-  registry values. Each job re-sends the queue's mode settings, overriding
-  values applied from the GUI, CLI or Rongta page.
+* Queues are created with a null DEVMODE, so the initial defaults come
+  from the GPD. Each job initialises the printer and sends its mode
+  settings, overriding temporary changes sent directly by the GUI or CLI.
 * There is no separate PaperWidth or CutMode feature and no italic command.
-* The raster path mirrors the vendor's `58NormalENG.GPD`: `GS v 0` with
-  `H_BYTE` data in 24-row bands, `NO_MOVE` cursor handling and `ESC J`
-  y-moves to skip blank bands. This still needs a print test on real
-  hardware.
+* The raster path mirrors the vendor's `58NormalENG.GPD`. It uses `GS v 0`
+  with `H_BYTE` data in 24-row bands, `NO_MOVE` cursor handling and `ESC J`
+  to skip blank bands.
 
 Windows therefore shows the settings in the standard printer property sheets
 and prints through the inbox UniDrv raster path.
 
 ## OEM UI (`rongta-ui`)
 
-`rongta_ui.dll` is the OEM UI plug-in listed in the generated `RONGTA_*.INI`
-(`OEMConfigFile1`). It implements `IPrintOemUI` and adds a **Rongta** page to
-the printer property sheet.
+The driver uses UniDrv's property pages by default. The hidden
+`install --ui-plugin` option adds `wrongta_ui.dll` and a generated
+`WRONGTA_*.INI` that names it in `OEMConfigFile1`. The plug-in implements
+`IPrintOemUI` and adds a **Rongta** page to the printer property sheet.
 
-* The page edits settings only when the queue has exactly one well-formed
-  `RongtaUSB PORT:` port that the monitor has registered. Pooled queues,
-  foreign ports, printer connections (`\\server\queue`) and unregistered
-  ports are shown read-only with an explanation, so no phantom port keys are
-  created.
-* Writes go through `rongta_monreg::registry::try_save_setting`: values are
-  validated and canonical, secrets are refused, and administrator rights are
-  needed. The Wi-Fi key row shows "(not stored)".
-* "Open full tool" launches only `%ProgramFiles%\Rongta\rongta-gui.exe`
+* For a local queue with a single Windows USB port, `printer_for_usb_port`
+  enumerates printers and requires exactly one match. The page also
+  accepts a single valid legacy `RongtaUSB PORT:` name. Pooled queues,
+  remote connections and unresolved ports are read-only.
+* The page uses the current user's INI profile. `rongta_app::save_port_setting`
+  validates an edit and preserves the other settings. It rejects secrets,
+  queue settings and actions, and refuses to rewrite a profile that loaded
+  with warnings. The Wi-Fi key row shows "(not stored)".
+* "Open full tool" launches only `%ProgramFiles%\Wrongta\wrongta-gui.exe`
   (known-folder API) with `CreateProcessW`, using the absolute path and the
   install folder as working directory. Before that, the folder and exe must
   not be links or junctions, must be owned by SYSTEM, Administrators or
@@ -631,9 +537,8 @@ the printer property sheet.
   sharing (NT only enforces share modes for handles that hold data access),
   so in between the exe cannot be written, renamed or deleted and the
   folder cannot be renamed or deleted. The folder handle shares writing,
-  so it does not stop files being added or changed inside the folder; that
-  is excluded only by the verified DACL (administrators/SYSTEM only). `ToolPath` is
-  not used.
+  so it does not stop files being added or changed inside the folder. The
+  verified DACL restricts those changes to trusted accounts.
 * Page state lives in an id-keyed table. `WM_INITDIALOG` reads
   `PROPSHEETPAGEW.lParam` as an id, never as a pointer.
 * `DevicePropertySheets` returns `S_OK`/`E_FAIL` and sets
@@ -642,93 +547,78 @@ the printer property sheet.
 * Reference counts saturate and cannot underflow. `DllCanUnloadNow` returns
   `S_FALSE` while pages or objects are alive.
 
-## Tool (`rongta-tool`)
+## Tool (`wrongta-tool`)
 
-| Subcommand | Original equivalent |
+| Subcommand | Function or original equivalent |
 |-----------|---------------------|
 | `list` | "Printer USB"/port selection list |
 | `info` / `id` | printer information page (`id`: parsed 1284 fields, not the raw string) |
 | `status` | printer state page (`DLE EOT`) |
 | `test` | test print (a fixed ESC/POS receipt; the built-in self test is GUI-only) |
 | `init`, `cut`, `send` | "80Cmd Test" control commands |
-| `ports` / `ports delete` | port list / removing an unused configured port (refused while a queue uses it) |
-| `monitor install/uninstall/status` | `DriverInstall.exe` monitor setup |
-| `install` / `uninstall` / `queues` | `DriverInstall.exe` driver and queue setup |
+| `ports` | printers by port name with their USB port and queues |
+| `monitor status` / `monitor uninstall` | Check or remove an old Wrongta monitor registration. |
+| `install` / `uninstall` / `queues` | Install the driver and queues, remove Rongta queues or list them. |
+| `usb-ids list` / `usb-ids add` / `usb-ids remove` | List handled USB IDs or change the additional IDs. |
+| `serial-flag status` / `serial-flag remove` | Check or remove `IgnoreHWSerNum` for RP332 revisions. |
+| `identify <queue>` | Print an identification receipt after confirmation. |
+| `queue-settings <queue>` | Read or change queue settings with repeatable `--set` arguments. Use `--all-users` for queue defaults and to change printer properties. |
 | `settings list/apply/save/load/export/import/set/reset` | parameter dialogs |
 | `driver gpd` / `driver models` | none (prints a generated GPD; lists models and driver variants) |
-| `gui` | starts `rongta-gui` (next to the tool or in `%ProgramFiles%\Rongta`; on Windows never through `PATH`, elsewhere a bare `rongta-gui` is looked up in `PATH` as a fallback) |
+| `gui` | starts `wrongta-gui` (next to the tool or in `%ProgramFiles%\Wrongta`; on Windows never through `PATH`, elsewhere a bare `wrongta-gui` is looked up in `PATH` as a fallback) |
 
-Global options: `--port`/`--id` are used only by `info`, `id`, `status`,
-`test`, `init`, `cut`, `send` and `settings`; `--timeout` only by the device
-I/O of those commands. Everything else ignores them. Exit status: 0 success,
-1 error, 2 usage error (clap).
+Use either `--port` or `--id` to select a printer for `info`, `id`, `status`,
+`test`, `init`, `cut`, `send` and `settings`. The `--timeout` option controls
+the lock wait and direct I/O for commands that communicate with the printer.
+The tool exits with 0 on success, 1 on error and 2 on a clap usage error.
 
 ## Microsoft components
 
-`UNIDRV.DLL`, `UNIDRVUI.DLL` and `UNIRES.DLL` are Microsoft code, not Rongta
-code. They are taken from the running Windows installation (see "UniDrv core
-files") and are not reimplemented. The vendor's GPD/INI/RC files are kept
-unchanged in `vendor/` as reference; the installed GPDs are generated. The
-vendor's OEM UI DLL is replaced by `rongta-ui`. Its render DLL
-(`*rtrender.dll`) is not needed: the generated GPD sends plain ESC/POS
-commands, and the ESC/POS logic lives in `rongta-escpos`.
+`UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL` and `STDNAMES.GPD` are Microsoft
+components supplied by the running Windows installation (see "UniDrv core
+files"). Wrongta generates the installed GPDs and provides `rongta-ui` as
+the optional OEM UI. The generated GPD sends ESC/POS commands directly,
+so the driver needs no vendor render DLL.
 
 ## Threat model
 
-* `rongta_mon.dll` runs inside `spoolsv.exe` as SYSTEM. Its inputs come from
-  the USB device (1284 ID), the registry and XcvData callers; all of them
-  are bounded and validated. XcvData state changes need
-  `SERVER_ACCESS_ADMINISTER`. Panics are contained (see "Port monitor"), but
-  allocation failure, stack overflow and a panic while unwinding abort the
-  process and take the Print Spooler down (the property-sheet host for
-  `rongta_ui.dll`).
-* Any user can call `EnumPorts`, which makes the monitor enumerate devices
-  and query every 1284 ID (1.5 s bound, one retry). An unresponsive or
-  hostile USB device can therefore stall spooler threads for about 3 s per
-  device per call.
-* A USB serial number is not authentication. Port resolution prefers a
-  serial that exactly one connected device reports, so someone with physical
-  access who plugs in a device with a Rongta VID/PID and a victim printer's
-  serial receives that queue's print data while the real printer is absent.
-  `ID-` ports accept any known printer at their instance or device path,
-  which for devices without a USB serial-number descriptor means any known
-  printer in that USB socket.
-* `rongta_ui.dll` may run in elevated property-sheet hosts. It dereferences
-  no pointer received as page state, and launches the GUI only from a folder
-  that only administrators can write. Its writes go directly to HKLM
-  (`try_save_setting`), not through XcvData, so the boundary for property-page
-  edits is the ACL the `Ports\<port>` keys inherit from the spooler's
-  `Monitors` key (`RegCreateKeyExW` without security attributes), not
-  `SERVER_ACCESS_ADMINISTER`. The whole port store is readable by every
-  user.
+* A USB serial number does not authenticate a printer. A device with an
+  allowed USB ID can impersonate another printer by reporting its identity.
+  When Windows assigns a port by socket, a replacement in that socket can
+  receive jobs intended for the original printer.
+* Each unresponsive USB device without a cached ID can delay enumeration
+  by about 3 s, including when the property page looks up a USB port.
+* `wrongta_ui.dll` may run in elevated property-sheet hosts. It treats
+  page state as an ID and verifies the GUI path, ownership and permissions
+  before launch. It saves validated edits in the user's INI profile.
+  The profile location depends on `APPDATA` and falls back to a relative
+  directory. An elevated host must trust that location. The plug-in catches
+  panics at its entry points. Allocation failure, stack overflow or a panic
+  during unwinding can still terminate the host.
 * The inbox `usbprint` device interface is normally openable read/write by
   any local user. That is the OS/PnP default ACL, not set by this project.
   Direct device access therefore bypasses queue ACLs, pausing and job
-  auditing, and `rongta-tool`/`rongta-gui` add no capability an unprivileged
+  auditing, and `wrongta-tool`/`wrongta-gui` add no capability an unprivileged
   user lacks. Any authenticated user can take the device lock (or create an
-  object with its name first). The monitor therefore treats it as advisory:
-  a held lock delays the first job by two 15 s waits (plus the spooler's
-  retry interval), after which the job prints without it, and every later
-  job by one 15 s wait while the lock stays held; a squatted name is ignored
-  at once. The GUI and CLI fail closed instead ("busy" or "cannot lock"). A
-  local user can thus delay spooled printing, interleave their own output
-  and block the front ends indefinitely, but not stop spooled printing.
+  object with its name first). A local user can block direct operations
+  indefinitely or interleave output with a queued job. Windows printing
+  proceeds independently of the lock.
   Hardening, if needed, is an INF/class `Security` SDDL that restricts the
   interface to SYSTEM/Administrators.
-* The installer runs elevated and copies files from the folder it was
-  started from (and from `--dll`). That folder must be administrator-only:
-  only the PE machine type is checked, never a signature. Elevated
-  `rongta-tool gui` starts `rongta-gui.exe` from the tool's folder.
-* The elevated `install` reads the user's settings from the folder named by
-  the `APPDATA` environment variable (or a relative `rongta` folder when it
-  is unset) and seeds the port registry from it. Unlike `%ProgramFiles%`,
-  this path does come from the environment; the values are validated before
-  they are stored, so the impact is limited to which valid settings are
-  written.
-* Release binaries are unsigned unless signing is configured in CI. Signing
-  is optional: no component checks a signature in the default Windows
-  configuration (README, "Code signing", lists where it matters). The
-  separate tag-only `sign` job in the `release-signing` environment never
+* The elevated installer checks the owner and DACL of the source folder
+  and each program file it copies. It verifies PE architecture and does
+  not check signatures on Wrongta binaries. Use an administrator-controlled
+  package directory because `wrongta-tool gui` looks there first and the
+  GUI launches the adjacent tool with elevation for shared queue changes.
+* Versions before v0.3.0 could store a plaintext Wi-Fi key under the old
+  monitor's registry key, which every user can read. Installation deletes
+  that value. If the deletion fails, installation reports it and the key
+  remains readable.
+  Current INI profiles and CLI exports can also contain the Wi-Fi key in
+  plain text.
+* Release binaries are unsigned unless signing is configured in CI. The README
+  explains when signing matters under "Code signing". The separate
+  tag-only `sign` job in the `release-signing` environment never
   checks out or builds code and treats the build's packages as hostile
   input (only the expected regular files are accepted, and the signed zips
   are rebuilt from a fixed file list). Its limits: it only supports a PFX,
@@ -765,34 +655,39 @@ commands, and the ESC/POS logic lives in `rongta-escpos`.
   `msvcrt.dll` and OS DLLs. GNU ld cannot emit Control Flow Guard tables or
   `DEPENDENTLOADFLAG`.
 
-All targets compile the full workspace. CI (Ubuntu runners only) builds the
-three MSVC targets and parses every shipped PE. It fails when a binary
+All targets compile the full workspace. CI builds the three MSVC targets
+on Linux and parses every shipped PE. It fails when a binary
 statically imports a known C/C++ runtime DLL (a denylist: `vcruntime*`,
 `msvcp*`, `api-ms-win-crt-*`, `ucrtbase`, mingw runtimes, `concrt*`; other
 non-OS DLLs and delay-load imports are not checked), when the CFG bit is
-missing, or when `DependentLoadFlags` lacks 0x800. CI does not run clippy or
-rustfmt, does not run anything on Windows and does not verify signatures.
+missing, or when `DependentLoadFlags` lacks 0x800. CI skips Clippy, rustfmt
+and package signature verification. Clippy is a manual step
+(`cargo clippy --workspace --locked --target <target>`).
 
 ## Testing
 
 * Host tests cover identity parsing, 1284 response decoding, token
   sanitizing and serial conflicts, port naming, VID/PID table integrity,
   ESC/POS encoding and status decoding, the settings/INI model, GPD command
-  bytes and feature placement, monitor port resolution and XcvData command
-  handling (in-memory store), `PORT_INFO` layout, OEM UI port policy and page
-  ownership, CLI selection, and GUI job and settings-sync logic.
-* The Windows-only paths (SetupAPI, overlapped I/O, MONITOR2 ABI, spooler
-  and security APIs) are compiled for all three MSVC targets in CI. Clippy is
-  a manual step (`cargo clippy --workspace --locked --target <target>`); CI
-  does not lint.
-* Nothing has been executed on Windows. Untested: the 1284 IOCTL response
-  format and length-prefix heuristics; the `CancelIoEx`-and-reap path and
-  partial-write counts; `DeviceLock` across sessions and its DACL; the
-  MONITOR2 ABI as loaded by `spoolsv.exe`, including the x86 stdcall arity;
-  `SetJob` through the `spoolss.dll` router; the spooler's retry behaviour
-  after `ERROR_BUSY` or `ERROR_DEVICE_NOT_CONNECTED` from `StartDocPort`
-  (described above as intended, not observed); `AddMonitorW`,
-  `AddPrinterDriverExW` and UniDrv file discovery; queue migration; the OEM
-  UI page and its GUI launch with handle pinning; `DLE EOT` answers from real
-  Rongta firmware; and the GPD on a real UniDrv (per-page feed/cut order,
-  paper sizes, blank-band spacing).
+  bytes and feature placement, driver file checks, queue planning, legacy
+  registry cleanup, OEM UI port policy and page ownership, CLI selection,
+  and GUI jobs and settings. The `rongta-monreg` tests also check the
+  source for code that writes to the old `Ports` key.
+* CI runs the host tests on Linux and builds the x86, x64 and ARM64 MSVC
+  packages. An elevated Windows runner tests removal of the old `Ports`
+  key and of old Wi-Fi keys against the real registry. The x86 and ARM64
+  packages have never been run.
+* Tests on Windows 11 26H2 (x64) with two USB-connected Rongta RP332
+  printers covered driver installation, creation of one queue per printer
+  on its Windows USB port, printing through both queues and the settings
+  app. They also covered saving queue settings for the current user and
+  for every user, saving cash drawer and panel button settings, printing
+  a stored logo with `FS p n 0` and applying the paper save and print
+  width mode groups.
+* The 1284 IOCTL response format and length-prefix heuristics, the
+  `CancelIoEx` cancellation and completion path, partial-write counts,
+  cross-session `DeviceLock` behaviour and its DACL remain unverified.
+  Other unverified cases include queue migration, the OEM UI page and
+  its GUI launch with pinned handles,
+  `DLE EOT` responses from Rongta firmware, and the exact per-page feed
+  and cut order, paper sizes and blank-band spacing on UniDrv.
