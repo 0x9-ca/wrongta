@@ -1,16 +1,39 @@
-//! Do not talk to a printer while Windows is printing on it.
+//! Windows can send print data through its USB port monitor without taking
+//! [`rongta_usb::DeviceLock`], and usbprint.sys provides no exclusive access.
+//! Even a status query could corrupt raster data while Windows is printing.
+//! The PRINTING flag and unknown flags always block access. When paper
+//! runs out, Windows can keep PRINTING set without reporting a fault.
+//! All access stays blocked because Windows may have sent only part of the job.
 //!
-//! Print queues send their jobs through Windows' own USB port monitor
-//! (`USB001`, ...). That monitor does not take this project's device lock
-//! ([`rongta_usb::DeviceLock`]), and usbprint.sys gives no exclusive
-//! access. Active jobs block all device access because commands could
-//! interleave with print data. The spooler resumes stopped jobs as soon
-//! as the printer recovers, so only real-time status queries can proceed
-//! while those jobs wait, provided Windows has cleared the printing flag.
-//! Finished and paused jobs leave the port free.
+//! Otherwise, DELETED, PRINTED or COMPLETE marks a job as finished unless
+//! SPOOLING or RESTART is set. The JOB_INFO_1 documentation says that a
+//! retained job may not have finished printing. A job marked only RETAINED
+//! counts as active unless its queue is paused. When other flags are set,
+//! RETAINED leaves the job's classification unchanged. Finished and paused
+//! jobs leave the port free. Among the remaining jobs, a spooling or
+//! restarting job counts as stopped if Windows reports a fault and blocks
+//! all access otherwise.
 //!
-//! If the spooler cannot be reached, the service manager must confirm
-//! that it has stopped. A job can still start or resume after the check.
+//! A stopped job permits a real-time status query so the printer can report
+//! the problem. Other commands must wait because Windows can resume the
+//! job at any time. In an unpaused queue with one port, a job with status
+//! zero permits a query only if a stopped job without BLOCKED_DEVQ
+//! precedes it in EnumJobsW order. BLOCKED_DEVQ means the printer driver
+//! cannot print the job. If the printer option "Hold mismatched documents"
+//! is on, Windows holds a job whose settings do not match the printer.
+//! Windows can skip a held job and start the next one immediately.
+//!
+//! A printer pool with multiple ports can independently route
+//! waiting work to this port while another port handles the stopped job.
+//! A waiting job in an unpaused pool therefore blocks all access.
+//!
+//! When a queue blocks access, report the causes of a printing job first,
+//! then fall back to a stopped job. A printing job without a reported cause
+//! takes precedence over both because Windows may still be sending data.
+//!
+//! Read errors block access unless the service manager confirms that the
+//! unavailable spooler has stopped. A job can still start or resume after
+//! the check.
 
 #[cfg(any(windows, test))]
 mod policy {
@@ -19,6 +42,7 @@ mod policy {
         Finished,
         Paused,
         Stopped,
+        Waiting,
         Active,
     }
 
@@ -29,11 +53,12 @@ mod policy {
     const USER_INTERVENTION: u32 = 0x0400;
     const ERROR: u32 = 0x0002;
     const BLOCKED_DEVQ: u32 = 0x0200;
-    const CAUSES: [(u32, &str); 4] = [
+    const CAUSES: [(u32, &str); 5] = [
         (PAPEROUT, "the printer is out of paper"),
         (OFFLINE, "the printer is offline"),
         (USER_INTERVENTION, "user action is needed"),
-        (ERROR | BLOCKED_DEVQ, "a printer error has occurred"),
+        (ERROR, "a printer error has occurred"),
+        (BLOCKED_DEVQ, "the printer driver cannot print the job"),
     ];
 
     pub(super) fn classify(status: u32, queue_paused: bool) -> Job {
@@ -43,19 +68,22 @@ mod policy {
         const DELETED: u32 = 0x0100;
         const RESTART: u32 = 0x0800;
         const COMPLETE: u32 = 0x1000;
-        const RETAINED: u32 = 0x2000;
+        // The JOB_INFO_1 documentation says that a retained job may not have
+        // finished printing. In an unpaused queue, RETAINED (0x2000) alone
+        // falls through to Active.
         const KNOWN: u32 = 0x7fff;
 
         // Windows may have sent part of the job before printing stopped.
         // Even a status query could insert bytes into the job's raster data.
         if status & (!KNOWN | PRINTING) != 0 {
             Job::Active
-        } else if status & (DELETED | PRINTED | COMPLETE | RETAINED) != 0
-            && status & (SPOOLING | RESTART) == 0
+        } else if status & (DELETED | PRINTED | COMPLETE) != 0 && status & (SPOOLING | RESTART) == 0
         {
             Job::Finished
         } else if queue_paused || status & PAUSED != 0 {
             Job::Paused
+        } else if status == 0 {
+            Job::Waiting
         } else if CAUSES.iter().any(|&(mask, _)| status & mask != 0) {
             Job::Stopped
         } else {
@@ -63,25 +91,48 @@ mod policy {
         }
     }
 
-    impl Job {
-        pub(super) fn blocks(self, status_only: bool) -> bool {
-            self == Self::Active || (self == Self::Stopped && !status_only)
-        }
-    }
-
-    pub(super) fn refusal(
-        status: u32,
+    pub(super) fn queue_refusal(
+        statuses: &[u32],
         queue_paused: bool,
         status_only: bool,
         port: &str,
+        ports: &str,
         queue: &str,
         jobs: u32,
     ) -> Option<String> {
-        let job = classify(status, queue_paused);
-        if !job.blocks(status_only) {
+        let pooled = ports
+            .split(',')
+            .filter(|p| !p.trim().is_empty())
+            .nth(1)
+            .is_some();
+        let mut blocked = false;
+        let mut held_back = false;
+        let mut stopped = None;
+        let mut printing = None;
+        for &status in statuses {
+            match classify(status, queue_paused) {
+                Job::Finished | Job::Paused => {}
+                Job::Stopped => {
+                    stopped.get_or_insert(status);
+                    held_back |= status & BLOCKED_DEVQ == 0;
+                    blocked |= !status_only;
+                }
+                Job::Waiting => blocked |= !status_only || pooled || !held_back,
+                Job::Active => {
+                    blocked = true;
+                    if status & PRINTING != 0 {
+                        if !CAUSES.iter().any(|&(mask, _)| status & mask != 0) {
+                            return Some(super::busy_message(port, &[(queue, jobs)]));
+                        }
+                        printing.get_or_insert(status);
+                    }
+                }
+            }
+        }
+        if !blocked {
             return None;
         }
-        if job == Job::Stopped || status & PRINTING != 0 {
+        if let Some(status) = printing.or(stopped) {
             let causes: Vec<_> = CAUSES
                 .iter()
                 .filter_map(|&(mask, text)| (status & mask != 0).then_some(text))
@@ -94,12 +145,20 @@ mod policy {
                 };
                 let guidance = if status & PRINTING != 0 {
                     "Once the problem is corrected, the job will resume or you can cancel it."
+                } else if status_only {
+                    "Another job in this queue is active or can start at any time, so the printer \
+                     cannot be queried now."
                 } else {
                     "The job must finish or be cancelled before commands are sent because Windows \
-                     resumes it automatically."
+                     can resume it at any time."
+                };
+                let location = if pooled {
+                    format!("in the queue {queue}")
+                } else {
+                    format!("on {port}")
                 };
                 return Some(format!(
-                    "A print job on {port} has stopped. Windows reports that {report}. {guidance}"
+                    "A print job {location} has stopped. Windows reports that {report}. {guidance}"
                 ));
             }
         }
@@ -128,7 +187,10 @@ pub fn busy_message(usb_port: &str, busy: &[(&str, u32)]) -> String {
         .map(|(name, jobs)| format!("{name} ({jobs} job(s))"))
         .collect();
     format!(
-        "{usb_port} is busy: Windows is printing on it through {}. Try again when the jobs are done",
+        "{usb_port} is busy: Windows is printing on it through {}. Try again when the jobs are done. \
+         If the printer has stopped, check its paper, cover and power because Windows does not \
+         always report such a problem. \
+         If a printed document remains in the queue, remove it there.",
         list.join(", ")
     )
 }
@@ -154,7 +216,7 @@ pub use win::local_queues;
 
 #[cfg(windows)]
 mod win {
-    use super::policy::{refusal, spooler_stopped, RPC_S_SERVER_UNAVAILABLE};
+    use super::policy::{queue_refusal, spooler_stopped, RPC_S_SERVER_UNAVAILABLE};
     use std::io;
     use std::ptr::null;
 
@@ -345,17 +407,16 @@ mod win {
             }
             let statuses = job_statuses(&queue)
                 .map_err(|e| format!("Cannot read the print jobs on {port}. {e}"))?;
-            for status in statuses {
-                if let Some(message) = refusal(
-                    status,
-                    queue.paused,
-                    status_only,
-                    port,
-                    &queue.name,
-                    queue.jobs,
-                ) {
-                    return Err(message);
-                }
+            if let Some(message) = queue_refusal(
+                &statuses,
+                queue.paused,
+                status_only,
+                port,
+                &queue.ports,
+                &queue.name,
+                queue.jobs,
+            ) {
+                return Err(message);
             }
         }
         Ok(())
@@ -376,14 +437,55 @@ mod tests {
 
     #[test]
     fn finished_jobs_leave_the_port_free_until_work_resumes() {
-        for flag in [0x100, 0x80, 0x1000, 0x2000] {
+        for flag in [0x100, 0x80, 0x1000, 0x2100, 0x2080, 0x3000] {
             assert_eq!(classify(flag, false), Job::Finished);
+            assert_eq!(message(flag, true), None);
+            assert_eq!(message(flag, false), None);
             for work in [0x10, 0x08, 0x800] {
                 assert_eq!(classify(flag | work, false), Job::Active);
             }
         }
-        assert!(!Job::Finished.blocks(false));
-        assert!(!Job::Finished.blocks(true));
+    }
+
+    #[test]
+    fn retained_jobs_can_still_print() {
+        for status in [0x2000, 0x2010, 0x2008] {
+            assert_eq!(classify(status, false), Job::Active);
+            for status_only in [true, false] {
+                assert_eq!(
+                    message(status, status_only),
+                    Some(busy_message("the port", &[("", 1)]))
+                );
+            }
+        }
+        for (status, cause) in [
+            (0x2002, "a printer error has occurred"),
+            (0x2040, "the printer is out of paper"),
+            (
+                0x2240,
+                "the printer is out of paper and the printer driver cannot print the job",
+            ),
+        ] {
+            assert_eq!(classify(status, false), Job::Stopped);
+            assert_eq!(message(status, true), None);
+            assert!(message(status, false).unwrap().contains(cause));
+        }
+        assert_eq!(classify(0x2001, false), Job::Paused);
+        assert_eq!(message(0x2001, true), None);
+        assert_eq!(message(0x2001, false), None);
+    }
+
+    #[test]
+    fn waiting_jobs_behind_retained_jobs_depend_on_the_printing_state() {
+        for status_only in [true, false] {
+            assert_eq!(
+                check(&[0x2010, 0], false, status_only, "the port"),
+                Some(busy_message("the port", &[("", 2)]))
+            );
+        }
+        assert_eq!(check(&[0x2040, 0], false, true, "the port"), None);
+        let command = check(&[0x2040, 0], false, false, "the port").unwrap();
+        assert!(command.contains("the printer is out of paper"));
     }
 
     #[test]
@@ -393,8 +495,8 @@ mod tests {
         assert_eq!(classify(0x20, true), Job::Paused);
         assert_eq!(classify(0x11, false), Job::Active);
         assert_eq!(classify(0x10, true), Job::Active);
-        assert!(!Job::Paused.blocks(false));
-        assert!(!Job::Paused.blocks(true));
+        assert_eq!(message(1, false), None);
+        assert_eq!(message(1, true), None);
     }
 
     #[test]
@@ -402,14 +504,26 @@ mod tests {
         for flag in [2, 0x20, 0x40, 0x200, 0x400] {
             let job = classify(flag, false);
             assert_eq!(job, Job::Stopped);
-            assert!(job.blocks(false));
-            assert!(!job.blocks(true));
+            assert!(message(flag, false).is_some());
+            assert_eq!(message(flag, true), None);
             assert_eq!(classify(flag | 0x10, false), Job::Active);
         }
     }
 
     fn message(status: u32, status_only: bool) -> Option<String> {
-        policy::refusal(status, false, status_only, "the port", "", 1)
+        check(&[status], false, status_only, "the port")
+    }
+
+    fn check(statuses: &[u32], paused: bool, status_only: bool, ports: &str) -> Option<String> {
+        policy::queue_refusal(
+            statuses,
+            paused,
+            status_only,
+            "the port",
+            ports,
+            "",
+            statuses.len() as u32,
+        )
     }
 
     #[test]
@@ -425,17 +539,19 @@ mod tests {
 
     #[test]
     fn stopped_jobs_report_each_cause_once() {
-        for error in [0x02, 0x200, 0x202] {
-            let status = 0x40 | 0x20 | 0x400 | error;
-            let report =
-                "Windows reports that the printer is out of paper, the printer is offline, \
-                 user action is needed, and a printer error has occurred.";
-            let waiting = message(status, false).unwrap();
-            assert!(waiting.contains(report));
-            assert!(waiting.contains("must finish or be cancelled before commands are sent"));
-            assert_eq!(message(status, true), None);
-            assert!(message(status | 0x10, true).unwrap().contains(report));
-        }
+        let status = 0x40 | 0x20 | 0x400 | 0x02 | 0x200;
+        let report = "A print job on the port has stopped. Windows reports that the printer is \
+                      out of paper, the printer is offline, user action is needed, a printer error \
+                      has occurred, and the printer driver cannot print the job.";
+        assert_eq!(
+            message(status, false).unwrap(),
+            format!(
+                "{report} The job must finish or be cancelled before commands are sent because \
+                 Windows can resume it at any time."
+            )
+        );
+        assert_eq!(message(status, true), None);
+        assert!(message(status | 0x10, true).unwrap().starts_with(report));
     }
 
     #[test]
@@ -452,9 +568,135 @@ mod tests {
     fn waiting_printing_and_unknown_states_block_all_access() {
         for status in [0, 0x10, 0x8000, 0x8001, 0x8080, 0x8000_0002] {
             let job = classify(status, false);
-            assert_eq!(job, Job::Active);
-            assert!(job.blocks(false));
-            assert!(job.blocks(true));
+            assert_eq!(
+                job,
+                if status == 0 {
+                    Job::Waiting
+                } else {
+                    Job::Active
+                }
+            );
+            assert!(message(status, false).is_some());
+            assert!(message(status, true).is_some());
+        }
+    }
+
+    #[test]
+    fn waiting_jobs_behind_a_stopped_job_allow_queries_on_a_single_port() {
+        for ports in ["the port", "the port,", " the port ,  , "] {
+            for statuses in [&[0x40, 0][..], &[0x40, 0x80, 1, 0, 0]] {
+                assert_eq!(check(statuses, false, true, ports), None);
+                let command = check(statuses, false, false, ports).unwrap();
+                assert!(command.contains("out of paper"));
+                assert!(command.contains("must finish or be cancelled"));
+            }
+        }
+    }
+
+    #[test]
+    fn windows_can_skip_jobs_with_mismatched_settings() {
+        for (status, cause) in [
+            (0x200, "the printer driver cannot print the job"),
+            (
+                0x240,
+                "the printer is out of paper and the printer driver cannot print the job",
+            ),
+        ] {
+            let statuses = [status, 0];
+            let query = check(&statuses, false, true, "the port").unwrap();
+            assert!(query.contains(cause));
+            assert!(check(&statuses, false, false, "the port").is_some());
+        }
+        for statuses in [&[0x200][..], &[0x200, 0x40, 0], &[0x40, 0x200, 0]] {
+            assert_eq!(check(statuses, false, true, "the port"), None);
+            assert!(check(statuses, false, false, "the port").is_some());
+        }
+    }
+
+    #[test]
+    fn stopped_jobs_identify_the_port_or_pool() {
+        for (ports, opening) in [
+            ("the port", "A print job on the port has stopped."),
+            (
+                "the port, another port",
+                "A print job in the queue <queue> has stopped.",
+            ),
+        ] {
+            let text =
+                policy::queue_refusal(&[0x40], false, false, "the port", ports, "<queue>", 1)
+                    .unwrap();
+            assert!(text.starts_with(opening));
+        }
+    }
+
+    #[test]
+    fn waiting_jobs_that_can_start_immediately_still_report_the_stop() {
+        for (statuses, ports) in [
+            ([0, 0x40], "the port"),
+            ([0x40, 0], "the port, , another port"),
+        ] {
+            let query = check(&statuses, false, true, ports).unwrap();
+            assert!(query.contains("out of paper"));
+            assert!(query.contains(
+                "Another job in this queue is active or can start at any time, so the printer \
+                 cannot be queried now."
+            ));
+            let command = check(&statuses, false, false, ports).unwrap();
+            assert!(command.contains("out of paper"));
+            assert!(command.contains("must finish or be cancelled"));
+        }
+    }
+
+    #[test]
+    fn paper_out_stops_spooling_and_restarting_jobs() {
+        for status in [0x48, 0x840] {
+            assert_eq!(classify(status, false), Job::Stopped);
+            assert_eq!(message(status, true), None);
+            assert!(message(status, false).unwrap().contains("out of paper"));
+            assert_eq!(check(&[status, 0], false, true, "the port"), None);
+        }
+    }
+
+    #[test]
+    fn active_jobs_block_access_in_either_order() {
+        for status_only in [false, true] {
+            for active in [0x08, 0x800, 0x8000] {
+                assert_eq!(classify(active, false), Job::Active);
+                for statuses in [[0x40, active], [active, 0x40]] {
+                    let text = check(&statuses, false, status_only, "the port").unwrap();
+                    assert!(text.contains("out of paper"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn printing_takes_priority_over_stopped_jobs() {
+        for status_only in [false, true] {
+            for statuses in [[0x40, 0x30], [0x30, 0x40]] {
+                assert_eq!(
+                    check(&statuses, false, status_only, "the port"),
+                    message(0x30, status_only)
+                );
+            }
+            for statuses in [&[0x40, 0x10][..], &[0x30, 0x10, 0x40], &[0x10, 0x40, 0x30]] {
+                assert_eq!(
+                    check(statuses, false, status_only, "the port"),
+                    Some(busy_message("the port", &[("", statuses.len() as u32)]))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_jobs_need_a_pause_or_an_earlier_stop() {
+        for status_only in [false, true] {
+            assert_eq!(check(&[], false, status_only, "the port"), None);
+            assert_eq!(check(&[0, 0], true, status_only, "the port"), None);
+            assert_eq!(
+                check(&[0, 0], false, status_only, "the port"),
+                Some(busy_message("the port", &[("", 2)]))
+            );
         }
     }
 
@@ -478,9 +720,14 @@ mod tests {
     }
 
     #[test]
-    fn busy_message_names_the_queues() {
+    fn busy_message_names_the_queues_and_suggests_checks_for_unreported_faults() {
         let text = busy_message("USB001", &[("Receipt", 2)]);
         assert!(text.contains("USB001"));
         assert!(text.contains("Receipt (2 job(s))"));
+        assert!(text.ends_with(
+            "Try again when the jobs are done. If the printer has stopped, check its paper, \
+             cover and power because Windows does not always report such a problem. \
+             If a printed document remains in the queue, remove it there."
+        ));
     }
 }
