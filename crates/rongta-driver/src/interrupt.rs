@@ -50,8 +50,9 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        // Decrement ACTIVE first in case removal waits for the closing handler to return.
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
         // SAFETY: removes one registration of the same handler.
         unsafe { SetConsoleCtrlHandler(Some(handler), 0) };
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
 }
