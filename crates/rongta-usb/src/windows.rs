@@ -50,8 +50,23 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
 };
 
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_REGISTRY_KEY,
+};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
+};
+use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::System::Registry::{
+    RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+    KEY_WOW64_64KEY, REG_MULTI_SZ,
+};
+
 use crate::identity::{instance_from_path, vid_pid_from_path, Ieee1284Id};
-use crate::usb_ids::is_known_printer;
+use crate::trust;
+use crate::usb_ids::{is_handled, opt_in_ids, MAX_OPT_IN_BYTES, OPT_IN_KEY, OPT_IN_VALUE};
 use crate::{normalize_device_key, timeout_to_ms, UsbPrinter};
 
 /// `GUID_DEVINTERFACE_USBPRINT` = {28d78fad-5a12-11d1-ae5b-0000f803a8c2}
@@ -251,6 +266,7 @@ fn with_id_cache<R>(f: impl FnOnce(&mut HashMap<String, (u64, Ieee1284Id)>) -> R
 ///
 /// Serial conflicts are resolved by the caller (`crate::enumerate`).
 pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
+    let opted_in = opted_in_ids();
     // SAFETY: valid GUID pointer, no enumerator, no parent window.
     let hdev = unsafe {
         SetupDiGetClassDevsW(
@@ -290,7 +306,7 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
             return Err(os_error(err));
         }
         index += 1;
-        if let Some(printer) = inspect_interface(&list, &did) {
+        if let Some(printer) = inspect_interface(&list, &did, &opted_in) {
             seen.insert(normalize_device_key(&printer.path));
             result.push(printer);
         }
@@ -370,41 +386,310 @@ fn last_arrival(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u64> {
     (ok != 0 && ty == DEVPROP_TYPE_FILETIME).then(|| u64::from_le_bytes(value))
 }
 
-fn inspect_interface(list: &DevInfoList, did: &SP_DEVICE_INTERFACE_DATA) -> Option<UsbPrinter> {
+fn inspect_interface(
+    list: &DevInfoList,
+    did: &SP_DEVICE_INTERFACE_DATA,
+    opted_in: &[(u16, u16)],
+) -> Option<UsbPrinter> {
     // SAFETY: plain data; cbSize is set below.
     let mut devinfo: SP_DEVINFO_DATA = unsafe { zeroed() };
     devinfo.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
     let path = interface_path(list, did, &mut devinfo)?;
     let (vid, pid) = vid_pid_from_path(&path)?;
-    if !is_known_printer(vid, pid) {
+    if !is_handled(vid, pid, opted_in) {
         return None;
     }
     // A path without an instance segment is malformed; the whole path is
     // still a unique key for the device.
     let instance = instance_from_path(&path).unwrap_or_else(|| path.clone());
     let id1284 = cached_1284_id(&path, last_arrival(list, &devinfo));
-    Some(UsbPrinter::new(path, instance, vid, pid, id1284.as_ref()))
+    let mut printer = UsbPrinter::new(path, instance, vid, pid, id1284.as_ref());
+    printer.usb_port = usb_port_of(list, did);
+    printer.revision = hardware_revision(list, &devinfo);
+    Some(printer)
 }
 
-/// Query the 1284 ID, falling back to the last good answer for the same
-/// device arrival so a transient failure does not change the identity.
-fn cached_1284_id(path: &str, arrival: Option<u64>) -> Option<Ieee1284Id> {
-    let key = normalize_device_key(path);
-    match query_1284_id(path) {
-        Some(id) => {
-            if let Some(arrival) = arrival {
-                with_id_cache(|cache| cache.insert(key, (arrival, id.clone())));
-            }
-            Some(id)
+/// Registry key handle, closed on drop.
+struct RegKey(windows_sys::Win32::System::Registry::HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: the key was opened by us and is closed once.
+        unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.0) };
+    }
+}
+
+/// Read value `name` of `key` into `buf`. Returns the value type and the
+/// number of bytes read.
+fn reg_value(key: &RegKey, name: &str, buf: &mut [u8]) -> Option<(u32, usize)> {
+    let name = wide(name);
+    let mut ty = 0u32;
+    let mut len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: open key, NUL-terminated name, `buf` writable for `len` bytes.
+    let rc = unsafe {
+        windows_sys::Win32::System::Registry::RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    let len = len as usize;
+    (rc == windows_sys::Win32::Foundation::ERROR_SUCCESS && len <= buf.len()).then_some((ty, len))
+}
+
+/// The port Windows' USB port monitor shows for this interface (`USB001`),
+/// from the `Base Name` and `Port Number` values of the interface's
+/// `Device Parameters` key, where usbprint.sys records them.
+fn usb_port_of(list: &DevInfoList, did: &SP_DEVICE_INTERFACE_DATA) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, REG_DWORD, REG_SZ};
+    // SAFETY: valid set and interface data; read-only access.
+    let key = unsafe {
+        windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupDiOpenDeviceInterfaceRegKey(
+            list.0, did, 0, KEY_READ,
+        )
+    };
+    if key.is_null() || key == INVALID_HANDLE_VALUE as HKEY {
+        return None;
+    }
+    let key = RegKey(key);
+    let mut number = [0u8; 4];
+    let number = match reg_value(&key, "Port Number", &mut number) {
+        Some((ty, 4)) if ty == REG_DWORD => u32::from_le_bytes(number),
+        _ => return None,
+    };
+    let mut base = [0u8; 64];
+    let base = match reg_value(&key, "Base Name", &mut base) {
+        Some((ty, len)) if ty == REG_SZ => {
+            let units: Vec<u16> = base[..len]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16(&units).ok()?
         }
-        None => {
-            let arrival = arrival?;
-            with_id_cache(|cache| match cache.get(&key) {
-                Some((cached_arrival, id)) if *cached_arrival == arrival => Some(id.clone()),
-                _ => None,
-            })
+        _ => "USB".to_string(),
+    };
+    crate::usb_port_name(&base, number)
+}
+
+/// `bcdDevice` from the device's hardware IDs (`USB\VID_..&PID_..&REV_..`).
+fn hardware_revision(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u16> {
+    use windows_sys::Win32::Devices::Properties::{
+        DEVPKEY_Device_HardwareIds, DEVPROP_TYPE_STRING_LIST,
+    };
+    let mut ty: DEVPROPTYPE = 0;
+    let mut buf = [0u8; 2048];
+    let mut size = 0u32;
+    // SAFETY: valid set/device element and an output buffer of that size.
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            list.0,
+            devinfo,
+            &DEVPKEY_Device_HardwareIds,
+            &mut ty,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut size,
+            0,
+        )
+    };
+    if ok == 0 || ty != DEVPROP_TYPE_STRING_LIST {
+        return None;
+    }
+    let len = (size as usize).min(buf.len());
+    let units: Vec<u16> = buf[..len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .split('\0')
+        .find_map(crate::revision_from_hardware_id)
+}
+
+/// Memory to free with `LocalFree` (null is allowed).
+struct LocalMem(HLOCAL);
+
+impl Drop for LocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated with LocalAlloc by the API that returned it.
+            unsafe { LocalFree(self.0) };
         }
     }
+}
+
+/// SID as an `S-1-...` string.
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: valid SID, the string is freed with LocalFree.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return None;
+    }
+    let _free = LocalMem(text.cast());
+    let mut len = 0usize;
+    // SAFETY: NUL-terminated string from ConvertSidToStringSidW.
+    unsafe {
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(text, len)))
+    }
+}
+
+/// True when the open key is owned by SYSTEM, Administrators or
+/// TrustedInstaller and no DACL entry lets another account change it.
+fn key_is_trusted(key: &RegKey) -> bool {
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: valid key handle opened with READ_CONTROL, the descriptor is
+    // freed by LocalMem and owner and dacl point into it.
+    let rc = unsafe {
+        GetSecurityInfo(
+            key.0 as HANDLE,
+            SE_REGISTRY_KEY,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _free = LocalMem(descriptor);
+    if rc != 0 || owner.is_null() || dacl.is_null() {
+        return false;
+    }
+    // SAFETY: owner points into the descriptor.
+    if !unsafe { sid_string(owner) }.is_some_and(|sid| trust::is_trusted_sid(&sid)) {
+        return false;
+    }
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut sizes: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: valid ACL and correctly sized out buffer.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut sizes as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return false;
+    }
+    for index in 0..sizes.AceCount {
+        let mut ace: *mut std::ffi::c_void = null_mut();
+        // SAFETY: index < AceCount, ace points into the ACL.
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return false;
+        }
+        // SAFETY: every ACE starts with ACE_HEADER followed by the access
+        // mask, a plain allow ACE has its SID right after the mask.
+        let (header, mask) = unsafe {
+            let header = (ace as *const ACE_HEADER).read_unaligned();
+            let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
+            (header, mask)
+        };
+        // SAFETY: the count byte (offset 9) is read only when AceSize >= 16.
+        let fits = header.AceSize >= 16
+            && trust::allow_ace_sid_fits(header.AceSize, unsafe { *ace.cast::<u8>().add(9) });
+        let sid = if header.AceType == trust::ACE_ACCESS_ALLOWED && fits {
+            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8), whole SID
+            // inside the ACE.
+            unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
+        } else {
+            None
+        };
+        if trust::ace_grants_untrusted_write(
+            header.AceType,
+            header.AceFlags,
+            mask,
+            sid.as_deref(),
+            trust::KEY_WRITE_RIGHTS,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The administrator's opt-in list (see `crate::usb_ids`). Anything unusual
+/// (no key, an untrusted key, another value type, an oversized value) gives
+/// an empty list, so only Rongta's own IDs are handled.
+pub fn opted_in_ids() -> Vec<(u16, u16)> {
+    let path = wide(OPT_IN_KEY);
+    let mut key: HKEY = null_mut();
+    // SAFETY: NUL-terminated path and a valid out pointer.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | READ_CONTROL | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let key = RegKey(key);
+    if !key_is_trusted(&key) {
+        return Vec::new();
+    }
+    let name = wide(OPT_IN_VALUE);
+    let mut kind = 0u32;
+    let mut data = vec![0u16; MAX_OPT_IN_BYTES / 2];
+    let mut len = MAX_OPT_IN_BYTES as u32;
+    // SAFETY: valid key, NUL-terminated name, a buffer of `len` bytes.
+    let rc = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            null(),
+            &mut kind,
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS || kind != REG_MULTI_SZ {
+        return Vec::new();
+    }
+    let units = &data[..(len as usize / 2).min(data.len())];
+    let text = String::from_utf16_lossy(units);
+    opt_in_ids(text.split('\0'))
+}
+
+/// The 1284 ID of a device, queried once per device arrival.
+///
+/// A device whose arrival time matches the cached entry has not been
+/// re-plugged or power-cycled since the cached answer, so that answer is
+/// used without a new control request. A port listing then costs no device
+/// I/O for known printers, also for one that is busy with a job. New
+/// arrivals, re-plugged devices (new arrival time) and devices with no
+/// arrival time are queried, and only a good answer is cached.
+fn cached_1284_id(path: &str, arrival: Option<u64>) -> Option<Ieee1284Id> {
+    let key = normalize_device_key(path);
+    if let Some(arrival) = arrival {
+        let cached = with_id_cache(|cache| match cache.get(&key) {
+            Some((cached_arrival, id)) if *cached_arrival == arrival => Some(id.clone()),
+            _ => None,
+        });
+        if cached.is_some() {
+            return cached;
+        }
+    }
+    let id = query_1284_id(path)?;
+    if let Some(arrival) = arrival {
+        with_id_cache(|cache| cache.insert(key, (arrival, id.clone())));
+    }
+    Some(id)
 }
 
 /// Ask usbprint.sys for the IEEE-1284 device ID string (one retry).
