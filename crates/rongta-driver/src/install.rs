@@ -138,7 +138,7 @@ use crate::models::{
 use crate::queues::{check_queue_move, plan_usb_queue, unmatched_usb_queues, QueueInfo, QueuePlan};
 use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
-    check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload,
+    check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload, open_payload,
     open_dir_no_follow, path_wide, spooler_sids,
     program_files_dir, unique_suffix, FileUpdate,
 };
@@ -2113,10 +2113,11 @@ fn plan_drivers(
     let mut plugin = None;
     if options.include_ui_plugin {
         let read = (|| -> Result<DriverFile, String> {
-            let path = locate_payload(OEM_UI_DLL)?;
-            let file = open_existing(&path, FILE_GENERIC_READ)
-                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            let bytes = read_all(&file, &path)?;
+            // Windows loads this DLL into other programs, so it must pass the
+            // same owner and permission checks as the program files.
+            let payload = open_payload(&locate_payload(OEM_UI_DLL)?)?;
+            let path = &payload.path;
+            let bytes = read_all(&payload.file, path)?;
             check_pe_machine(&mut io::Cursor::new(&bytes), machine)
                 .map_err(|e| format!("{} cannot be installed: {e}", path.display()))?;
             DriverFile::new(OEM_UI_DLL, FileKind::Ours, bytes)

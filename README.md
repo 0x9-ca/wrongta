@@ -189,6 +189,8 @@ spooler's driver directory. The default driver uses a generated
 Microsoft signatures on `UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL` and
 `STDNAMES.GPD`. The hidden option `wrongta-tool install --ui-plugin` also
 registers the OEM UI plug-in `wrongta_ui.dll` and its generated INI file.
+The installer checks the owner and write permissions of that DLL and its
+folder in the same way as for the program files.
 
 ### When unsigned binaries do matter
 
