@@ -249,8 +249,7 @@ enum DriverAction {
 enum SettingsAction {
     /// Show every setting and its current value.
     List,
-    /// Send configuration commands to the selected printer without changing
-    /// the Windows queue settings.
+    /// Send the profile's mode settings to the selected printer.
     Apply,
     /// Store the settings for the selected port (or the default profile).
     Save,
@@ -271,8 +270,7 @@ enum SettingsAction {
         #[arg(long)]
         file: String,
     },
-    /// Save a setting and optionally send it with --apply, which can also
-    /// send a queue setting such as code_page once without saving it.
+    /// Save a profile setting or use --apply to send a queue mode once.
     Set {
         /// Setting id, e.g. "density" (see `settings list`).
         #[arg(value_name = "ID")]
@@ -281,7 +279,9 @@ enum SettingsAction {
         /// yes/no/1/0 for toggles, or an option label (case-insensitive) or
         /// number for choices.
         value: String,
-        /// Also send the settings to the printer.
+        /// Send the profile's mode settings. If the selected mode belongs
+        /// to the queue, send it too without saving it. Only modes with an
+        /// ESC/POS command support this option.
         #[arg(long)]
         apply: bool,
     },
@@ -740,14 +740,15 @@ fn set_one(
     id: &str,
     value: &str,
     apply: bool,
-    send: impl FnOnce(&mut App) -> Result<(), String>,
+    send: impl FnOnce(&mut App, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    use rongta_settings::{Apply, ConfigGroup};
+
     let parsed = rongta_settings::parse_value(id, value)?;
-    let queue = rongta_settings::in_queue(id);
-    // `--apply` sends the printer's mode settings only, so an action such as
-    // the cut or the buzzer can be changed only in the Windows queue.
-    if queue && (!apply || rongta_settings::is_action(id)) {
-        let scope = match rongta_settings::def(id).and_then(|d| d.queue_store()) {
+    let def = rongta_settings::def(id).ok_or_else(|| format!("unknown setting {id}"))?;
+    let queue = def.in_queue();
+    if queue && (!apply || def.action) {
+        let scope = match def.queue_store() {
             Some(rongta_settings::QueueStore::PrinterProperty) => " --all-users",
             _ => "",
         };
@@ -757,23 +758,58 @@ fn set_one(
              The command without --set lists the options."
         ));
     }
-    app.set_setting(id, parsed)?;
     if apply {
+        match def.apply {
+            Apply::Config => {
+                let group = ConfigGroup::ALL
+                    .into_iter()
+                    .find(|group| group.ids().contains(&id))
+                    .ok_or_else(|| format!("No configuration group is defined for {id}."))?;
+                return Err(format!(
+                    "The printer stores the whole {} group together. Check all its values \
+                     first, then use the GUI's Apply {} button.",
+                    group.label(),
+                    group.label()
+                ));
+            }
+            Apply::Unsupported => return Err(format!("The RP332 does not support {id}.")),
+            Apply::Stored => {
+                return Err(format!("The profile stores {id} without a printer command."));
+            }
+            Apply::Composite => {
+                return Err(format!("The mode settings contain no command for {id}."));
+            }
+            Apply::EscPos if def.action => {
+                return Err(format!("{id} triggers a physical action that --apply cannot send."));
+            }
+            Apply::EscPos => {}
+        }
         app.require_printer()?;
+    }
+    app.set_setting(id, parsed)?;
+    let mut data = Vec::new();
+    if apply {
+        let command = rongta_settings::escpos_command(id, app.settings.get_u32(id), &app.settings)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| format!("No printer command is available for this value of {id}."))?;
+        data = app.settings.to_escpos();
+        if queue {
+            data.extend_from_slice(&command);
+        }
     }
     if !queue {
         save_local(app)?;
     }
     println!("{}", app.setting_label(id));
     if apply {
-        send(app)?;
+        send(app, &data)?;
         if queue {
             println!(
-                "The tool sent {id} to the printer. The Windows queue keeps this setting, \
-                 so it was not saved."
+                "The tool sent the profile's mode settings and {id} to the printer. \
+                 The Windows queue stores {id}, so this command did not save it."
             );
         } else {
-            println!("applied the settings to the printer");
+            println!("The tool sent the profile's mode settings, including {id}, to the printer.");
         }
     }
     Ok(())
@@ -789,7 +825,7 @@ fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(), String> {
         SettingsAction::Apply => {
             let port = app.require_printer()?.port_name.clone();
             app.apply_settings(&mut backend)?;
-            println!("applied the settings to {port}");
+            println!("The tool sent the profile's mode settings to {port}.");
             Ok(())
         }
         SettingsAction::Save => persist(&mut app),
@@ -829,7 +865,9 @@ fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(), String> {
             setting: id,
             value,
             apply,
-        } => set_one(&mut app, id, value, *apply, |app| app.apply_settings(&mut backend)),
+        } => set_one(&mut app, id, value, *apply, |app, data| {
+            app.write(&mut backend, data)
+        }),
         SettingsAction::Reset => {
             app.reset_settings();
             println!("settings reset to defaults");
@@ -1449,36 +1487,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wrongta-tool-queue-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = App::new(&dir);
-        let err = set_one(&mut app, "code_page", "16", false, |_| unreachable!()).unwrap_err();
+        let err = set_one(&mut app, "code_page", "16", false, |_, _| unreachable!()).unwrap_err();
         assert!(err.contains("Windows queue"));
         assert!(err.contains("wrongta-tool queue-settings <queue> --set code_page=OPTION"));
         assert!(err.contains("without --set lists the options"));
         assert!(!app.default_profile_path().exists());
         for apply in [false, true] {
-            let err = set_one(&mut app, "code_page", "invalid", apply, |_| unreachable!()).unwrap_err();
+            let err = set_one(&mut app, "code_page", "invalid", apply, |_, _| unreachable!()).unwrap_err();
             assert_eq!(err, rongta_settings::parse_value("code_page", "invalid").unwrap_err());
         }
         assert_eq!(
-            set_one(&mut app, "code_page", "16", true, |_| unreachable!()).unwrap_err(),
+            set_one(&mut app, "code_page", "16", true, |_, _| unreachable!()).unwrap_err(),
             "no printer connected"
         );
         // Actions are never part of what --apply sends.
         for id in ["feed_mm", "cut_mode", "buzzer", "drawer_kick"] {
             assert!(rongta_settings::in_queue(id) && rongta_settings::is_action(id), "{id}");
-            let err = set_one(&mut app, id, "1", true, |_| unreachable!()).unwrap_err();
+            let err = set_one(&mut app, id, "1", true, |_, _| unreachable!()).unwrap_err();
             assert!(err.contains("Windows queue"), "{id}: {err}");
         }
         // The two printer properties belong to every user of the queue.
-        let err = set_one(&mut app, "panel_buttons", "on", false, |_| unreachable!()).unwrap_err();
+        let err = set_one(&mut app, "panel_buttons", "on", false, |_, _| unreachable!()).unwrap_err();
         assert!(err.contains("--set panel_buttons=OPTION --all-users"), "{err}");
         app.printers.push(UsbPrinter::new(
             "test".into(), "GD100000000000001".into(), 0x0fe6, 0x811e, None,
         ));
         app.selected = Some(0);
         let mut sent = false;
-        set_one(&mut app, "code_page", "16", true, |app| {
+        set_one(&mut app, "code_page", "16", true, |app, data| {
             sent = true;
-            assert!(app.settings.to_escpos().windows(3).any(|w| w == [0x1b, 0x74, 16]));
+            let mut expected = app.settings.to_escpos();
+            expected.extend_from_slice(&[0x1b, 0x74, 16]);
+            assert_eq!(data, expected);
             Ok(())
         }).unwrap();
         assert!(sent);
@@ -1490,9 +1530,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wrongta-tool-local-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = App::new(&dir);
-        assert!(set_one(&mut app, "density", "3", true, |_| unreachable!()).is_err());
+        for (id, value, reason) in [
+            ("density", "3", "does not support"),
+            ("auto_cut", "on", "without a printer command"),
+            ("paper_save_top", "on", "Apply paper save"),
+            ("network_dhcp", "on", "Apply Ethernet address"),
+            ("paper_width", "58", "no printer connected"),
+        ] {
+            let err = set_one(&mut app, id, value, true, |_, _| unreachable!()).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert!(!app.dirty);
+        }
         assert!(!app.default_profile_path().exists());
-        set_one(&mut app, "density", "3", false, |_| unreachable!()).unwrap();
+        set_one(&mut app, "density", "3", false, |_, _| unreachable!()).unwrap();
         let text = std::fs::read_to_string(app.default_profile_path()).unwrap();
         assert!(text.contains("density=3"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -673,11 +673,9 @@ impl App {
         self.write(backend, esc.as_bytes())
     }
 
-    /// Send the configured settings to the printer.
-    ///
-    /// Only configuration commands are sent. One-shot physical actions
-    /// (feed, cut, buzzer, cash drawer) are never part of this stream; see
-    /// [`PrinterSettings::action_escpos`].
+    /// Send the profile mode settings without resetting queue modes or
+    /// triggering physical actions. Configuration groups require a separate
+    /// call to [`App::apply_group`].
     pub fn apply_settings(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
         let data = self.settings.to_escpos();
         self.write(backend, &data)

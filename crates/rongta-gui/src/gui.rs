@@ -588,8 +588,12 @@ struct DeviceOutcome {
     status_query: bool,
     status: Option<StatusReport>,
     status_raw: Option<[Option<u8>; 4]>,
-    /// The settings sent by a successful `Apply`.
-    applied: Option<PrinterSettings>,
+    applied: Option<AppliedSettings>,
+}
+
+struct AppliedSettings {
+    settings: PrinterSettings,
+    description: String,
 }
 
 /// What a Windows installation task produced.
@@ -963,7 +967,10 @@ fn run_device_op(
             app.settings = settings.clone();
             let result = app.apply_settings(backend);
             if result.is_ok() {
-                applied = Some(settings);
+                applied = Some(AppliedSettings {
+                    settings,
+                    description: "the profile's mode settings".into(),
+                });
             }
             result
         }
@@ -971,7 +978,13 @@ fn run_device_op(
             app.settings = settings.clone();
             let result = app.apply_group(backend, group);
             if result.is_ok() {
-                applied = Some(settings);
+                use rongta_settings::ConfigGroup;
+                let description = match group {
+                    ConfigGroup::PaperSave => "the paper-saving settings".into(),
+                    ConfigGroup::PrintWidth => format!("the settings for {}", group.label()),
+                    _ => format!("the {} settings", group.label()),
+                };
+                applied = Some(AppliedSettings { settings, description });
             }
             result
         }
@@ -1376,11 +1389,19 @@ impl RongtaGui {
         }
         match outcome.result {
             Ok(()) => match outcome.applied {
-                Some(_) if current => self.report_success("Settings applied to the printer"),
-                Some(_) => {
+                Some(AppliedSettings { settings, description }) if current => {
+                    let qualifier = if settings != self.app.settings || !self.text_edits.is_empty() {
+                        " as they were when sending began"
+                    } else {
+                        ""
+                    };
+                    self.report_success(format!("The printer received {description}{qualifier}."));
+                }
+                Some(applied) => {
                     let message = format!(
-                        "Settings applied to {}",
-                        self.printer_name(&outcome.printer)
+                        "{} received {}.",
+                        self.printer_name(&outcome.printer),
+                        applied.description
                     );
                     self.app.log.push(LogEntry::info(message.clone()));
                     self.toast(message, true);
@@ -2223,8 +2244,9 @@ impl RongtaGui {
                 egui::Button::new("Send now (lasts until the next job)"),
             )
             .on_hover_text(
-                "Sends the settings shown here to the printer now. Every print job starts \
-                 with ESC @ and the Windows queue settings, so this lasts until the next job.",
+                "Sends the profile's mode settings, currently the paper width, to the printer now. \
+                 Every print job starts with ESC @ and the Windows queue settings, so this lasts \
+                 until the next job.",
             )
             .clicked()
         {
@@ -5588,9 +5610,65 @@ mod tests {
         assert!(gui.app.last_error.is_some());
         assert!(gui.toast.is_none());
         // A success: toast only.
-        gui.report_success("Settings applied to the printer");
+        gui.report_success("The printer received the profile's mode settings.");
         assert!(gui.toast.as_ref().is_some_and(|t| t.ok));
         assert_eq!(gui.app.last_error.as_deref(), Some("Send now failed: timeout"));
+    }
+
+    #[test]
+    fn apply_messages_identify_the_settings_and_the_receiving_printer() {
+        use rongta_settings::ConfigGroup;
+
+        let mut gui = demo_gui("apply_messages");
+        gui.select_printer(0);
+        gui.app.settings.set_text("network_mac", "02-00-00-00-00-01").unwrap();
+        let settings = gui.app.settings.clone();
+        let other = gui.printer_name(&gui.app.printers[1]);
+        let mut check = |op, index: usize, expected: &str| {
+            let printer = gui.app.printers[index].clone();
+            let outcome = run_device_op(BackendKind::Demo, printer, gui.app.timeout, op);
+            assert_eq!(outcome.result, Ok(()));
+            gui.finish_device_op("Apply", outcome);
+            assert_eq!(gui.toast.take().unwrap().message, expected);
+        };
+        for group in ConfigGroup::ALL {
+            let expected = match group {
+                ConfigGroup::BlackMark => "The printer received the black mark settings.",
+                ConfigGroup::PaperSave => "The printer received the paper-saving settings.",
+                ConfigGroup::PrintWidth => "The printer received the settings for print width mode.",
+                ConfigGroup::Ethernet => "The printer received the Ethernet address settings.",
+                ConfigGroup::EthernetMac => "The printer received the Ethernet MAC address settings.",
+                ConfigGroup::Alarms => "The printer received the sound and light alarm settings.",
+            };
+            check(DeviceOp::ApplyGroup(settings.clone(), group), 0, expected);
+        }
+        check(
+            DeviceOp::Apply(settings.clone()),
+            0,
+            "The printer received the profile's mode settings.",
+        );
+        check(
+            DeviceOp::Apply(settings.clone()),
+            1,
+            &format!("{other} received the profile's mode settings."),
+        );
+        check(
+            DeviceOp::ApplyGroup(settings.clone(), ConfigGroup::Ethernet),
+            1,
+            &format!("{other} received the Ethernet address settings."),
+        );
+        let mut changed = settings;
+        changed.set_text("network_mac", "02-00-00-00-00-02").unwrap();
+        check(
+            DeviceOp::ApplyGroup(changed.clone(), ConfigGroup::EthernetMac),
+            0,
+            "The printer received the Ethernet MAC address settings as they were when sending began.",
+        );
+        check(
+            DeviceOp::Apply(changed),
+            0,
+            "The printer received the profile's mode settings as they were when sending began.",
+        );
     }
 
     #[test]

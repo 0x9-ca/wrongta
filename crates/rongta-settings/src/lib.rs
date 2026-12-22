@@ -5,7 +5,7 @@
 //! crate describes those settings once, as data:
 //!
 //! * the GUI renders every setting from [`SETTING_DEFS`],
-//! * [`PrinterSettings::to_escpos`] turns them into printer commands,
+//! * [`PrinterSettings::to_escpos`] encodes the profile mode settings,
 //! * the Windows driver generator turns the same table into GPD features so
 //!   the settings also appear in the normal Windows printer property sheets,
 //! * [`PrinterSettings::to_ini`] persists them on disk.
@@ -138,9 +138,9 @@ pub enum Gpd {
 /// How a setting reaches the printer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Apply {
-    /// Has an ESC/POS encoding. Mode settings are sent by
-    /// [`PrinterSettings::to_escpos`]; one-shot physical actions
-    /// ([`SettingDef::action`]) only by [`PrinterSettings::action_escpos`].
+    /// The setting has an ESC/POS command. [`PrinterSettings::to_escpos`]
+    /// includes only profile modes. [`PrinterSettings::action_escpos`]
+    /// encodes one-shot actions separately.
     EscPos,
     /// Part of a command that needs more than one setting (handled together).
     Composite,
@@ -1646,17 +1646,13 @@ impl PrinterSettings {
 
     // -- ESC/POS --------------------------------------------------------
 
-    /// Build the command stream that applies the printer *mode* settings.
-    ///
-    /// One-shot actions (feed, cut, buzzer, drawer kick) are never part of
-    /// this stream, so applying settings does not move paper or open the
-    /// drawer; use [`PrinterSettings::action_escpos`] for those.
+    /// Encode the profile mode settings in table order. Queue settings and
+    /// one-shot actions are excluded. Initializing with `ESC @` would reset
+    /// modes that the Windows queue controls.
     pub fn to_escpos(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        // Start from a known state; the table order is intentional.
-        out.extend_from_slice(&[rongta_escpos::ESC, b'@']);
         for def in SETTING_DEFS {
-            if def.apply != Apply::EscPos || def.action {
+            if def.apply != Apply::EscPos || def.action || def.in_queue() {
                 continue;
             }
             let Some(value) = self.get(def.id).and_then(SettingValue::as_u32) else {
@@ -2452,14 +2448,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_stream_contains_paper_width_and_no_density() {
+    fn apply_stream_contains_only_profile_modes() {
         let mut settings = PrinterSettings::default();
         settings.set_u32("paper_width", 58).unwrap();
         settings.set_u32("density", 4).unwrap();
-        let bytes = settings.to_escpos();
-        assert_eq!(&bytes[..2], &[rongta_escpos::ESC, b'@']);
-        assert!(bytes.windows(4).any(|w| w == [0x1D, 0x57, 0x80, 0x01]));
-        assert!(!bytes.windows(3).any(|w| w == [0x1D, 0x28, 0x4B]));
+        settings.set_u32("code_page", 16).unwrap();
+        assert_eq!(settings.to_escpos(), [0x1D, 0x57, 0x80, 0x01]);
     }
 
     #[test]
