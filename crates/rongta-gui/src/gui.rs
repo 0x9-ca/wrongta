@@ -611,6 +611,15 @@ struct WindowsOutcome {
     monitor: Option<Result<bool, String>>,
     /// Refresh the queue list after installation or removal.
     registry_changed: bool,
+    removal_finished: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum RemovalRefresh {
+    Idle,
+    // An enumeration started before removal may still report the old queues.
+    WaitingForEarlierRefresh,
+    CheckingQueues,
 }
 
 enum JobOutput {
@@ -652,6 +661,8 @@ impl QueueView {
 /// The tab has no separate queue selector.
 #[derive(Default)]
 struct QueuePanel {
+    /// Remember the port while the printer with unsaved queue edits is disconnected.
+    missing_port: Option<String>,
     /// The selected printer's queue (`None`: not read yet, `Ok(None)`: the
     /// printer has no Windows print queue, or no printer is selected).
     queue: Option<Result<Option<String>, String>>,
@@ -709,8 +720,8 @@ struct QueueOutcome {
     view: Option<Result<QueueView, String>>,
     /// Text for the toast and the log, and whether it is a success.
     message: Option<(String, bool)>,
-    /// Forget the pending changes (false after a failed write).
-    clear_edits: bool,
+    /// Only matching options from a successful write can be cleared.
+    written: Vec<(&'static str, String)>,
 }
 
 fn read_queue_view(queue: &str) -> Result<QueueView, String> {
@@ -1067,6 +1078,7 @@ pub struct RongtaGui {
     #[cfg_attr(not(windows), allow(dead_code))]
     monitor_state: Option<Result<bool, String>>,
     queue_panel: QueuePanel,
+    removal_refresh: RemovalRefresh,
     /// The Rongta print queues as Windows listed them at the last refresh
     /// (current names and ports). The printer list names each printer by
     /// these, so a queue renamed in Windows shows its new name after
@@ -1198,6 +1210,7 @@ impl RongtaGui {
             loaded_port: None,
             monitor_state: None,
             queue_panel: QueuePanel::default(),
+            removal_refresh: RemovalRefresh::Idle,
             windows_queues: Ok(Vec::new()),
             settings_layout: None,
             save_buttons: Vec::new(),
@@ -1258,6 +1271,16 @@ impl RongtaGui {
 
     /// Start `op` on the selected printer.
     fn start_device_op(&mut self, label: &str, op: DeviceOp) {
+        let invalid = match &op {
+            DeviceOp::Apply(_) => !self.text_edits.is_empty(),
+            DeviceOp::ApplyGroup(_, group) => !self.group_valid(*group),
+            _ => false,
+        };
+        if invalid {
+            self.pending_group = None;
+            self.report_error("Correct the fields with errors before sending settings.");
+            return;
+        }
         let printer = match self.app.require_printer() {
             Ok(p) => p.clone(),
             Err(e) => {
@@ -1301,6 +1324,12 @@ impl RongtaGui {
                 Ok(output) => self.finish_job(&done.label, output),
                 Err(panic) => self.report_error(format!("{} failed: {panic}", done.label)),
             }
+            if done.key == JobKey::Enumerate
+                && self.removal_refresh == RemovalRefresh::WaitingForEarlierRefresh
+            {
+                self.removal_refresh = RemovalRefresh::CheckingQueues;
+                self.refresh();
+            }
         }
     }
 
@@ -1311,6 +1340,16 @@ impl RongtaGui {
                     self.app
                         .log
                         .push(LogEntry::error(format!("Cannot read the Windows print queues: {e}")));
+                }
+                if let (RemovalRefresh::CheckingQueues, Ok(list)) = (&self.removal_refresh, &queues) {
+                    self.removal_refresh = RemovalRefresh::Idle;
+                    let deleted = matches!(
+                        &self.queue_panel.queue,
+                        Some(Ok(Some(shown))) if !list.iter().any(|q| q.name.eq_ignore_ascii_case(shown))
+                    );
+                    if deleted {
+                        self.queue_panel = QueuePanel::default();
+                    }
                 }
                 self.windows_queues = queues;
                 match printers {
@@ -1326,17 +1365,36 @@ impl RongtaGui {
 
     /// Take a fresh printer list.
     fn printers_read(&mut self, label: &str, printers: Vec<UsbPrinter>) {
+        let armed_printer = self.pending_group.and_then(|_| self.app.selected_printer().cloned());
+        let queue_edits = !self.queue_panel.edits.is_empty();
+        let profile_edits = self.app.has_unsaved_changes();
+        // App::refresh selects a lone printer when there is no selection and
+        // no pending work. Include queue edits in that decision for this call.
+        if queue_edits {
+            self.app.dirty = true;
+        }
         let result = self.app.refresh(&mut EnumeratedBackend(printers));
+        self.app.dirty = profile_edits;
         if let Err(e) = result {
             self.report_error(format!("{label} failed: {e}"));
         }
-        // The list marks the printer whose settings are shown: with
-        // several printers and none chosen yet, that is the first.
+        // Only the original port can recover a disconnected printer's queue edits.
         if self.app.selected.is_none() {
+            let returning = self.queue_panel.missing_port.as_ref().and_then(|port| {
+                self.app.printers.iter().position(|p| &p.port_name == port)
+            });
             let count = self.app.printers.len();
-            if let Some(index) = printer_to_show(count, None, self.app.has_unsaved_changes()) {
-                self.app.select(index);
+            if let Some(index) = printer_to_show(count, returning, profile_edits || queue_edits) {
+                if profile_edits {
+                    // The returning printer still has its edited profile in memory.
+                    self.app.selected = Some(index);
+                } else {
+                    self.app.select(index);
+                }
             }
+        }
+        if armed_printer.is_some_and(|printer| !self.is_selected(&printer)) {
+            self.pending_group = None;
         }
         self.selection_changed();
         // The Windows queue settings tab shows the selected printer's queue
@@ -1419,8 +1477,12 @@ impl RongtaGui {
         if let Some(state) = outcome.monitor {
             self.monitor_state = Some(state);
         }
-        if outcome.registry_changed {
-            // Queues were created or removed: list them as Windows has them.
+        if outcome.removal_finished && self.jobs.is_running(&JobKey::Enumerate) {
+            self.removal_refresh = RemovalRefresh::WaitingForEarlierRefresh;
+        } else if outcome.registry_changed {
+            if outcome.removal_finished {
+                self.removal_refresh = RemovalRefresh::CheckingQueues;
+            }
             self.refresh();
         }
         if !outcome.ok {
@@ -1464,10 +1526,37 @@ impl RongtaGui {
         if port == self.loaded_port {
             return;
         }
-        self.text_edits.clear();
+        self.clear_setting_edits();
+        if port.is_none() && !self.queue_panel.edits.is_empty() {
+            self.queue_panel.missing_port = self.loaded_port.take();
+            return;
+        }
+        if port.is_none() || self.queue_panel.missing_port.take() != port {
+            self.queue_panel = QueuePanel::default();
+        }
         self.loaded_port = port;
-        self.queue_panel = QueuePanel::default();
         self.report_load_warnings();
+    }
+
+    fn clear_setting_edits(&mut self) {
+        self.pending_group = None;
+        self.text_edits.clear();
+    }
+
+    fn reset_settings(&mut self) {
+        self.app.reset_settings();
+        self.clear_setting_edits();
+    }
+
+    fn edit_setting(&mut self, id: &'static str, value: SettingValue) -> Result<(), String> {
+        if self.pending_group.is_some_and(|group| group.ids().contains(&id)) {
+            self.pending_group = None;
+        }
+        self.app.set_setting(id, value)
+    }
+
+    fn group_valid(&self, group: rongta_settings::ConfigGroup) -> bool {
+        group.ids().iter().all(|id| !self.text_edits.contains_key(*id))
     }
 
     /// Reload the stored settings of the selected printer.
@@ -1487,7 +1576,7 @@ impl RongtaGui {
         };
         self.app.settings = settings;
         self.app.dirty = false;
-        self.text_edits.clear();
+        self.clear_setting_edits();
         self.loaded_port = Some(port.clone());
         if self.app.load_warnings.is_empty() {
             self.toast(format!("Loaded the {source} for {port}"), true);
@@ -1513,6 +1602,10 @@ impl RongtaGui {
     /// Save the settings of the selected printer (this program's INI only).
     /// Returns false when nothing was saved.
     fn save_settings(&mut self) -> bool {
+        if !self.text_edits.is_empty() {
+            self.report_error("Correct the highlighted fields before saving.");
+            return false;
+        }
         if let Err(e) = self.app.require_printer().map(|_| ()) {
             self.report_error(e);
             return false;
@@ -1866,7 +1959,11 @@ impl RongtaGui {
             ui.add_space(8.0);
             ui.horizontal(|ui| match &confirm {
                 Confirm::SwitchPrinter(..) => {
-                    if !queue_edits && ui.button("Save, then switch").clicked() {
+                    if !queue_edits
+                        && ui
+                            .add_enabled(self.text_edits.is_empty(), egui::Button::new("Save, then switch"))
+                            .clicked()
+                    {
                         choice = Some(1);
                     }
                     if ui.button("Discard changes").clicked() {
@@ -2240,7 +2337,7 @@ impl RongtaGui {
         let has_printer = self.app.selected_printer().is_some();
         if ui
             .add_enabled(
-                self.device_ready(),
+                self.device_ready() && self.text_edits.is_empty(),
                 egui::Button::new("Send now (lasts until the next job)"),
             )
             .on_hover_text(
@@ -2261,8 +2358,7 @@ impl RongtaGui {
             self.reload_settings();
         }
         if ui.button("Defaults").clicked() {
-            self.app.reset_settings();
-            self.text_edits.clear();
+            self.reset_settings();
         }
         if self.app.has_unsaved_changes() {
             ui.label(RichText::new("modified").color(WARNING));
@@ -2272,7 +2368,7 @@ impl RongtaGui {
         }
         if self.save_button(
             ui,
-            has_printer,
+            has_printer && self.text_edits.is_empty(),
             "Save",
             "Save these settings for the selected printer",
         ) {
@@ -2286,11 +2382,14 @@ impl RongtaGui {
         ui.text_edit_singleline(&mut self.ini_path);
         ui.checkbox(&mut self.export_secrets, "Export secrets")
             .on_hover_text("Include the Wi-Fi key in the exported file (stored in plain text)");
-        if ui.button("Export").clicked() {
+        if ui.add_enabled(self.text_edits.is_empty(), egui::Button::new("Export")).clicked() {
             self.export_ini();
         }
         if ui.button("Import").clicked() {
             self.import_ini();
+        }
+        if !self.text_edits.is_empty() {
+            ui.colored_label(ERROR, "Correct the fields with errors before sending or saving.");
         }
     }
 
@@ -2382,6 +2481,10 @@ impl RongtaGui {
             if !here {
                 continue;
             }
+            let valid = self.group_valid(group);
+            if !valid && self.pending_group == Some(group) {
+                self.pending_group = None;
+            }
             ui.separator();
             // Each Rongta Apply section starts collapsed to a one-line header
             // with an arrow so the bar stays close to the settings on short
@@ -2411,6 +2514,11 @@ impl RongtaGui {
                         .weak(),
                     );
                     warning_ui(ui, "Warning", group.warning());
+                    if !valid {
+                        error_ui(ui, "Correct the field with the error first.");
+                        ui.add_enabled(false, egui::Button::new(format!("Apply {}", group.label())));
+                        return;
+                    }
                     match self.app.settings.group_frames(group) {
                         Err(e) => {
                             error_ui(ui, &e.to_string());
@@ -2461,6 +2569,10 @@ impl RongtaGui {
     }
 
     fn export_ini(&mut self) {
+        if !self.text_edits.is_empty() {
+            self.report_error("Correct the highlighted fields before exporting.");
+            return;
+        }
         let path = self.ini_path.clone();
         let text = if self.export_secrets {
             self.app.settings.to_ini()
@@ -2482,7 +2594,7 @@ impl RongtaGui {
             Ok((settings, notes)) => {
                 self.app.settings = settings;
                 self.app.dirty = true;
-                self.text_edits.clear();
+                self.clear_setting_edits();
                 let count = notes.len();
                 for note in notes {
                     self.app.log.push(LogEntry::info(note));
@@ -2581,10 +2693,7 @@ impl RongtaGui {
                             .desired_width(280.0),
                     );
                     if response.changed() {
-                        match self
-                            .app
-                            .set_setting(def.id, SettingValue::Text(text.clone()))
-                        {
+                        match self.edit_setting(def.id, SettingValue::Text(text.clone())) {
                             Ok(()) => {
                                 self.text_edits.remove(def.id);
                             }
@@ -2610,7 +2719,7 @@ impl RongtaGui {
             }
         }
         if let Some(value) = changed {
-            if let Err(e) = self.app.set_setting(def.id, value) {
+            if let Err(e) = self.edit_setting(def.id, value) {
                 self.report_error(format!("{}: {e}", def.label));
             }
         }
@@ -2621,18 +2730,18 @@ impl RongtaGui {
     /// Read the queue of the printer selected on the left (by its USB
     /// port, from a fresh list of the Rongta queues) and its settings.
     fn queue_refresh(&mut self) {
+        let Some(printer) = self.app.selected_printer().cloned() else {
+            if self.queue_panel.edits.is_empty() {
+                self.queue_panel.queue = Some(Ok(None));
+                self.queue_panel.view = None;
+                self.queue_panel.others.clear();
+            }
+            return;
+        };
         if self.demo {
             self.queue_panel.queue = Some(Err("Demo mode: no Windows print queues.".into()));
             return;
         }
-        let Some(printer) = self.app.selected_printer().cloned() else {
-            // Nothing selected: no queue to show (the tab says so).
-            self.queue_panel.queue = Some(Ok(None));
-            self.queue_panel.others.clear();
-            self.queue_panel.view = None;
-            self.queue_panel.edits.clear();
-            return;
-        };
         let result = self
             .jobs
             .start(JobKey::Queue, "Reading the queue settings", move || {
@@ -2657,7 +2766,7 @@ impl RongtaGui {
                     saved: None,
                     view,
                     message: None,
-                    clear_edits: true,
+                    written: Vec::new(),
                 })
             });
         if let Err(e) = result {
@@ -2725,7 +2834,7 @@ impl RongtaGui {
                     saved: Some(queue),
                     view: Some(view),
                     message: Some(message),
-                    clear_edits: written.is_ok(),
+                    written: if written.is_ok() { edits } else { Vec::new() },
                 })
             });
         if let Err(e) = result {
@@ -2737,21 +2846,21 @@ impl RongtaGui {
         if let Some(queues) = outcome.queues {
             self.windows_queues = Ok(queues);
         }
-        // A job for a printer that is no longer the one selected (the
-        // selection changed while it ran): the tab shows only the selected
-        // printer's queue, so only the message of a save is kept.
-        let selected_port = self.app.selected_printer().map(|p| p.port_name.clone());
-        let shown = match &self.queue_panel.queue {
-            Some(Ok(Some(name))) => Some(name.clone()),
-            _ => None,
-        };
-        let current = selected_port.as_deref() == Some(outcome.port.as_str())
-            && match &outcome.saved {
-                // A save: only while the panel still shows the queue saved.
-                Some(saved) => shown.as_deref() == Some(saved.as_str()),
-                None => true,
-            };
-        if !current {
+        let selected = self.app.selected_printer().is_some_and(|p| p.port_name == outcome.port);
+        let same_queue = matches!(
+            (&outcome.saved, &self.queue_panel.queue),
+            (Some(saved), Some(Ok(Some(shown)))) if saved == shown
+        );
+        let disconnected = self.queue_panel.missing_port.as_ref() == Some(&outcome.port);
+        if same_queue && (selected || disconnected) {
+            self.queue_panel.edits.retain(|edit| !outcome.written.contains(edit));
+        }
+        if !selected || (outcome.saved.is_some() && !same_queue) {
+            if disconnected && same_queue {
+                if let Some(view) = outcome.view {
+                    self.queue_panel.view = Some(view);
+                }
+            }
             if let Some((message, ok)) = outcome.message {
                 if ok {
                     self.report_success(message);
@@ -2770,9 +2879,6 @@ impl RongtaGui {
         }
         if let Some(view) = outcome.view {
             self.queue_panel.view = Some(view);
-        }
-        if outcome.clear_edits {
-            self.queue_panel.edits.clear();
         }
         if let Some((message, ok)) = outcome.message {
             // Shown once, in the status line under the tab's buttons (it
@@ -2942,14 +3048,16 @@ impl RongtaGui {
                         .unwrap_or_default();
                     let mut value = shown.clone();
                     ui.label(feature.label.as_str()).on_hover_text(feature.id);
-                    egui::ComboBox::from_id_salt(("queue_ticket", feature.id))
-                        .selected_text(feature.option_label(&value))
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            for o in &feature.options {
-                                ui.selectable_value(&mut value, o.name.clone(), o.label.as_str());
-                            }
-                        });
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt(("queue_ticket", feature.id))
+                            .selected_text(feature.option_label(&value))
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for o in &feature.options {
+                                    ui.selectable_value(&mut value, o.name.clone(), o.label.as_str());
+                                }
+                            });
+                    });
                     if value != shown {
                         self.queue_panel.set_edit(feature.id, value, current.as_deref());
                     }
@@ -2986,7 +3094,7 @@ impl RongtaGui {
                                 .unwrap_or_else(|| current.clone());
                             let mut value = shown.clone();
                             ui.label(def.label).on_hover_text(def.id);
-                            ui.add_enabled_ui(every_user, |ui| {
+                            ui.add_enabled_ui(every_user && !busy, |ui| {
                                 egui::ComboBox::from_id_salt(("queue_prop", def.id))
                                     .selected_text(rongta_app::printer_props::value_label(&value))
                                     .show_ui(ui, |ui| {
@@ -3575,25 +3683,34 @@ impl RongtaGui {
     #[cfg(windows)]
     fn remove_queues(&mut self) {
         self.start_windows_task("Removing queues", || {
-            match rongta_driver::install::remove_all_queues() {
-                Ok(removed) => WindowsOutcome {
-                    output: Some(if removed.is_empty() {
-                        "no Rongta queues".into()
-                    } else {
-                        format!("removed:\n{}", removed.join("\n"))
-                    }),
-                    message: format!("Removed {} queue(s)", removed.len()),
-                    ok: true,
-                    ..Default::default()
-                },
-                // The error lists what was removed and what failed.
-                Err(e) => WindowsOutcome {
-                    output: Some(e.clone()),
-                    message: format!("Removing queues failed: {e}"),
-                    ..Default::default()
-                },
-            }
+            Self::removal_outcome(rongta_driver::install::remove_all_queues())
         });
+    }
+
+    // A failed removal can still change the list because some queues may be gone.
+    #[cfg(any(windows, test))]
+    fn removal_outcome(result: Result<Vec<String>, String>) -> WindowsOutcome {
+        match result {
+            Ok(removed) => WindowsOutcome {
+                output: Some(if removed.is_empty() {
+                    "no Rongta queues".into()
+                } else {
+                    format!("removed:\n{}", removed.join("\n"))
+                }),
+                message: format!("Removed {} queue(s)", removed.len()),
+                ok: true,
+                registry_changed: true,
+                removal_finished: true,
+                ..Default::default()
+            },
+            Err(e) => WindowsOutcome {
+                output: Some(e.clone()),
+                message: format!("Removing queues failed: {e}"),
+                registry_changed: true,
+                removal_finished: true,
+                ..Default::default()
+            },
+        }
     }
 
     #[cfg(not(windows))]
@@ -4252,7 +4369,7 @@ mod tests {
             saved: None,
             view,
             message: None,
-            clear_edits: true,
+            written: Vec::new(),
         }
     }
 
@@ -4352,6 +4469,152 @@ mod tests {
         // Still no queue, and the printer stays selected.
         assert_eq!(gui.queue_panel.queue, Some(Ok(None)));
         assert_eq!(gui.app.selected, Some(2));
+    }
+
+    #[test]
+    fn queue_jobs_preserve_edits_made_after_they_started() {
+        let mut gui = demo_gui("queuejobs");
+        let printer = on_usb_ports(&mut gui).remove(0);
+        let queues = [rongta_queue("Q", "USB001")];
+        let read = queue_read(&printer, &queues);
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        gui.finish_queue_job(read);
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+
+        gui.queue_panel.set_edit("drawer_kick", "V1".into(), Some("V0"));
+        let mut save = queue_read(&printer, &queues);
+        save.queue = None;
+        save.saved = Some(queues[0].name.clone());
+        save.written = gui.queue_panel.edits.clone();
+        gui.queue_panel.set_edit("buzzer", "V0".into(), Some("V2"));
+        gui.queue_panel.set_edit("panel_buttons", "V0".into(), Some("V1"));
+        gui.finish_queue_job(save);
+        assert_eq!(gui.queue_panel.edit("drawer_kick"), None);
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V0"));
+        assert_eq!(gui.queue_panel.edit("panel_buttons"), Some("V0"));
+    }
+
+    #[test]
+    fn a_save_completed_during_disconnection_clears_only_matching_edits() {
+        let mut gui = demo_gui("disconnected_save");
+        let printers = on_usb_ports(&mut gui);
+        let queues = [rongta_queue("Q", "USB001")];
+        gui.printers_read("Refresh", printers.clone());
+        gui.finish_queue_job(queue_read(&printers[0], &queues));
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        gui.queue_panel.set_edit("drawer_kick", "V1".into(), Some("V0"));
+        let mut save = queue_read(&printers[0], &queues);
+        save.queue = None;
+        save.queues = None;
+        save.saved = Some(queues[0].name.clone());
+        let saved_view = save.view.as_mut().unwrap().as_mut().unwrap();
+        saved_view.default = Ok(settings("V1", 8));
+        saved_view.props.as_mut().unwrap().values[0] = ("drawer_kick", "V1".into());
+        save.written = gui.queue_panel.edits.clone();
+        gui.queue_panel.set_edit("buzzer", "V0".into(), Some("V2"));
+        gui.queue_panel.set_edit("panel_buttons", "V1".into(), Some("V0"));
+        gui.printers_read("Refresh", Vec::new());
+        assert_eq!(gui.queue_panel.missing_port.as_ref(), Some(&save.port));
+        gui.finish_queue_job(save);
+        gui.printers_read("Refresh", printers);
+        assert_eq!(gui.app.selected, Some(0));
+        let view = gui.queue_panel.view.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(view.ticket_for(true).unwrap().selected("buzzer"), Some("V1"));
+        assert_eq!(view.props.as_ref().unwrap().value("drawer_kick"), Some("V1"));
+        assert_eq!(gui.queue_panel.edit("drawer_kick"), None);
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V0"));
+        assert_eq!(gui.queue_panel.edit("panel_buttons"), Some("V1"));
+    }
+
+    #[test]
+    fn removal_clears_edits_only_when_a_fresh_list_confirms_deletion() {
+        let mut gui = demo_gui("removal_edits");
+        let printers = on_usb_ports(&mut gui);
+        let queues = vec![rongta_queue("Q", "USB001")];
+        gui.printers_read("Refresh", printers.clone());
+        gui.finish_queue_job(queue_read(&printers[0], &queues));
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+
+        // Supply the Windows results in place of the demo backend's empty list.
+        for list in [Err("Access denied.".into()), Ok(queues.clone())] {
+            gui.finish_windows_task(RongtaGui::removal_outcome(Err("Access denied.".into())));
+            let done = gui.jobs.rx.try_recv().unwrap();
+            gui.jobs.running.remove(&done.key);
+            gui.finish_job("Refresh", JobOutput::Enumerated(Ok(Vec::new()), list));
+            assert_eq!(gui.queue_panel.queue, Some(Ok(Some(queues[0].name.clone()))));
+            assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+        }
+
+        gui.finish_windows_task(RongtaGui::removal_outcome(Ok(vec![queues[0].name.clone()])));
+        gui.poll_jobs();
+        assert!(gui.queue_panel.queue.is_none());
+        assert!(gui.queue_panel.view.is_none());
+        assert!(gui.queue_panel.edits.is_empty());
+    }
+
+    #[test]
+    fn queue_removal_refreshes_the_list_even_after_an_error() {
+        let mut gui = demo_gui("removal");
+        for result in [Ok(Vec::new()), Err("Access denied.".to_string())] {
+            gui.windows_queues = Ok(vec![rongta_queue("Q", "USB001")]);
+            gui.finish_windows_task(RongtaGui::removal_outcome(result));
+            assert!(gui.jobs.is_running(&JobKey::Enumerate));
+            gui.poll_jobs();
+            assert_eq!(gui.windows_queues, Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn first_refresh_keeps_queue_edits_when_only_another_printer_remains() {
+        let mut gui = demo_gui("single_remaining");
+        let printers = on_usb_ports(&mut gui);
+        gui.printers_read("Refresh", printers.clone());
+        assert_eq!(gui.app.selected, Some(0));
+        assert!(!gui.app.has_unsaved_changes());
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        gui.printers_read("Refresh", vec![printers[1].clone()]);
+        assert_eq!(gui.app.selected, None);
+        assert!(!gui.app.has_unsaved_changes());
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+    }
+
+    #[test]
+    fn queue_refresh_clears_stale_data_without_a_selection() {
+        let mut gui = demo_gui("no_selection");
+        gui.app.selected = None;
+        gui.queue_panel.view = Some(Err(String::new()));
+        gui.queue_panel.others.push(String::new());
+        gui.queue_refresh();
+        assert_eq!(gui.queue_panel.queue, Some(Ok(None)));
+        assert!(gui.queue_panel.view.is_none());
+        assert!(gui.queue_panel.others.is_empty());
+    }
+
+    #[test]
+    fn queue_edits_follow_a_disconnected_printer_across_refreshes() {
+        let mut gui = demo_gui("reconnect");
+        let printers = on_usb_ports(&mut gui);
+        let queues = [rongta_queue("Q", "USB001")];
+        gui.printers_read("Refresh", printers.clone());
+        gui.finish_queue_job(queue_read(&printers[0], &queues));
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        for remaining in [printers[1..].to_vec(), vec![printers[1].clone()], Vec::new()] {
+            gui.printers_read("Refresh", remaining);
+            assert_eq!(gui.app.selected, None);
+            gui.queue_refresh();
+            gui.queue_save();
+            assert!(gui.jobs.is_idle());
+            assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+            if !gui.app.printers.is_empty() {
+                gui.request_select(0);
+                assert!(matches!(gui.confirm.take(), Some(Confirm::SwitchPrinter(..))));
+                assert_eq!(gui.app.selected, None);
+            }
+        }
+        gui.printers_read("Refresh", vec![printers[1].clone(), printers[0].clone()]);
+        assert_eq!(gui.app.selected, Some(1));
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+        assert!(matches!(gui.queue_panel.view, Some(Ok(_))));
     }
 
     #[test]
@@ -5399,7 +5662,9 @@ mod tests {
         std::fs::write(&path, "[base]\ndensity=3\nfont=1\n[paper]\nline_spacing=30\n").unwrap();
         gui.ini_path = path.display().to_string();
         let start = gui.app.log.len();
+        gui.pending_group = Some(rongta_settings::ConfigGroup::Ethernet);
         gui.import_ini();
+        assert_eq!(gui.pending_group, None);
         assert_eq!(gui.app.settings.get_u32("density"), 3);
         assert!(gui.app.dirty);
         let entries = &gui.app.log[start..];
@@ -5511,7 +5776,7 @@ mod tests {
             saved: None,
             view: None,
             message: None,
-            clear_edits: false,
+            written: Vec::new(),
         });
         assert_eq!(gui.queues_of(&gui.app.printers[0]), ["New"]);
     }
@@ -5710,6 +5975,69 @@ mod tests {
         // Re-selecting the same printer keeps them too.
         gui.request_select(0);
         assert!(gui.app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn confirmation_expires_when_the_printer_or_group_values_change() {
+        use rongta_settings::ConfigGroup;
+
+        let mut gui = demo_gui("confirmation");
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        gui.select_printer(1);
+        assert_eq!(gui.pending_group, None);
+
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        gui.reload_settings();
+        assert_eq!(gui.pending_group, None);
+
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        gui.reset_settings();
+        assert_eq!(gui.pending_group, None);
+
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        let dhcp = gui.app.settings.get_bool("network_dhcp");
+        gui.edit_setting("network_dhcp", SettingValue::Bool(!dhcp)).unwrap();
+        assert_eq!(gui.pending_group, None);
+
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        gui.edit_setting("network_ip", SettingValue::Text("192.0.2.1".into())).unwrap();
+        assert_eq!(gui.pending_group, None);
+    }
+
+    #[test]
+    fn invalid_text_prevents_export_from_overwriting_a_file() {
+        let mut gui = demo_gui("invalid_export");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        let path = gui.app.settings_dir.join("export.ini");
+        std::fs::write(&path, "preserved").unwrap();
+        gui.ini_path = path.to_str().unwrap().to_owned();
+        gui.text_edits.insert("network_ip", ("192.0.".into(), "Invalid address.".into()));
+        gui.export_ini();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserved");
+        assert_eq!(gui.app.last_error.as_deref(), Some("Correct the highlighted fields before exporting."));
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_text_blocks_its_group_and_whole_profile_operations() {
+        use rongta_settings::ConfigGroup;
+
+        let mut gui = demo_gui("invalidgroup");
+        gui.tab = Tab::Settings;
+        gui.settings_section = Section::Communication;
+        gui.settings_part = Part::Network;
+        gui.pending_group = Some(ConfigGroup::Ethernet);
+        let text = "192.0.".to_string();
+        let error = gui.app.set_setting("network_ip", SettingValue::Text(text.clone())).unwrap_err();
+        gui.text_edits.insert("network_ip", (text, error));
+        draw_once(&mut gui, &egui::Context::default(), sized(1180.0, 760.0));
+        assert_eq!(gui.pending_group, None);
+        assert!(!gui.group_valid(ConfigGroup::Ethernet));
+        assert!(gui.group_valid(ConfigGroup::EthernetMac));
+        assert!(!gui.save_settings());
+        gui.start_device_op("Apply settings", DeviceOp::Apply(gui.app.settings.clone()));
+        assert!(gui.jobs.is_idle());
+        assert!(gui.app.last_error.is_some());
     }
 
     #[test]
