@@ -3,6 +3,11 @@
 //! The GUI uses this to change the queue settings for every user through
 //! `wrongta-tool queue-settings ... --all-users`, which needs the Manage
 //! Printers right. The installation must pass the same checks as the GUI.
+//!
+//! The command that Windows runs for the `runas` verb comes from the file
+//! type settings, which every program of the user can change for that user.
+//! An elevated GUI therefore starts the checked file directly, and otherwise
+//! the machine's own `exefile` entry is passed to Windows.
 
 use std::time::Duration;
 
@@ -51,7 +56,7 @@ pub fn command_line(args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-pub use win::run_elevated;
+pub use win::{is_elevated, run_elevated, shares_profile_with_unelevated};
 
 /// Elevation needs Windows.
 #[cfg(not(windows))]
@@ -63,13 +68,26 @@ pub fn run_elevated(_args: &[&str]) -> Result<(u32, String), String> {
 mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::ptr::null_mut;
+    use std::process::{Command, Stdio};
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeFull,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW,
     };
 
     use super::{command_line, WAIT};
@@ -95,6 +113,7 @@ mod win {
         process: *mut c_void,
     }
 
+    const SEE_MASK_CLASSKEY: u32 = 0x3;
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
     const SEE_MASK_NOASYNC: u32 = 0x100;
     const SW_HIDE: i32 = 0;
@@ -153,14 +172,112 @@ mod win {
         .ok_or_else(|| "shell32 or kernel32 is not available".to_string())
     }
 
+    /// One 32-bit value about the token of this process.
+    fn token_value(class: TOKEN_INFORMATION_CLASS) -> Result<i32, String> {
+        let failed = || {
+            format!(
+                "cannot tell whether this program runs as administrator ({})",
+                std::io::Error::last_os_error()
+            )
+        };
+        let mut token: HANDLE = null_mut();
+        // SAFETY: pseudo handle of this process and a valid out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(failed());
+        }
+        let mut value = 0i32;
+        let mut size = 0u32;
+        // SAFETY: both classes used here return one 32-bit value.
+        let ok = unsafe {
+            GetTokenInformation(token, class, (&mut value as *mut i32).cast(), 4, &mut size)
+        };
+        let result = if ok == 0 { Err(failed()) } else { Ok(value) };
+        // SAFETY: opened above, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
+        result
+    }
+
+    /// True when this process already has administrator rights.
+    pub fn is_elevated() -> Result<bool, String> {
+        token_value(TokenElevation).map(|value| value != 0)
+    }
+
+    /// True when this process has administrator rights while other programs
+    /// of the same user run without them and can change the same profile.
+    /// Without a split token (UAC off) they all have the same rights.
+    pub fn shares_profile_with_unelevated() -> Result<bool, String> {
+        token_value(TokenElevationType).map(|value| value == TokenElevationTypeFull)
+    }
+
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: opened by `machine_exe_class`, closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    /// The machine's file type entry for programs. Only administrators can
+    /// change it, unlike the merged view in HKEY_CLASSES_ROOT.
+    fn machine_exe_class() -> Result<Key, String> {
+        let path: Vec<u16> = r"SOFTWARE\Classes\exefile".encode_utf16().chain(Some(0)).collect();
+        let mut key: HKEY = null_mut();
+        // SAFETY: NUL-terminated path and a valid out pointer.
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) };
+        if rc != 0 {
+            return Err(format!(
+                "cannot read how Windows starts programs as administrator (error {rc})"
+            ));
+        }
+        Ok(Key(key))
+    }
+
+    /// Start the checked program without asking the file type settings.
+    fn run_directly(program: &Path, dir: &str, args: &[&str]) -> Result<u32, String> {
+        // The same argument rules as for the administrator prompt.
+        command_line(args)?;
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("cannot start {} ({e})", program.display()))?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return status
+                        .code()
+                        .map(|code| code as u32)
+                        .ok_or_else(|| "cannot read the exit code".into());
+                }
+                Ok(None) if start.elapsed() < WAIT => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(None) => return Err(format!("{} did not finish in time", program.display())),
+                Err(e) => return Err(format!("cannot wait for {} ({e})", program.display())),
+            }
+        }
+    }
+
     /// Run the installed tool as administrator and return its exit code and verified path.
     pub fn run_elevated(args: &[&str]) -> Result<(u32, String), String> {
         let installed = crate::installed::checked_tool()?;
         let program = Path::new(&installed.exe);
-        let api = api()?;
         if !program.is_absolute() {
             return Err("the program path must be absolute".into());
         }
+        if is_elevated()? {
+            let code = run_directly(program, &installed.dir, args)?;
+            return Ok((code, installed.exe));
+        }
+        let api = api()?;
+        let class = machine_exe_class()?;
         let file: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
         if file[..file.len() - 1].contains(&0) {
             return Err("the program path contains NUL".into());
@@ -170,7 +287,7 @@ mod win {
         let directory: Vec<u16> = installed.dir.encode_utf16().chain(Some(0)).collect();
         let mut info = ShellExecuteInfo {
             cb_size: std::mem::size_of::<ShellExecuteInfo>() as u32,
-            mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            mask: SEE_MASK_CLASSKEY | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
             hwnd: null_mut(),
             verb: verb.as_ptr(),
             file: file.as_ptr(),
@@ -180,7 +297,7 @@ mod win {
             inst_app: null_mut(),
             id_list: null_mut(),
             class: std::ptr::null(),
-            hkey_class: null_mut(),
+            hkey_class: class.0,
             hot_key: 0,
             icon_or_monitor: null_mut(),
             process: null_mut(),
