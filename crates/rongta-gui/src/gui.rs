@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Color32, RichText};
 use rongta_app::{
-    default_settings_dir, App, Backend, Connection, LogEntry, LogKind, TestPage, UsbBackend,
+    default_settings_dir, App, Backend, Connection, LogEntry, LogKind, StoredLogoError, TestPage,
+    UsbBackend,
 };
 use rongta_escpos::{BarcodeKind, CutMode, EscPos, QrErrorCorrection, StatusReport};
 use rongta_settings::{defs_in, Gpd, Kind, PrinterSettings, Section, SettingDef, SettingValue};
@@ -26,6 +27,7 @@ use rongta_driver::queues::{queues_of_printer, QueueInfo};
 use rongta_usb::{normalize_device_key, Ieee1284Id, UsbPrinter};
 
 use crate::logo;
+use crate::stored_logos::{self, LogoList};
 
 /// The program's own name. Wrongta is this project, not Rongta's software:
 /// "Rongta" stays only where it names the printers, their driver and other
@@ -376,6 +378,7 @@ fn read_text_scale_percent() -> Option<u32> {
 pub fn run(demo: bool) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_drag_and_drop(true)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
             .with_title(APP_TITLE),
@@ -393,29 +396,36 @@ pub fn run(demo: bool) -> Result<(), String> {
 pub fn self_check(demo: bool) -> Result<(), String> {
     let ctx = egui::Context::default();
     let mut gui = RongtaGui::headless(demo);
+    let draw_frame = |gui: &mut RongtaGui| {
+        gui.poll_jobs();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+    };
+    let mut confirmation = Some(gui.prepare_logo_check()?);
     for tab in Tab::ALL {
         gui.tab = tab;
         for section in Section::ALL {
             gui.settings_section = section;
+            if tab == Tab::Settings && section == Section::Logo {
+                gui.pending_logo = confirmation.take();
+            }
             gui.settings_queue_tab = false;
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.draw(ui));
-            output.textures_delta.clear();
+            draw_frame(&mut gui);
         }
         // The Windows queue settings tab of the Settings page.
         gui.tab = Tab::Settings;
         gui.settings_queue_tab = true;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.draw(ui));
-        output.textures_delta.clear();
+        draw_frame(&mut gui);
         gui.settings_queue_tab = false;
     }
     // The dialogs.
     for confirm in [Confirm::SwitchPrinter(String::new(), String::new()), Confirm::RemoveQueues] {
         gui.confirm = Some(confirm);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.draw(ui));
-        output.textures_delta.clear();
+        draw_frame(&mut gui);
     }
     gui.confirm = None;
     gui.toast("self-check", true);
+    gui.poll_jobs();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.toast_area(ui.ctx()));
     output.textures_delta.clear();
     Ok(())
@@ -551,6 +561,7 @@ enum JobKey {
     Enumerate,
     /// One device, by normalized interface path.
     Device(String),
+    LogoFiles(String),
     /// Spooler / installation tasks.
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows,
@@ -576,6 +587,8 @@ enum DeviceOp {
     ApplyGroup(PrinterSettings, rongta_settings::ConfigGroup),
     QueryCounter,
     PrintStoredLogo(u32),
+    UploadLogos(LogoList),
+    ClearLogos,
     QueryStatus,
     Logo { path: String, paper_width_mm: u32 },
 }
@@ -589,6 +602,8 @@ struct DeviceOutcome {
     status: Option<StatusReport>,
     status_raw: Option<[Option<u8>; 4]>,
     applied: Option<AppliedSettings>,
+    logos: Option<LogoAttempt>,
+    storage_error: Option<String>,
 }
 
 struct AppliedSettings {
@@ -626,6 +641,7 @@ enum JobOutput {
     /// The USB printers and the Rongta print queues, read together.
     Enumerated(Result<Vec<UsbPrinter>, String>, Result<Vec<QueueInfo>, String>),
     Device(Box<DeviceOutcome>),
+    LogoFiles(String, LogoDraft, Vec<String>),
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows(WindowsOutcome),
     Queue(QueueOutcome),
@@ -993,6 +1009,15 @@ fn run_device_op(
     let backend = backend.as_mut();
     let mut status_query = false;
     let mut applied = None;
+    let mut logos = None;
+    let mut record_logos = |change, result: Result<(), StoredLogoError>| {
+        let status = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+        logos = Some(LogoAttempt {
+            change,
+            failure: result.err(),
+        });
+        status
+    };
     let result = match op {
         DeviceOp::Write(data) => app.write(backend, &data),
         DeviceOp::SendHex(hex) => app.send_hex(backend, &hex),
@@ -1030,6 +1055,14 @@ fn run_device_op(
         }
         DeviceOp::QueryCounter => app.query_cutter_counter(backend).map(|_| ()),
         DeviceOp::PrintStoredLogo(slot) => app.print_stored_logo(backend, slot),
+        DeviceOp::UploadLogos(list) => {
+            let result = list
+                .to_nv_logos()
+                .map_err(StoredLogoError::NotSent)
+                .and_then(|images| app.define_stored_logos(backend, &images));
+            record_logos(LogoChange::Upload(list), result)
+        }
+        DeviceOp::ClearLogos => record_logos(LogoChange::Clear, app.clear_stored_logos(backend)),
         DeviceOp::QueryStatus => {
             status_query = true;
             app.query_status(backend).map(|_| ())
@@ -1049,6 +1082,8 @@ fn run_device_op(
         status: app.status,
         status_raw: app.status_raw,
         applied,
+        logos,
+        storage_error: None,
     }
 }
 
@@ -1088,6 +1123,10 @@ pub struct RongtaGui {
     /// The Settings tab shows the Windows queue settings instead of a
     /// section of the saved settings.
     settings_queue_tab: bool,
+    logo_drafts: HashMap<String, LogoDraft>,
+    // Keep at most one more drop per printer while its files are being read.
+    queued_drops: HashMap<String, (Vec<PathBuf>, u32)>,
+    pending_logo: Option<LogoConfirmation>,
     /// A configuration group waiting for the user's confirmation.
     pending_group: Option<rongta_settings::ConfigGroup>,
     tools: ToolState,
@@ -1193,6 +1232,478 @@ struct SettingsLayout {
     buttons: egui::Rect,
 }
 
+const DROP_LIMIT: usize = 16;
+
+#[derive(Clone, Default)]
+struct LogoDraft {
+    list: LogoList,
+    dirty: bool,
+    uncertain: bool,
+    load_error: Option<String>,
+    file_error: Option<String>,
+    previews: Vec<LogoPreview>,
+    writing: Option<(JobKey, LogoAction)>,
+}
+
+impl LogoDraft {
+    fn can_retry_load(&self) -> bool {
+        self.load_error.is_some()
+            && self.writing.is_none()
+            && (!self.dirty || self.list.entries().is_empty())
+    }
+}
+
+#[derive(Clone)]
+struct LogoPreview {
+    size: [usize; 2],
+    tiles: Vec<egui::TextureHandle>,
+}
+
+impl LogoPreview {
+    fn new(ctx: &egui::Context, entry: &stored_logos::Entry) -> Self {
+        let image = preview_image(entry);
+        let [w, h] = image.resolution();
+        let side = ctx.input(|input| input.max_texture_side).clamp(1, h);
+        let tiles = image.pixels().chunks(w * side).map(|rows| {
+            let tile = egui::ColorImage::new([w, rows.len() / w], rows.to_vec());
+            ctx.load_texture("Stored logo", tile, egui::TextureOptions::NEAREST)
+        }).collect();
+        Self { size: [w, h], tiles }
+    }
+}
+
+struct LogoAttempt {
+    change: LogoChange,
+    failure: Option<StoredLogoError>,
+}
+
+enum LogoChange {
+    Upload(LogoList),
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogoAction {
+    Upload,
+    Clear,
+}
+
+struct LogoConfirmation {
+    printer: UsbPrinter,
+    action: LogoAction,
+    list: LogoList,
+}
+
+fn preview_image(entry: &stored_logos::Entry) -> egui::ColorImage {
+    let stride = usize::from(entry.width_bytes);
+    let height = (entry.rows.len() / stride).next_multiple_of(8);
+    let pixels = entry
+        .rows
+        .iter()
+        .flat_map(|byte| (0..8).map(move |bit| if byte & (0x80 >> bit) == 0 { 255 } else { 0 }));
+    let width = stride * 8;
+    egui::ColorImage::from_gray_iter(
+        [width, height],
+        pixels.chain(std::iter::repeat(255)).take(width * height),
+    )
+}
+
+impl RongtaGui {
+    fn prepare_logo_check(&mut self) -> Result<LogoConfirmation, String> {
+        if self.app.printers.is_empty() {
+            self.app.printers = DemoBackend::new().printers;
+            self.backend = BackendKind::Demo;
+        }
+        if self.app.selected_printer().is_none() {
+            self.app.selected = Some(0);
+        }
+        let printer = self.app.selected_printer().ok_or("Select a printer first.")?;
+        let draft = LogoDraft {
+            list: LogoList::from_raster("sample.png", 1, vec![0xff; 8])?,
+            dirty: true,
+            ..Default::default()
+        };
+        let confirmation = LogoConfirmation {
+            printer: printer.clone(),
+            action: LogoAction::Upload,
+            list: draft.list.clone(),
+        };
+        self.logo_drafts.insert(printer.port_name.clone(), draft);
+        Ok(confirmation)
+    }
+
+    fn read_logos(&mut self, port: String, paths: Vec<PathBuf>) {
+        self.pending_logo = None;
+        let width = self.app.settings.get_u32("paper_width");
+        if self.jobs.is_running(&JobKey::LogoFiles(port.clone())) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.queued_drops.entry(port) {
+                slot.insert((paths, width));
+            } else {
+                self.toast(
+                    "Wait for the queued images to load before dropping more files.",
+                    false,
+                );
+            }
+            return;
+        }
+        self.start_logo_read(port, paths, width);
+    }
+
+    fn start_logo_read(&mut self, port: String, paths: Vec<PathBuf>, width: u32) {
+        let dir = self.app.settings_dir.clone();
+        let previous = self.logo_drafts.get(&port).cloned();
+        let uncertain = previous.as_ref().is_some_and(|draft| draft.uncertain);
+        let previous = previous.filter(|draft| !paths.is_empty() || !draft.can_retry_load());
+        let key = JobKey::LogoFiles(port.clone());
+        let result = self.jobs.start(key.clone(), "Reading logos", move || {
+            let mut draft = previous.unwrap_or_else(|| match stored_logos::load(&dir, &port) {
+                Ok(list) => LogoDraft {
+                    list,
+                    ..Default::default()
+                },
+                Err(e) => LogoDraft {
+                    load_error: Some(format!("Wrongta could not load the saved logos. {e}")),
+                    ..Default::default()
+                },
+            });
+            draft.uncertain = uncertain;
+            let mut errors = Vec::new();
+            for path in paths.into_iter().take(DROP_LIMIT) {
+                if !path.is_file() {
+                    errors.push("Choose a readable image file.".to_owned());
+                    continue;
+                }
+                let result = path
+                    .to_str()
+                    .ok_or_else(|| "The image path contains invalid text.".to_owned())
+                    .and_then(|path| draft.list.add(path, width));
+                match result {
+                    Ok(()) => draft.dirty = true,
+                    Err(e) => errors.push(e),
+                }
+            }
+            JobOutput::LogoFiles(port, draft, errors)
+        });
+        if let Err(e) = result {
+            self.job_failed(&key, e);
+        }
+    }
+
+    fn job_failed(&mut self, key: &JobKey, error: String) {
+        if let JobKey::LogoFiles(port) = key {
+            self.pending_logo = None;
+            // Remember the failed load so a bad file cannot restart the job every frame.
+            self.queued_drops.remove(port);
+            self.logo_drafts.entry(port.clone()).or_insert_with(|| LogoDraft {
+                load_error: Some(error.clone()),
+                ..Default::default()
+            });
+        } else if let JobKey::Device(_) = key {
+            for draft in self.logo_drafts.values_mut() {
+                if let Some((job, action)) = &draft.writing {
+                    if job == key {
+                        draft.uncertain = true;
+                        draft.dirty |= *action == LogoAction::Upload;
+                        draft.writing = None;
+                    }
+                }
+            }
+        }
+        self.report_error(error);
+    }
+
+    fn finish_logos(
+        &mut self,
+        printer: UsbPrinter,
+        attempt: LogoAttempt,
+        storage_error: Option<String>,
+    ) {
+        let prefix = if self.is_selected(&printer) {
+            String::new()
+        } else {
+            format!("This result is for {}. ", self.printer_name(&printer))
+        };
+        let draft = self.logo_drafts.entry(printer.port_name).or_default();
+        draft.writing = None;
+        if let Some(error) = attempt.failure {
+            let possibly_sent = !matches!(error, StoredLogoError::NotSent(_));
+            let (action, command) = match attempt.change {
+                LogoChange::Upload(_) => {
+                    draft.dirty |= possibly_sent;
+                    ("upload", "logo upload")
+                }
+                LogoChange::Clear => ("clear operation", "clear command"),
+            };
+            draft.uncertain |= possibly_sent;
+            let message = match error {
+                StoredLogoError::Unconfirmed(_) => format!("The {command} was not confirmed."),
+                StoredLogoError::MayHaveSent(_) => format!("The logo {action} failed and the printer's contents are unknown."),
+                StoredLogoError::NotSent(_) => format!("The logo {action} failed, and the printer's stored logos are unchanged by this attempt."),
+            };
+            self.report_error(format!("{prefix}{message} {error}"));
+            return;
+        }
+        draft.uncertain = false;
+        let (message, failure) = match attempt.change {
+            LogoChange::Upload(list) => {
+                draft.dirty = draft.list != list;
+                (
+                    "The printer accepted the data. Wrongta cannot confirm the result, so print a stored logo to check it.",
+                    "save the uploaded logos",
+                )
+            }
+            LogoChange::Clear => {
+                *draft = LogoDraft::default();
+                (
+                    "The printer accepted the data for the clear command. Wrongta cannot confirm the result.",
+                    "remove the saved logos",
+                )
+            }
+        };
+        draft.load_error = None;
+        draft.file_error = storage_error.map(|e| format!("Wrongta could not {failure}. {e}"));
+        if let Some(e) = draft.file_error.clone() {
+            self.report_error(format!("{prefix}{message} {e}"));
+        } else {
+            self.report_success(format!("{prefix}{message}"));
+        }
+    }
+
+    fn confirm_logos(&mut self) {
+        let Some(armed) = self.pending_logo.take() else {
+            return;
+        };
+        if self.tab != Tab::Settings
+            || self.settings_queue_tab
+            || self.settings_section != Section::Logo
+            || !self.device_ready()
+            || self.app.selected_printer() != Some(&armed.printer)
+        {
+            return;
+        }
+        let key = JobKey::device(&armed.printer);
+        let port = armed.printer.port_name;
+        if self.jobs.is_running(&JobKey::LogoFiles(port.clone()))
+            || !self
+                .logo_drafts
+                .get(&port)
+                .is_some_and(|draft| draft.writing.is_none() && draft.list == armed.list)
+        {
+            return;
+        }
+        let (label, op) = match armed.action {
+            LogoAction::Upload if armed.list.check_limits().is_ok() => {
+                ("Upload logos", DeviceOp::UploadLogos(armed.list))
+            }
+            LogoAction::Clear => ("Clear logos", DeviceOp::ClearLogos),
+            LogoAction::Upload => return,
+        };
+        self.start_device_op(label, op);
+        if self.jobs.is_running(&key) {
+            self.logo_drafts.entry(port).or_default().writing = Some((key, armed.action));
+        }
+    }
+
+    fn logo_rows(ui: &mut egui::Ui, draft: &mut LogoDraft, enabled: bool) -> bool {
+        let count = draft.list.entries().len();
+        let mut edit = None;
+        for (i, entry) in draft.list.entries().iter().enumerate() {
+            if i == draft.previews.len() {
+                draft.previews.push(LogoPreview::new(ui.ctx(), entry));
+            }
+            let preview = &draft.previews[i];
+            let [w, h] = preview.size;
+            ui.label(format!("Slot {}   {}   {w} x {h} dots", i + 1, entry.name));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(enabled && i > 0, egui::Button::new("Up"))
+                    .clicked()
+                {
+                    edit = Some((i, LogoList::move_up as fn(&mut LogoList, usize)));
+                }
+                if ui
+                    .add_enabled(enabled && i + 1 < count, egui::Button::new("Down"))
+                    .clicked()
+                {
+                    edit = Some((i, LogoList::move_down));
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Remove"))
+                    .clicked()
+                {
+                    edit = Some((i, LogoList::remove));
+                }
+            });
+            egui::ScrollArea::both()
+                .id_salt(("logo", i))
+                .max_height(160.0)
+                .min_scrolled_height(8.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for texture in &preview.tiles {
+                        ui.image(texture);
+                    }
+                });
+        }
+        if let Some((i, apply)) = edit {
+            apply(&mut draft.list, i);
+            draft.previews.clear();
+            draft.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn stored_logos_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Stored logos");
+        let printer = self.app.selected_printer().cloned();
+        let port = printer
+            .as_ref()
+            .map(|p| p.port_name.clone())
+            .unwrap_or_default();
+        let reading = self.jobs.is_running(&JobKey::LogoFiles(port.clone()));
+        let idle = self.device_ready()
+            && !self.logo_drafts.get(&port).is_some_and(|draft| draft.writing.is_some());
+        let ready = idle && !reading;
+        let mut paths = ui
+            .ctx()
+            .input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        if paths.len() > DROP_LIMIT {
+            paths.truncate(DROP_LIMIT);
+            self.toast(
+                format!("Wrongta handles only the first {DROP_LIMIT} files in each drop."),
+                false,
+            );
+        }
+        let mut paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Image file");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.tools.logo_path)
+                    .hint_text("Enter a path or drop files here."),
+            );
+            if ui
+                .add_enabled(
+                    ready && !self.tools.logo_path.trim().is_empty(),
+                    egui::Button::new("Add image"),
+                )
+                .clicked()
+            {
+                paths.push(PathBuf::from(&self.tools.logo_path));
+            }
+        });
+        if !paths.is_empty() && !idle {
+            self.toast(
+                "Select an idle printer before dropping image files.",
+                false,
+            );
+            paths.clear();
+        }
+        let loading = reading
+            || (printer.is_some() && (!self.logo_drafts.contains_key(&port) || !paths.is_empty()));
+        if loading && (!reading || !paths.is_empty()) {
+            self.read_logos(port.clone(), paths);
+        }
+        let enabled = ready && !loading;
+        let mut empty = LogoDraft::default();
+        let draft = self.logo_drafts.get_mut(&port).unwrap_or(&mut empty);
+        if loading {
+            ui.label("Wrongta is reading the logos.");
+        }
+        if let Some(error) = &draft.load_error {
+            let retry = ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ERROR, error);
+                ui.add_enabled(enabled && draft.can_retry_load(), egui::Button::new("Read again"))
+                    .clicked()
+            }).inner;
+            if draft.dirty && !draft.list.entries().is_empty() {
+                ui.label("Reading again is disabled because it would discard your changes.");
+            }
+            if retry {
+                self.read_logos(port, Vec::new());
+                return;
+            }
+        }
+        if let Some(error) = &draft.file_error {
+            ui.colored_label(ERROR, error);
+        }
+        if draft.writing.is_some() {
+            ui.label("Wrongta is waiting for the printer to finish storing the logos.");
+        } else if draft.uncertain {
+            ui.colored_label(
+                ERROR,
+                "A previous logo operation did not finish or was not confirmed, so the printer's contents are unknown.",
+            );
+        }
+        if draft.dirty && !draft.uncertain {
+            ui.label("These changes have not been uploaded yet.");
+        } else if !draft.uncertain && !draft.list.entries().is_empty() && draft.file_error.is_none() {
+            ui.label(
+                "This list was saved after an earlier upload. The printer may hold other logos if a later upload or clear did not finish, or if another program changed them.",
+            );
+        }
+        if Self::logo_rows(ui, draft, enabled) {
+            self.pending_logo = None;
+        }
+        let limits = draft.list.check_limits();
+        if !loading {
+            if let Err(reason) = &limits {
+                ui.label(reason);
+            }
+        }
+        let mut confirm = false;
+        let mut requested = None;
+        ui.horizontal_wrapped(|ui| {
+            for (label, action, valid) in [
+                ("Upload to printer", LogoAction::Upload, limits.is_ok()),
+                ("Clear all logos", LogoAction::Clear, true),
+            ] {
+                if ui
+                    .add_enabled(enabled && valid, egui::Button::new(label))
+                    .clicked()
+                {
+                    requested = Some(action);
+                }
+            }
+        });
+        if let Some(action) = requested {
+            self.pending_logo = printer.map(|printer| LogoConfirmation {
+                printer,
+                action,
+                list: draft.list.clone(),
+            });
+            ui.ctx().request_repaint();
+            return;
+        }
+        if let Some(armed) = &self.pending_logo {
+            ui.label(match armed.action {
+                LogoAction::Upload => "Confirm the upload of this list.",
+                LogoAction::Clear => "Confirm clearing all logos. Clearing also empties this list and deletes the copies saved on this PC.",
+            });
+            ui.label(
+                "This operation replaces every logo in the printer, including those stored by other programs. \
+                 Wrongta cannot save them first. Rongta recommends making at most 10 changes a day. \
+                 Keep the printer switched on and Wrongta open until the operation finishes.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                confirm = ui
+                    .add_enabled(enabled, egui::Button::new("Confirm"))
+                    .clicked();
+                if ui.button("Cancel").clicked() {
+                    self.pending_logo = None;
+                }
+            });
+        }
+        // A close request can arrive in the same frame as confirmation.
+        if confirm && !ui.ctx().input(|input| input.viewport().close_requested()) {
+            self.confirm_logos();
+        }
+    }
+}
+
 impl RongtaGui {
     pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -1227,6 +1738,9 @@ impl RongtaGui {
             network_wifi: false,
             wifi_override: None,
             settings_queue_tab: false,
+            logo_drafts: HashMap::new(),
+            queued_drops: HashMap::new(),
+            pending_logo: None,
             pending_group: None,
             tools: ToolState::default(),
             toast: None,
@@ -1289,6 +1803,7 @@ impl RongtaGui {
     // -- Jobs -----------------------------------------------------------
 
     fn refresh(&mut self) {
+        self.pending_logo = None;
         let kind = self.backend;
         if let Err(e) = self.jobs.start(JobKey::Enumerate, "Refresh", move || {
             let printers = kind.make().printers();
@@ -1300,6 +1815,7 @@ impl RongtaGui {
 
     /// Start `op` on the selected printer.
     fn start_device_op(&mut self, label: &str, op: DeviceOp) {
+        self.pending_logo = None;
         let invalid = match &op {
             DeviceOp::Apply(_) => !self.text_edits.is_empty(),
             DeviceOp::ApplyGroup(_, group) => !self.group_valid(*group),
@@ -1318,8 +1834,18 @@ impl RongtaGui {
             }
         };
         let (kind, timeout) = (self.backend, self.app.timeout);
+        let dir = self.app.settings_dir.clone();
         let result = self.jobs.start(JobKey::device(&printer), label, move || {
-            JobOutput::Device(Box::new(run_device_op(kind, printer, timeout, op)))
+            let mut outcome = run_device_op(kind, printer, timeout, op);
+            if let (Ok(()), Some(attempt)) = (&outcome.result, &outcome.logos) {
+                let port = &outcome.printer.port_name;
+                outcome.storage_error = catch_unwind(AssertUnwindSafe(|| match &attempt.change {
+                    LogoChange::Upload(list) => stored_logos::save(&dir, port, list).err(),
+                    LogoChange::Clear => stored_logos::remove(&dir, port).err(),
+                }))
+                .unwrap_or_else(|_| Some("The local storage operation stopped unexpectedly.".into()));
+            }
+            JobOutput::Device(Box::new(outcome))
         });
         if let Err(e) = result {
             self.toast(e, false);
@@ -1351,7 +1877,7 @@ impl RongtaGui {
             self.jobs.running.remove(&done.key);
             match done.output {
                 Ok(output) => self.finish_job(&done.label, output),
-                Err(panic) => self.report_error(format!("{} failed: {panic}", done.label)),
+                Err(panic) => self.job_failed(&done.key, format!("{} failed: {panic}", done.label)),
             }
             if done.key == JobKey::Enumerate
                 && self.removal_refresh == RemovalRefresh::WaitingForEarlierRefresh
@@ -1384,6 +1910,25 @@ impl RongtaGui {
                 match printers {
                     Ok(printers) => self.printers_read(label, printers),
                     Err(e) => self.report_error(format!("{label} failed: {e}")),
+                }
+            }
+            JobOutput::LogoFiles(port, draft, errors) => {
+                self.pending_logo = None;
+                self.logo_drafts.insert(port.clone(), draft);
+                if let Some((paths, width)) = self.queued_drops.remove(&port) {
+                    self.start_logo_read(port, paths, width);
+                }
+                let mut errors = errors.into_iter();
+                if let Some(first) = errors.next() {
+                    if errors.len() == 0 {
+                        self.report_error(first);
+                    } else {
+                        let count = errors.len() + 1;
+                        self.report_error(format!(
+                            "Wrongta could not add {count} files. {first} See the activity log for the remaining errors."
+                        ));
+                        self.app.log.extend(errors.map(LogEntry::error));
+                    }
                 }
             }
             JobOutput::Device(outcome) => self.finish_device_op(label, *outcome),
@@ -1469,6 +2014,14 @@ impl RongtaGui {
 
     fn finish_device_op(&mut self, label: &str, outcome: DeviceOutcome) {
         self.app.log.extend(outcome.log);
+        if let Some(attempt) = outcome.logos {
+            self.finish_logos(
+                outcome.printer,
+                attempt,
+                outcome.storage_error,
+            );
+            return;
+        }
         let current = self.is_selected(&outcome.printer);
         if outcome.status_query && current {
             self.app.status = outcome.status;
@@ -1551,6 +2104,7 @@ impl RongtaGui {
     /// The settings come from this program's own saved settings only: the
     /// legacy store HKLM\SOFTWARE\wrongta\Ports is neither read nor written.
     fn selection_changed(&mut self) {
+        self.pending_logo = None;
         let port = self.app.selected_printer().map(|p| p.port_name.clone());
         if port == self.loaded_port {
             return;
@@ -1784,7 +2338,6 @@ impl RongtaGui {
     }
 
     fn draw(&mut self, root: &mut egui::Ui) {
-        self.poll_jobs();
         self.save_buttons.clear();
         let body = root
             .ctx()
@@ -1927,6 +2480,9 @@ impl RongtaGui {
                     }
                 });
                 ui.separator();
+            }
+            if self.tab != Tab::Settings {
+                self.pending_logo = None;
             }
             match self.tab {
                 Tab::Dashboard => self.dashboard(ui),
@@ -2245,6 +2801,9 @@ impl RongtaGui {
         // The button bar sits directly below each tab's own settings, on the
         // Windows queue settings tab as well. This is the most height the
         // settings may take before the area scrolls.
+        if self.settings_queue_tab || self.settings_section != Section::Logo {
+            self.pending_logo = None;
+        }
         let height = self.settings_room(ui);
         if self.settings_queue_tab {
             let area = egui::ScrollArea::vertical()
@@ -2441,6 +3000,12 @@ impl RongtaGui {
         };
         self.settings_columns = Some((left, stacked));
         self.settings_rows.clear();
+        if self.settings_section == Section::Logo {
+            ui.group(|ui| {
+                ui.set_max_width(ui.available_width().min(width));
+                self.stored_logos_ui(ui);
+            });
+        }
         // The Windows queue settings tab shows the settings stored only in
         // the Windows queue.
         let part = self.settings_part;
@@ -3781,6 +4346,19 @@ impl RongtaGui {
 }
 
 impl eframe::App for RongtaGui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_jobs();
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.logo_drafts.values().any(|draft| draft.writing.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(
+                "Wrongta is still sending logos to the printer. Close the window when the operation has finished.",
+                false,
+            );
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -4133,10 +4711,21 @@ impl Backend for DemoBackend {
         Ok(self.printers.clone())
     }
     fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
+        #[cfg(test)]
+        if FAIL_DEMO_OPEN.replace(false) {
+            return Err("The simulated printer could not be opened.".into());
+        }
         Ok(Box::new(DemoConnection {
             path: printer.path.clone(),
         }))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_DEMO_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_DEMO_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEMO_WRITES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct DemoConnection {
@@ -4145,6 +4734,12 @@ struct DemoConnection {
 
 impl Connection for DemoConnection {
     fn write_all(&mut self, _data: &[u8]) -> Result<(), String> {
+        #[cfg(test)]
+        if FAIL_DEMO_WRITE.replace(false) {
+            return Err("The simulated write failed.".into());
+        }
+        #[cfg(test)]
+        DEMO_WRITES.with_borrow_mut(|writes| writes.push(_data.to_vec()));
         Ok(())
     }
     fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
@@ -4315,8 +4910,43 @@ mod tests {
     }
 
     #[test]
+    fn logo_check_selects_the_first_available_printer_in_memory() {
+        for count in [0, 1, 3] {
+            let mut gui = RongtaGui::headless(true);
+            gui.app.printers.reverse();
+            gui.app.printers.truncate(count);
+            assert_eq!(gui.app.printers.len(), count);
+            gui.app.selected = None;
+            let expected = if count == 0 {
+                DemoBackend::new().printers
+            } else {
+                gui.app.printers.clone()
+            };
+            let sample = gui.prepare_logo_check().unwrap();
+            assert_eq!(gui.app.printers, expected);
+            assert_eq!(gui.app.selected, Some(0));
+            assert_eq!(sample.printer, expected[0]);
+            assert!(gui.logo_drafts[&sample.printer.port_name].list == sample.list);
+            assert!(gui.jobs.is_idle());
+        }
+    }
+
+    #[test]
     fn every_page_renders_headless() {
         self_check(true).unwrap();
+
+        let (mut gui, _, _) = logo_gui("logo_render");
+        let ctx = egui::Context::default();
+        draw_once(&mut gui, &ctx, sized(900.0, 560.0));
+        let mut output = ctx.run_ui(sized(900.0, 560.0), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+        let mut labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        });
+        assert!(labels.any(|label| label == "Stored logos"));
+        assert!(labels.any(|label| label.starts_with("Slot 1") && label.contains("sample.png")));
     }
 
     #[test]
@@ -5550,17 +6180,21 @@ mod tests {
             gui.finish_queue_job(queue_read(&printer, &queues));
             let ctx = egui::Context::default();
             ctx.set_zoom_factor(zoom);
+            let mut confirmation = Some(gui.prepare_logo_check().unwrap());
             let mut textures: HashMap<egui::TextureId, Tex> = HashMap::new();
             for tab in Tab::ALL {
                 gui.tab = tab;
                 for section in Section::ALL {
                     gui.settings_section = section;
+                    if tab == Tab::Settings && section == Section::Logo {
+                        gui.pending_logo = confirmation.take();
+                    }
                     gui.settings_queue_tab = false;
                     let _ = frame(&ctx, &mut gui, w, h, &mut textures);
                     if tab == Tab::Settings {
                         let (left, stacked) = gui.settings_columns.unwrap();
                         assert!(!stacked, "{name}: stacked");
-                        assert!(left <= HELP_MAX + 0.5 && left >= 400.0, "{name}: help column {left}");
+                        assert!(left >= 400.0 && left <= HELP_MAX + 0.5, "{name}: help column {left}");
                     }
                 }
             }
@@ -5930,6 +6564,480 @@ mod tests {
         gui.report_success("The printer received the profile's mode settings.");
         assert!(gui.toast.as_ref().is_some_and(|t| t.ok));
         assert_eq!(gui.app.last_error.as_deref(), Some("Send now failed: timeout"));
+    }
+
+    fn logo_gui(tag: &str) -> (RongtaGui, String, PathBuf) {
+        let mut gui = demo_gui(tag);
+        gui.tab = Tab::Settings;
+        gui.settings_section = Section::Logo;
+        gui.select_printer(0);
+        let port = gui.app.printers[0].port_name.clone();
+        let path = gui.app.settings_dir.join("sample.png");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        image::GrayImage::new(1, 1).save(&path).unwrap();
+        gui.read_logos(port.clone(), vec![path.clone()]);
+        gui.poll_jobs();
+        (gui, port, path)
+    }
+
+    fn arm_logo(gui: &mut RongtaGui, action: LogoAction) {
+        let printer = gui.app.selected_printer().unwrap().clone();
+        let list = gui.logo_drafts[&printer.port_name].list.clone();
+        gui.pending_logo = Some(LogoConfirmation {
+            printer,
+            action,
+            list,
+        });
+    }
+
+    fn logo_text(gui: &mut RongtaGui, ctx: &egui::Context) -> String {
+        let mut output = ctx.run_ui(sized(1200., 1000.), |ui| gui.stored_logos_ui(ui));
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn closing_in_the_confirmation_frame_prevents_a_logo_write() {
+        let (mut gui, port, _) = logo_gui("close_confirm");
+        let ctx = egui::Context::default();
+        arm_logo(&mut gui, LogoAction::Upload);
+        let mut output = ctx.run_ui(sized(1200., 1000.), |ui| gui.stored_logos_ui(ui));
+        output.textures_delta.clear();
+        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Confirm" => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        }).unwrap();
+
+        for closing in [true, false] {
+            for pressed in [true, false] {
+                let mut input = sized(1200., 1000.);
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                if closing && !pressed {
+                    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                    viewport.events.push(egui::ViewportEvent::Close);
+                }
+                let mut output = ctx.run_ui(input, |ui| gui.stored_logos_ui(ui));
+                output.textures_delta.clear();
+            }
+            assert_eq!(gui.jobs.is_idle(), closing);
+            assert_eq!(gui.logo_drafts[&port].writing.is_none(), closing);
+        }
+        gui.poll_jobs();
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn closing_waits_for_logo_writes_on_any_printer() {
+        let (mut gui, port, _) = logo_gui("close_logos");
+        let key = JobKey::device(&gui.app.printers[0]);
+        gui.select_printer(1);
+        gui.tab = Tab::Dashboard;
+        let ctx = egui::Context::default();
+        for action in [Some(LogoAction::Upload), Some(LogoAction::Clear), None] {
+            gui.logo_drafts.get_mut(&port).unwrap().writing = action.map(|a| (key.clone(), a));
+            gui.toast = None;
+            let mut input = sized(900., 560.);
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.minimized = Some(true);
+            viewport.events.push(egui::ViewportEvent::Close);
+            let mut frame = eframe::Frame::_new_kittest();
+            let output = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut gui, ctx, &mut frame));
+            let cancelled = output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .into_iter()
+                .flatten()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose));
+            assert_eq!(cancelled, action.is_some());
+            assert_eq!(gui.toast.as_ref().map(|t| t.message.as_str()), action.map(|_|
+                "Wrongta is still sending logos to the printer. Close the window when the operation has finished."
+            ));
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn saved_logos_and_confirmations_explain_their_limits() {
+        let (mut gui, port, _) = logo_gui("logo_messages");
+        let ctx = egui::Context::default();
+        gui.logo_drafts.get_mut(&port).unwrap().dirty = false;
+        let mut previous = None;
+        for action in [LogoAction::Upload, LogoAction::Clear] {
+            arm_logo(&mut gui, action);
+            let text = logo_text(&mut gui, &ctx);
+            let id = gui.logo_drafts[&port].previews[0].tiles[0].id();
+            assert_eq!(*previous.get_or_insert(id), id);
+            assert!(text.contains("This list was saved after an earlier upload. The printer may hold other logos if a later upload or clear did not finish, or if another program changed them."));
+            assert!(text.contains("Keep the printer switched on and Wrongta open until the operation finishes."));
+            assert_eq!(text.contains("Clearing also empties this list and deletes the copies saved on this PC."), action == LogoAction::Clear);
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn unanswered_logo_commands_identify_the_printer_and_leave_its_contents_unknown() {
+        let (mut gui, port, _) = logo_gui("unanswered_logos");
+        let printer = gui.app.printers[0].clone();
+        let name = gui.printer_name(&printer);
+        let ctx = egui::Context::default();
+        for (change, message) in [
+            (LogoChange::Upload(gui.logo_drafts[&port].list.clone()), "The logo upload was not confirmed."),
+            (LogoChange::Clear, "The clear command was not confirmed."),
+        ] {
+            gui.select_printer(1);
+            gui.logo_drafts.get_mut(&port).unwrap().uncertain = false;
+            gui.finish_logos(printer.clone(), LogoAttempt {
+                change,
+                failure: Some(StoredLogoError::Unconfirmed("The printer did not answer.".into())),
+            }, None);
+            let error = gui.app.last_error.as_ref().unwrap();
+            assert!(error.contains(&name));
+            assert!(error.ends_with(&format!("{message} The printer did not answer.")));
+            gui.select_printer(0);
+            assert!(gui.logo_drafts[&port].dirty && gui.logo_drafts[&port].uncertain);
+            let text = logo_text(&mut gui, &ctx);
+            assert!(text.contains("A previous logo operation did not finish or was not confirmed, so the printer's contents are unknown."));
+            assert!(!text.contains("These changes have not been uploaded yet."));
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn reading_again_recovers_the_saved_list_and_protects_edits() {
+        let (mut gui, port, path) = logo_gui("retry_logos");
+        let dir = gui.app.settings_dir.clone();
+        let blocked = dir.join("logos");
+        let saved = gui.logo_drafts[&port].list.clone();
+        let ctx = egui::Context::default();
+        for dirty in [false, true] {
+            gui.logo_drafts.clear();
+            std::fs::write(&blocked, b"blocked").unwrap();
+            gui.read_logos(port.clone(), Vec::new());
+            gui.poll_jobs();
+            std::fs::remove_file(&blocked).unwrap();
+            stored_logos::save(&dir, &port, &saved).unwrap();
+            if dirty {
+                gui.read_logos(port.clone(), vec![path.clone(), path.clone()]);
+                gui.poll_jobs();
+            }
+            let text = logo_text(&mut gui, &ctx);
+            assert!(text.contains("Read again"));
+            assert_eq!(text.contains("it would discard your changes"), dirty);
+            gui.read_logos(port.clone(), Vec::new());
+            gui.poll_jobs();
+            let draft = &gui.logo_drafts[&port];
+            assert_eq!(draft.load_error.is_some(), dirty);
+            assert_eq!(draft.list.entries().len(), if dirty { 2 } else { 1 });
+            if dirty {
+                let draft = gui.logo_drafts.get_mut(&port).unwrap();
+                draft.list.remove(1);
+                assert!(!draft.can_retry_load());
+                draft.list.remove(0);
+                assert!(draft.can_retry_load());
+                assert!(!logo_text(&mut gui, &ctx).contains("it would discard your changes"));
+                gui.read_logos(port.clone(), Vec::new());
+                gui.poll_jobs();
+                let draft = &gui.logo_drafts[&port];
+                assert!(draft.load_error.is_none());
+                assert!(!draft.dirty);
+                assert_eq!(draft.list, stored_logos::load(&dir, &port).unwrap());
+            }
+            std::fs::remove_dir_all(&blocked).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn logo_preview_and_device_writes_include_the_same_padding() {
+        let (mut gui, port, path) = logo_gui("logo_bytes");
+        image::GrayImage::new(2, 3).save(&path).unwrap();
+        gui.read_logos(port.clone(), vec![path]);
+        gui.poll_jobs();
+        let list = gui.logo_drafts[&port].list.clone();
+        let image = preview_image(&list.entries()[0]);
+        assert_eq!(image.resolution(), [8, 8]);
+        assert_eq!(image.pixels()[0], Color32::BLACK);
+        assert!(image.pixels()[1..].iter().all(|p| *p == Color32::WHITE));
+        let second = preview_image(&list.entries()[1]);
+        for (i, pixel) in second.pixels().iter().enumerate() {
+            let black = i / 8 < 3 && i % 8 < 2;
+            assert_eq!(*pixel, if black { Color32::BLACK } else { Color32::WHITE });
+        }
+        for (op, expected) in [
+            (DeviceOp::UploadLogos(list), vec![
+                0x1c, 0x71, 2,
+                1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+                1, 0, 1, 0, 0xe0, 0xe0, 0, 0, 0, 0, 0, 0,
+            ]),
+            (DeviceOp::ClearLogos, vec![0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            DEMO_WRITES.with_borrow_mut(Vec::clear);
+            let outcome = run_device_op(
+                BackendKind::Demo,
+                gui.app.printers[0].clone(),
+                gui.app.timeout,
+                op,
+            );
+            outcome.result.unwrap();
+            DEMO_WRITES.with_borrow(|writes| {
+                assert_eq!(writes, &[expected])
+            });
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn logo_confirmation_expires_on_navigation_edits_and_operations() {
+        let (mut gui, port, _) = logo_gui("logo_confirm");
+        let ctx = egui::Context::default();
+        for (tab, section, queue) in [
+            (Tab::Dashboard, Section::Logo, false),
+            (Tab::Settings, Section::Base, false),
+            (Tab::Settings, Section::Logo, true),
+        ] {
+            gui.tab = Tab::Settings;
+            gui.settings_section = Section::Logo;
+            gui.settings_queue_tab = false;
+            arm_logo(&mut gui, LogoAction::Upload);
+            gui.tab = tab;
+            gui.settings_section = section;
+            gui.settings_queue_tab = queue;
+            draw_once(&mut gui, &ctx, sized(900., 560.));
+            assert!(gui.pending_logo.is_none());
+        }
+        gui.settings_queue_tab = false;
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.select_printer(1);
+        assert!(gui.pending_logo.is_none());
+        gui.select_printer(0);
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.start_device_op("Initialize", DeviceOp::Initialize);
+        assert!(gui.pending_logo.is_none());
+        gui.poll_jobs();
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.logo_drafts.get_mut(&port).unwrap().list.remove(0);
+        gui.confirm_logos();
+        assert!(gui.pending_logo.is_none());
+        assert!(!gui.selected_busy());
+        arm_logo(&mut gui, LogoAction::Upload);
+        gui.confirm_logos();
+        assert!(!gui.selected_busy());
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn logo_jobs_follow_the_original_printer_and_limit_each_drop() {
+        let (mut gui, port, path) = logo_gui("logo_jobs");
+        let other = gui.app.printers[1].port_name.clone();
+        gui.read_logos(other.clone(), vec![path; DROP_LIMIT + 2]);
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.poll_jobs();
+        assert!(gui.pending_logo.is_none());
+        assert_eq!(gui.logo_drafts[&other].list.entries().len(), DROP_LIMIT);
+        assert_eq!(gui.logo_drafts[&port].list.entries().len(), 1);
+        arm_logo(&mut gui, LogoAction::Upload);
+        draw_once(&mut gui, &egui::Context::default(), sized(900., 560.));
+        assert!(!gui.selected_busy());
+        gui.confirm_logos();
+        assert!(gui.selected_busy());
+        gui.select_printer(1);
+        gui.poll_jobs();
+        let name = gui.printer_name(&gui.app.printers[0]);
+        assert!(gui.toast.as_ref().unwrap().message.contains(&name));
+        assert!(!gui.logo_drafts[&port].dirty);
+        assert!(gui.logo_drafts[&other].dirty);
+        assert_eq!(
+            stored_logos::load(&gui.app.settings_dir, &port)
+                .unwrap()
+                .entries()[0]
+                .rows,
+            [0x80]
+        );
+        assert!(stored_logos::load(&gui.app.settings_dir, &other)
+            .unwrap()
+            .entries()
+            .is_empty());
+        gui.select_printer(0);
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.confirm_logos();
+        gui.select_printer(1);
+        gui.poll_jobs();
+        assert!(stored_logos::load(&gui.app.settings_dir, &port)
+            .unwrap()
+            .entries()
+            .is_empty());
+        assert!(gui.logo_drafts[&other].dirty);
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn a_drop_during_loading_uses_the_original_printer_and_paper_width() {
+        let (mut gui, port, path) = logo_gui("queued_drop");
+        image::GrayImage::new(576, 8).save(&path).unwrap();
+        gui.app.settings.set("paper_width", SettingValue::Number(58)).unwrap();
+        gui.read_logos(port.clone(), Vec::new());
+        gui.read_logos(port.clone(), vec![path]);
+        gui.select_printer(1);
+        gui.poll_jobs();
+        let entries = gui.logo_drafts[&port].list.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].width_bytes, 48);
+        assert!(gui.queued_drops.is_empty());
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_worker_marks_only_the_original_upload_as_uncertain() {
+        let (mut gui, port, _) = logo_gui("interrupted_upload");
+        let key = JobKey::device(gui.app.selected_printer().unwrap());
+        let draft = gui.logo_drafts.get_mut(&port).unwrap();
+        draft.dirty = false;
+        draft.writing = Some((key.clone(), LogoAction::Upload));
+        gui.select_printer(1);
+        gui.job_failed(&key, "The worker stopped unexpectedly.".into());
+        let draft = &gui.logo_drafts[&port];
+        assert!(draft.writing.is_none() && draft.uncertain && draft.dirty);
+        assert_eq!(gui.logo_drafts.len(), 1);
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_logo_opens_preserve_prior_uncertainty_and_report_the_cause() {
+        let (mut gui, port, _) = logo_gui("logo_open_failure");
+        let list = gui.logo_drafts[&port].list.clone();
+        let ctx = egui::Context::default();
+        for action in [LogoAction::Clear, LogoAction::Upload] {
+            for (uncertain, dirty) in [(false, false), (false, true), (true, false), (true, true)] {
+                let draft = gui.logo_drafts.get_mut(&port).unwrap();
+                draft.uncertain = uncertain;
+                draft.dirty = dirty;
+                arm_logo(&mut gui, action);
+                FAIL_DEMO_OPEN.set(true);
+                gui.confirm_logos();
+                gui.poll_jobs();
+                let draft = &gui.logo_drafts[&port];
+                assert!(draft.writing.is_none());
+                assert_eq!(draft.uncertain, uncertain);
+                assert_eq!(draft.dirty, dirty);
+                assert_eq!(draft.list, list);
+                let error = gui.app.last_error.as_ref().unwrap();
+                let operation = match action {
+                    LogoAction::Upload => "upload",
+                    LogoAction::Clear => "clear operation",
+                };
+                assert_eq!(
+                    error,
+                    &format!(
+                        "The logo {operation} failed, and the printer's stored logos are unchanged by this attempt. \
+                         The simulated printer could not be opened."
+                    )
+                );
+                assert_eq!(
+                    logo_text(&mut gui, &ctx).contains("These changes have not been uploaded yet."),
+                    dirty && !uncertain
+                );
+            }
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_logo_writes_leave_the_printer_contents_unknown() {
+        let (mut gui, port, _) = logo_gui("logo_failure");
+        for action in [LogoAction::Clear, LogoAction::Upload] {
+            let draft = gui.logo_drafts.get_mut(&port).unwrap();
+            draft.dirty = false;
+            draft.uncertain = false;
+            arm_logo(&mut gui, action);
+            FAIL_DEMO_WRITE.set(true);
+            gui.confirm_logos();
+            gui.poll_jobs();
+            let draft = &gui.logo_drafts[&port];
+            assert!(draft.uncertain);
+            let error = gui.app.last_error.as_ref().unwrap();
+            assert!(error.contains("contents are unknown"));
+            assert!(error.contains("simulated write failed"));
+            assert_eq!(draft.dirty, action == LogoAction::Upload);
+            assert_eq!(draft.list.entries().len(), 1);
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn logo_storage_errors_keep_files_and_distinguish_printer_success() {
+        let (mut gui, port, path) = logo_gui("logo_storage");
+        let blocked = gui.app.settings_dir.join("logos");
+        std::fs::write(&blocked, b"preserve").unwrap();
+        gui.logo_drafts.clear();
+        gui.read_logos(port.clone(), Vec::new());
+        gui.poll_jobs();
+        assert!(gui.logo_drafts[&port]
+            .load_error
+            .as_ref()
+            .unwrap()
+            .contains("load"));
+        gui.read_logos(port.clone(), vec![path]);
+        gui.poll_jobs();
+        assert!(gui.logo_drafts[&port].dirty);
+        for (action, reason) in [
+            (LogoAction::Upload, "save the uploaded"),
+            (LogoAction::Clear, "remove the saved"),
+        ] {
+            arm_logo(&mut gui, action);
+            gui.confirm_logos();
+            gui.poll_jobs();
+            let error = gui.app.last_error.as_ref().unwrap();
+            assert!(error.contains("printer accepted the data") && error.contains(reason));
+            assert_eq!(std::fs::read(&blocked).unwrap(), b"preserve");
+        }
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn logo_drop_is_scoped_to_the_tab_and_checks_the_total_size() {
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                panic!("The GUI should use the file path.")
+            }
+        }
+        let (mut gui, port, path) = logo_gui("logo_drop");
+        image::GrayImage::new(384, 1024).save(&path).unwrap();
+        let input = || {
+            let mut input = sized(900., 560.);
+            let file = std::sync::Arc::new(Dropped(path.clone()));
+            input.dropped_files = vec![file.clone(), file];
+            input
+        };
+        let ctx = egui::Context::default();
+        gui.tab = Tab::Tools;
+        draw_once(&mut gui, &ctx, input());
+        gui.poll_jobs();
+        assert_eq!(gui.logo_drafts[&port].list.entries().len(), 1);
+        gui.tab = Tab::Settings;
+        arm_logo(&mut gui, LogoAction::Upload);
+        draw_once(&mut gui, &ctx, input());
+        gui.poll_jobs();
+        assert!(gui.pending_logo.is_none());
+        assert_eq!(gui.logo_drafts[&port].list.entries().len(), 2);
+        assert!(gui.app.last_error.as_ref().unwrap().contains("65536"));
+        assert!(!gui.selected_busy());
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }
 
     #[test]

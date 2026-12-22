@@ -1250,7 +1250,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "logo_slot",
         Logo,
         "Logo slot",
-        "The Print stored logo button prints the logo in this slot with FS p n 0, which was tested on an RP332. Select 0 for no logo. Upload logos from the Logo tab in Rongta's PrinterTool because wrongta does not upload or clear logos.",
+        "Choose a slot for the Print stored logo button (FS p n 0, tested on an RP332), or select 0 for none. Upload or clear logos under \"Stored logos\" on the \"Logo / firmware\" tab. Either action replaces all stored logos, including those saved by other programs. Clearing also deletes the saved copies on this PC.",
         Kind::Number {
             min: 0,
             max: 64,
