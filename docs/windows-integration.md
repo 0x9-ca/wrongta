@@ -138,6 +138,35 @@ Tests on an RP332 confirmed that paper save and print width mode each
 affected the printed output even after `ESC @`. For each setting, the
 restore command worked in the same job.
 
+### Stored logos
+
+The profile setting `logo_slot` selects the slot for "Print stored logo".
+To change the images on the selected printer, open "Logo / firmware" in
+Settings and use "Upload to printer" or "Clear all logos" under "Stored
+logos". Clearing writes one blank image measuring 8 by 8 dots.
+
+Uploading or clearing replaces every stored logo, including logos saved by
+other programs. Wrongta cannot read them back to save a copy first. Rongta
+recommends at most 10 writes per day, counting both uploads and clears.
+
+Wrongta sends an upload or clear command only after the printer reports
+that it is online. If either operation is interrupted, switch the printer
+off and on before anything is printed because it may still be waiting for
+image data. This risk is inferred from the data length specified by the
+`FS q` image dimensions, and such a wait has not been observed.
+
+Wrongta accepts up to 64 logos, matching Rongta's own tool. Rongta's
+manual specifies a maximum width of 576 dots for 80 mm paper. Rongta's
+RP80 command set limits height to 288 units of eight dots each (2,304
+dots). Because the RP332's logo memory capacity is untested, Wrongta
+limits the total image data to 65,536 bytes, including padding.
+
+The PNG copies in the settings folder show the last upload that Wrongta
+completed and saved. For example, `logos/<printer>/01-of-03.png` holds
+the first of three logos. The printer may hold different logos if a
+later upload or clear did not finish or if another program changed
+them. A successful clear also deletes the saved copies on this PC.
+
 ### The Rongta property page
 
 `wrongta_ui.dll` implements the UniDrv OEM UI interface (`IPrintOemUI`) and
@@ -367,11 +396,27 @@ Windows USB port and printing through those queues. The tests also covered
 the settings app, saving Windows queue settings for the current user and
 for every user, and saving the cash drawer and panel button settings.
 The paper save and print width mode groups were also tested.
-The GUI's "Print stored logo" button printed the logo stored in slot 1 on
-an RP332. With the RP332 queue empty, the status query (`DLE EOT` 1
+
+In a GUI test on Windows 11 26H2 (x64), a USB RP332 accepted two logos
+(200 x 96 and 200 x 128 dots) in one `FS q` command via "Upload to
+printer". With "Print stored logo", both images printed complete and
+upright from slots 1 and 2. The RP332 stored and printed the second
+logo unchanged even though its data contained byte sequences matching
+ESC/POS real-time commands for drawer pulse, buffer clear, recovery,
+status and power-off.
+
+After Wrongta restarted, the list showed both logos again. "Clear all
+logos" emptied the list and deleted the saved copies. "Print stored logo"
+then printed no logo. With the cover open, the GUI refused an upload
+and reported that the printer was not ready and nothing was sent.
+
+Interrupted uploads and larger logos remain untested.
+
+With the RP332 queue empty, the status query (`DLE EOT` 1
 through 4) reported "online" with paper loaded and "offline, paper out"
-after the roll was removed. Replies for other states, such as an open
-cover or an error, remain unverified.
+after the roll was removed. With the cover open, `DLE EOT 1` reported
+"offline". Replies to requests 2 through 4 with the cover open and
+replies for other states, such as an error, remain unverified.
 
 CI runs the host tests on Linux, builds the x86, x64 and ARM64 packages
 and tests the removal of the old `Ports` key and of old Wi-Fi keys against

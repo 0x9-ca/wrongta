@@ -19,8 +19,8 @@ Windows assigns to each printer, such as `USB001` and `USB003`. See
 > printer on its Windows USB port, and printing through both queues. Testing
 > also covered the settings app, saving Windows queue settings for the
 > current user and for every user, saving the cash drawer and panel button
-> settings, and the paper save and print width mode groups. The GUI's
-> "Print stored logo" button printed the logo stored in slot 1 on an RP332.
+> settings, the paper save and print width mode groups, and
+> [stored logos](#stored-logos) on one RP332.
 > The x86 and ARM64 packages have been built and have never been run. See
 > [Known limitations](#known-limitations--not-yet-verified-on-hardware).
 
@@ -635,16 +635,60 @@ Ethernet MAC address and alarm settings remain unverified on the RP332.
 * Sound and light alarm (beep, light), and a cutter count query that logs
   the raw answer.
 
-The "Print stored logo" button (Settings, Logo) sends `FS p n 0` for the
-selected slot. wrongta does not upload or clear logos because either
-operation rewrites every slot at once. Upload logos from the Logo tab in
-Rongta's PrinterTool.
-
 The printer cannot report any of these values back. The app keeps the
 values in the editor until you change or reload them. Save the profile to
 keep them and note the old values from the self-test page before applying
 a group. The `1F 77` command is never sent: Rongta uses it for
 Wi-Fi and for the "76 mm paper mode" of other models.
+
+### Stored logos
+
+In Settings, open "Logo / firmware" and find "Stored logos". Add images in
+slot order, starting with slot 1. Choose "Upload to printer" to send the
+list or "Clear all logos" to write one blank image measuring 8 by 8 dots.
+
+Uploading or clearing replaces every stored logo, including logos saved by
+other programs. Wrongta cannot read them back to save a copy first. Rongta
+recommends at most 10 writes per day, counting both uploads and clears.
+
+Check the list before you confirm, and keep the printer on until the
+operation finishes.
+
+Wrongta sends an upload or clear command only after the printer reports
+that it is online. If either operation is interrupted, switch the printer
+off and on before anything is printed because it may still be waiting for
+image data. This risk is inferred from the data length specified by the
+`FS q` image dimensions, and such a wait has not been observed.
+
+To check the result, select a slot and click "Print stored logo"
+(`FS p n 0`). Selecting 0 disables the button.
+
+Wrongta accepts up to 64 logos, matching Rongta's own tool. Rongta's
+manual specifies a maximum width of 576 dots for 80 mm paper. Rongta's
+RP80 command set limits height to 288 units of eight dots each (2,304
+dots). Because the RP332's logo memory capacity is untested, Wrongta
+limits the total image data to 65,536 bytes, including padding.
+
+The PNG copies in the settings folder show the last upload that Wrongta
+completed and saved. For example, `logos/<printer>/01-of-03.png` holds
+the first of three logos. The printer may hold different logos if a
+later upload or clear did not finish or if another program changed
+them. A successful clear also deletes the saved copies on this PC.
+
+In a GUI test on Windows 11 26H2 (x64), a USB RP332 accepted two logos
+(200 x 96 and 200 x 128 dots) in one `FS q` command via "Upload to
+printer". With "Print stored logo", both images printed complete and
+upright from slots 1 and 2. The RP332 stored and printed the second
+logo unchanged even though its data contained byte sequences matching
+ESC/POS real-time commands for drawer pulse, buffer clear, recovery,
+status and power-off.
+
+After Wrongta restarted, the list showed both logos again. "Clear all
+logos" emptied the list and deleted the saved copies. "Print stored logo"
+then printed no logo. With the cover open, the GUI refused an upload
+and reported that the printer was not ready and nothing was sent.
+
+Interrupted uploads and larger logos remain untested.
 
 ### Not supported on the RP332
 
@@ -681,7 +725,8 @@ exports as secrets, or clear the key before sharing them.
 | Send settings | "Send now (lasts until the next job)" sends settings without saving | `settings apply` sends settings without saving |
 | `default.ini` | cannot be edited (Save and Load need a selected printer) | used whenever no printer is selected |
 | Export/import path | The default path is `rongta-settings.ini` in the GUI's working directory. The property page starts the GUI in `%ProgramFiles%\Wrongta`, so use an absolute path to select another folder. | The CLI uses the `--file` path. |
-| Barcode, QR, logo, formatted text, editable test page, built-in self test | Tools page and the "Self test" button on the Dashboard | not available (use `send`) |
+| Stored logos | Open "Logo / firmware" in Settings to upload, clear or print stored logos. | The CLI has no dedicated command for stored logos. |
+| Barcode, QR, direct image printing, formatted text, editable test page, built-in self test | Tools page and the "Self test" button on the Dashboard | not available (use `send`) |
 
 ## Installing the printers in Windows
 
@@ -926,10 +971,11 @@ The following items remain unverified on hardware.
 * The optional Rongta property page, including "Open full tool", saving
   from an unelevated property sheet and whether Windows loads
   `wrongta_ui.dll` inside `spoolsv.exe`
-* `DLE EOT` replies for other printer states, such as an open cover or
-  an error. With the RP332 queue empty, the status query (`DLE EOT` 1
-  through 4) reported "online" with paper loaded and "offline, paper
-  out" after the roll was removed.
+* Replies to `DLE EOT` 2 through 4 with the cover open and replies for
+  other printer states, such as an error, remain unverified. With the
+  RP332 queue empty, the status query (`DLE EOT` 1 through 4) reported
+  "online" with paper loaded and "offline, paper out" after the roll was
+  removed. With the cover open, `DLE EOT 1` reported "offline".
 * Raster band spacing, per-page feed and cut order, and paper sizes with
   the generated GPD
 * Whether `wrongta-gui` starts in VMs, Remote Desktop sessions and on ARM64
