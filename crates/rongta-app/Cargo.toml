@@ -18,4 +18,5 @@ windows-sys = { workspace = true, features = [
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_System_Services",
 ] }

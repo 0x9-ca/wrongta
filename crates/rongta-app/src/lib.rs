@@ -65,13 +65,23 @@ pub trait Backend {
         conn.set_timeout(timeout);
         Ok(conn)
     }
+
+    /// Open the printer for the four real-time DLE EOT status requests.
+    fn open_for_status(
+        &mut self,
+        printer: &UsbPrinter,
+        timeout: Duration,
+    ) -> Result<Box<dyn Connection>, String> {
+        self.open_with_timeout(printer, timeout)
+    }
 }
 
 /// [`Backend`] backed by `rongta-usb`.
 ///
 /// Each connection holds a [`DeviceLock`] to coordinate access among
 /// Wrongta programs. Windows printing does not take this lock, so
-/// [`spooler::check_idle`] checks for queued jobs before the printer opens.
+/// the backend blocks access during active jobs. While a job waits for
+/// the printer to recover, only real-time status requests can proceed.
 /// A job that starts after the check can still interleave with commands.
 /// The backend verifies the selected device's identity while the handle is open.
 pub struct UsbBackend;
@@ -148,6 +158,24 @@ impl Backend for UsbBackend {
         printer: &UsbPrinter,
         timeout: Duration,
     ) -> Result<Box<dyn Connection>, String> {
+        Self::open_checked(printer, timeout, false)
+    }
+
+    fn open_for_status(
+        &mut self,
+        printer: &UsbPrinter,
+        timeout: Duration,
+    ) -> Result<Box<dyn Connection>, String> {
+        Self::open_checked(printer, timeout, true)
+    }
+}
+
+impl UsbBackend {
+    fn open_checked(
+        printer: &UsbPrinter,
+        timeout: Duration,
+        status_only: bool,
+    ) -> Result<Box<dyn Connection>, String> {
         let port = &printer.port_name;
         let lock = DeviceLock::for_printer(printer, timeout).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
@@ -159,7 +187,7 @@ impl Backend for UsbBackend {
                 format!("cannot lock {port}: {e}")
             }
         })?;
-        spooler::check_idle(printer)?;
+        spooler::check_idle(printer, status_only)?;
         let mut conn = rongta_usb::Connection::open_printer(printer)
             .map_err(|e| format!("cannot open {port}: {e}"))?;
         conn.set_timeout(timeout);
@@ -718,7 +746,7 @@ impl App {
     /// received are kept in [`App::status_raw`]. The decoded report is
     /// stored and returned only when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
-        let mut conn = self.open(backend)?;
+        let mut conn = backend.open_for_status(self.require_printer()?, self.timeout)?;
         let mut report = StatusReport::default();
         let mut raw = [None; 4];
         let mut failures = Vec::new();
@@ -1719,6 +1747,73 @@ mod tests {
         );
         assert!(app.registry_overrides(&port, &current).is_empty());
         let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn only_query_status_uses_the_relaxed_rule_for_waiting_jobs() {
+        struct RecordingBackend {
+            mock: MockBackend,
+            calls: Vec<&'static str>,
+        }
+
+        impl Backend for RecordingBackend {
+            fn printers(&mut self) -> Result<Vec<UsbPrinter>, String> {
+                self.mock.printers()
+            }
+
+            fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
+                self.calls.push("open");
+                self.mock.open(printer)
+            }
+
+            fn open_with_timeout(
+                &mut self,
+                printer: &UsbPrinter,
+                timeout: Duration,
+            ) -> Result<Box<dyn Connection>, String> {
+                self.calls.push("open_with_timeout");
+                self.mock.open_with_timeout(printer, timeout)
+            }
+
+            fn open_for_status(
+                &mut self,
+                printer: &UsbPrinter,
+                timeout: Duration,
+            ) -> Result<Box<dyn Connection>, String> {
+                self.calls.push("open_for_status");
+                self.mock.open_for_status(printer, timeout)
+            }
+        }
+
+        let (mut app, mock) = app_with_one("status_open");
+        for _ in 0..4 {
+            mock.answer(&[HEALTHY]);
+        }
+        let mut backend = RecordingBackend {
+            mock,
+            calls: Vec::new(),
+        };
+        app.query_status(&mut backend).unwrap();
+        assert_eq!(std::mem::take(&mut backend.calls), ["open_for_status"]);
+
+        app.write(&mut backend, b"test").unwrap();
+        assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
+
+        app.apply_settings(&mut backend).unwrap();
+        assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
+
+        app.apply_group(&mut backend, rongta_settings::ConfigGroup::PaperSave)
+            .unwrap();
+        assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
+
+        app.set_setting("logo_slot", SettingValue::Number(3))
+            .unwrap();
+        app.print_stored_logo(&mut backend).unwrap();
+        assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
+
+        backend.mock.answer(&[1]);
+        app.query_cutter_counter(&mut backend).unwrap();
+        assert_eq!(backend.calls, ["open_with_timeout"]);
     }
 
     #[test]

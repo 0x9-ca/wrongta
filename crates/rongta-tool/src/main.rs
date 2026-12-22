@@ -22,8 +22,9 @@
 //!
 //! [`UsbBackend`] holds the device lock to coordinate access among Wrongta
 //! programs. Windows printing does not take the lock, so
-//! [`rongta_app::spooler::check_idle`] checks for queued jobs before the
-//! printer opens. A job that starts later can still interleave with commands.
+//! the backend blocks access during active jobs. Only real-time status
+//! requests can proceed while a job waits for the printer to recover.
+//! A job that starts after the check can still interleave with commands.
 //! The backend verifies the device identity after opening the printer and
 //! uses `--timeout` for the lock wait and I/O.
 
