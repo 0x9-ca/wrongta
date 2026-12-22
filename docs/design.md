@@ -361,6 +361,11 @@ the first of three logos. The printer may hold different logos if a
 later upload or clear did not finish or if another program changed
 them. A successful clear also deletes the saved copies on this PC.
 
+An elevated GUI neither opens the saved copies nor uploads or clears logos
+if the user's token is split (`TokenElevationTypeFull`). Unelevated
+programs of that user can change the profile and could redirect the folder.
+If Windows cannot report the token type, the controls stay off as well.
+
 In a GUI test on Windows 11 26H2 (x64), a USB RP332 accepted two logos
 (200 x 96 and 200 x 128 dots) in one `FS q` command via "Upload to
 printer". With "Print stored logo", both images printed complete and

@@ -1177,6 +1177,9 @@ pub struct RongtaGui {
     /// section of the saved settings.
     settings_queue_tab: bool,
     logo_drafts: HashMap<String, LogoDraft>,
+    /// Leave the saved logo copies and the logos in the printer alone (see
+    /// [`logos_unsafe`]).
+    logos_blocked: bool,
     // Keep at most one more drop per printer while its files are being read.
     queued_drops: HashMap<String, (Vec<PathBuf>, u32)>,
     pending_logo: Option<LogoConfirmation>,
@@ -1361,6 +1364,22 @@ fn preview_image(entry: &stored_logos::Entry) -> egui::ColorImage {
     )
 }
 
+const LOGOS_BLOCKED: &str = "Wrongta is running as administrator, so it cannot upload or clear logos. The copies are kept in a folder that other programs of this user can change. Close Wrongta and start it normally to manage stored logos.";
+
+/// The logo copies are created, renamed and deleted in the user's profile.
+/// With administrator rights, a program that runs without them could redirect
+/// that folder and have other files changed. An upload without its copies
+/// would leave an outdated list, so all of it is off in that case.
+#[cfg(windows)]
+fn logos_unsafe() -> bool {
+    rongta_app::elevate::shares_profile_with_unelevated().unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn logos_unsafe() -> bool {
+    false
+}
+
 impl RongtaGui {
     fn prepare_logo_check(&mut self) -> Result<LogoConfirmation, String> {
         if self.app.printers.is_empty() {
@@ -1526,7 +1545,8 @@ impl RongtaGui {
         let Some(armed) = self.pending_logo.take() else {
             return;
         };
-        if self.tab != Tab::Settings
+        if self.logos_blocked
+            || self.tab != Tab::Settings
             || self.settings_queue_tab
             || self.settings_section != Section::Logo
             || !self.device_ready()
@@ -1609,6 +1629,12 @@ impl RongtaGui {
 
     fn stored_logos_ui(&mut self, ui: &mut egui::Ui) {
         ui.strong("Stored logos");
+        if self.logos_blocked {
+            self.pending_logo = None;
+            ui.ctx().input_mut(|input| input.raw.dropped_files.clear());
+            ui.label(LOGOS_BLOCKED);
+            return;
+        }
         let printer = self.app.selected_printer().cloned();
         let port = printer
             .as_ref()
@@ -1792,6 +1818,8 @@ impl RongtaGui {
             wifi_override: None,
             settings_queue_tab: false,
             logo_drafts: HashMap::new(),
+            // Tests set this themselves, whatever rights they run with.
+            logos_blocked: !cfg!(test) && logos_unsafe(),
             queued_drops: HashMap::new(),
             pending_logo: None,
             pending_group: None,
@@ -6721,6 +6749,45 @@ mod tests {
             egui::Shape::Text(text) => Some(text.galley.text()),
             _ => None,
         }).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn an_elevated_gui_leaves_the_logo_copies_alone() {
+        let (mut gui, port, _) = logo_gui("elevated_logos");
+        let list = gui.logo_drafts[&port].list.clone();
+        stored_logos::save(&gui.app.settings_dir, &port, &list).unwrap();
+        // Opening the store would delete this leftover of an interrupted save.
+        let saved = std::fs::read_dir(gui.app.settings_dir.join("logos"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        let staging = PathBuf::from(format!("{}._new", saved.display()));
+        std::fs::create_dir(&staging).unwrap();
+        let folders = || {
+            let mut names: Vec<_> = std::fs::read_dir(staging.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = folders();
+        gui.logos_blocked = true;
+        gui.logo_drafts.clear();
+        let text = logo_text(&mut gui, &egui::Context::default());
+        assert!(text.contains("running as administrator"), "{text}");
+        assert!(!text.contains("Upload to printer"), "{text}");
+        assert!(gui.logo_drafts.is_empty() && gui.jobs.is_idle());
+
+        gui.logo_drafts.insert(port.clone(), LogoDraft { list, ..Default::default() });
+        for action in [LogoAction::Upload, LogoAction::Clear] {
+            arm_logo(&mut gui, action);
+            gui.confirm_logos();
+            assert!(gui.jobs.is_idle() && gui.logo_drafts[&port].writing.is_none());
+        }
+        assert_eq!(folders(), before);
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
     #[test]

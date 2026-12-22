@@ -695,6 +695,11 @@ and reported that the printer was not ready and nothing was sent.
 
 Interrupted uploads and larger logos remain untested.
 
+Uploading and clearing are off while Wrongta runs as administrator and
+other programs of the same user do not, because those programs could
+redirect the folder that holds the saved copies. Start Wrongta normally to
+manage stored logos. "Print stored logo" still works.
+
 ### Not supported on the RP332
 
 No working command is known for these settings, so they are stored in
