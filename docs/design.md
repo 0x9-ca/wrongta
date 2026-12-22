@@ -139,25 +139,61 @@ The GUI and CLI wait up to their I/O timeout for the lock. They report
 Windows' USB port monitor does not take this lock. After acquiring it,
 `UsbBackend` calls `rongta_app::spooler::check_idle` before opening the
 device. For a known USB port, the check examines jobs in every local
-queue that uses the port.
+queue that uses the port and decides once per queue.
 
 * A job with the printing flag or any unknown status flag blocks both
   commands and status queries. If Windows still marks a stopped job as
   printing, even a status query could insert bytes into the job's raster
   data.
 * In the absence of those flags, finished jobs, paused jobs and jobs in
-  paused queues allow direct access. A job stopped by a printer fault
-  allows status queries but blocks commands because Windows can resume
-  it automatically. All other active jobs block both operations.
+  paused queues allow direct access. A job marked as deleted, printed or
+  complete counts as finished unless it is spooling or restarting.
+  Windows can mark a job as retained while it is still printing, so a
+  job marked only as retained blocks both commands and status queries in
+  an unpaused queue. If such a job remains in the queue after it has
+  printed, remove it to restore access. Wrongta ignores the retained
+  flag when other flags are set. Jobs in any other active state always
+  block access.
+* If the printer option "Hold mismatched documents" is on, Windows holds
+  a job whose settings do not match the printer. A held job alone allows
+  a status query, as does a job stopped by a printer fault. A spooling or
+  restarting job counts as stopped if Windows reports a fault for it.
+  Windows can skip a held job and start the next one.
+* A waiting job (status exactly `0`) blocks the query even behind a held
+  job unless a printer fault has stopped an earlier job that Windows
+  does not hold. In a queue with one port, this exception lets users
+  check whether the printer has run out of paper while later jobs wait.
+  In a queue with several ports, any waiting job blocks the query
+  because Windows can send it to this port.
+  Any held, stopped, waiting or active job blocks all other commands.
 * If queue enumeration reports that the RPC server is unavailable and
   Windows confirms that the Print Spooler has stopped, the check treats
   the port as idle. Other failures to read queues or jobs block access.
 
-For a stopped job, the refusal message lists each cause Windows reports,
-even when the printing flag remains set. The printer may be out of paper
-or offline, user action may be needed, or a printer error may have occurred.
-The message treats a blocked queue as a printer error. When Windows reports
-no such cause, the busy message gives the queue name and job count.
+Wrongta does not query the printer while a job has the printing flag
+set. Windows may have sent only part of the job, so a query could
+corrupt it. Without a query, Wrongta cannot read the paper status from
+the printer and can identify an out-of-paper condition only if Windows
+reports it for the job. The rule for stopped jobs applies only after
+Windows clears the printing flag.
+
+In an RP332 test with the paper out and more jobs waiting, Windows kept
+the printing flag set on the first job for the full 150 seconds of
+observation and reported no fault for the job or printer. Wrongta refused
+the status query, and the slips printed intact after the paper was
+replaced.
+
+If a queue blocks access and Windows is not printing normally in that
+queue, the refusal message lists each cause Windows reports for the
+stopped job, even if its printing flag remains set. The printer may be
+out of paper or offline, user action may be needed, a printer error may
+have occurred, or the printer driver may be unable to print the job.
+When Windows reports no such cause, the busy message gives the queue
+name and job count. Because Windows does not always report these
+problems, the busy message also advises users to check the paper, cover
+and power if the printer has stopped and to remove any printed document
+that remains in the queue. For a queue with several ports, the message
+names the queue because the stopped job can belong to another port.
 
 A job that starts or resumes after the check can still interleave with a
 command.
@@ -318,7 +354,8 @@ Rules:
   value has a mode command. It rejects actions, unsupported settings,
   stored-only settings and any other value it cannot send. For a
   configuration setting, it directs the user to the group's Apply button
-  in the GUI because the printer stores the whole group together.
+  in the GUI so the user can see the exact bytes and a warning before
+  the GUI sends anything.
 * Windows profiles live in `%APPDATA%\Wrongta`. Other hosts use
   `$XDG_CONFIG_HOME/wrongta` or `~/.config/wrongta`. The fallback without
   these environment variables is a relative `wrongta` folder.
@@ -729,14 +766,17 @@ and package signature verification. Clippy is a manual step
   printers covered driver installation, creation of one queue per printer
   on its Windows USB port, printing through both queues and the settings
   app. They also covered saving queue settings for the current user and
-  for every user, saving cash drawer and panel button settings, printing
-  a stored logo with `FS p n 0` and applying the paper save and print
-  width mode groups.
+  for every user, saving cash drawer and panel button settings and
+  applying the paper save and print width mode groups. The GUI's "Print
+  stored logo" button printed the logo stored in slot 1 on an RP332.
+  With the RP332 queue empty, the status query (`DLE EOT` 1 through 4)
+  reported "online" with paper loaded and "offline, paper out" after the
+  roll was removed. Replies for other states, such as an open cover or
+  an error, remain unverified.
 * The 1284 IOCTL response format and length-prefix heuristics, the
   `CancelIoEx` cancellation and completion path, partial-write counts,
   cross-session `DeviceLock` behaviour and its DACL remain unverified.
   Warnings for unmatched queues and moves between USB ports remain
-  unverified on hardware. Other unverified cases include
-  the OEM UI page and its GUI launch with pinned handles,
-  `DLE EOT` responses from Rongta firmware, and the exact per-page feed
-  and cut order, paper sizes and blank-band spacing on UniDrv.
+  unverified on hardware. Other unverified cases include the OEM UI
+  page and its GUI launch with pinned handles, and the exact per-page
+  feed and cut order, paper sizes and blank-band spacing on UniDrv.

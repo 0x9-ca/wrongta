@@ -126,8 +126,9 @@ Ethernet address, Ethernet MAC address and the sound and light alarm.
 `settings set --apply` rejects any setting or value it cannot send before
 saving or sending anything. This includes actions, unsupported settings,
 settings stored only in the profile and individual settings in configuration
-groups. Because the printer stores each group as a unit, check all values
-in the group and use its Apply button in the GUI.
+groups. Check all values in the group first, then use its Apply button
+in the GUI, which shows the exact bytes and a warning before sending
+anything.
 
 Density, speed, heat, page mode, the TCP port and Wi-Fi are not supported
 on the RP332 and never sent. The user's INI profile stores the Wi-Fi key
@@ -172,20 +173,56 @@ list with `--port`. Windows queue matching ignores letter case.
 If Windows cannot distinguish printers by USB serial number, their queues
 follow the USB sockets. Keep each printer in its assigned socket.
 
-Before opening a printer directly, the GUI and CLI check local queues
-that use its USB port. Wrongta blocks commands and real-time status queries
-while Windows marks a job as printing, even if the job has stopped, because
-a query could insert bytes into the print data. Unknown job status flags
-also block both operations.
+Before opening a printer directly, the GUI and CLI check local queues on
+its USB port. Wrongta decides once per queue. A printing flag,
+an unknown status flag or any other active state blocks all direct access
+because even a status query could insert bytes into print data.
+Otherwise, finished jobs, paused jobs and jobs in paused queues allow
+direct access. A job marked as deleted, printed or complete counts as
+finished unless it is spooling or restarting. Windows can mark a job as
+retained while it is still printing, so a job marked only as retained
+blocks both commands and status queries in an unpaused queue. If such a
+job remains in the queue after it has printed, remove it to restore
+access. Wrongta ignores the retained flag when other flags are set.
 
-Once Windows clears the printing flag, a stopped job allows real-time
-status queries but still blocks other commands because Windows resumes
-the job automatically. Finished and paused jobs leave the port free.
+If the printer option "Hold mismatched documents" is on, Windows holds
+a job whose settings do not match the printer. A held job alone allows
+a real-time status query, as does a job stopped by a printer fault. A
+spooling or restarting job counts as stopped if Windows reports a
+fault for it. Windows can skip a held job and start the next one.
 
-When a stopped job blocks access, the message says whether Windows
-reports that the printer is out of paper or offline, that user action is
-needed or that a printer error has occurred. If Windows reports no such
-cause for a busy port, the message lists the port, queue and job count.
+A waiting job (status exactly `0`) blocks the query even behind a held
+job unless a printer fault has stopped an earlier job that Windows
+does not hold. In a queue with one port, this exception lets you check
+whether the printer has run out of paper while later jobs wait. In a
+queue with several ports, any waiting job blocks the query because
+Windows can send it to this port.
+Any held, stopped, waiting or active job blocks all other commands.
+
+Wrongta does not query the printer while a job has the printing flag
+set. Windows may have sent only part of the job, so a query could
+corrupt it. Without a query, Wrongta cannot read the paper status from
+the printer and can identify an out-of-paper condition only if Windows
+reports it for the job. The rule for stopped jobs applies only after
+Windows clears the printing flag.
+
+In an RP332 test with the paper out and more jobs waiting, Windows kept
+the printing flag set on the first job for the full 150 seconds of
+observation and reported no fault for the job or printer. Wrongta refused
+the status query, and the slips printed intact after the paper was
+replaced.
+
+If a queue blocks access and Windows is not printing normally in that
+queue, the message lists each cause Windows reports for the stopped job.
+The printer may be out of paper or offline, user action may be needed, a
+printer error may have occurred, or the printer driver may be unable to
+print the job. If Windows reports no such cause, the busy message gives
+the port, queue and job count. Because Windows does not always report
+these problems, the busy message also advises users to check the paper,
+cover and power if the printer has stopped and to remove any printed
+document that remains in the queue. For a queue with several ports, the
+message names the queue because the stopped job can belong to another
+port.
 
 If the spooler is unreachable, Wrongta treats the port as idle only when
 Windows confirms that the Print Spooler service has stopped. Windows
@@ -329,8 +366,12 @@ USB covered driver installation, creation of one queue per printer on its
 Windows USB port and printing through those queues. The tests also covered
 the settings app, saving Windows queue settings for the current user and
 for every user, and saving the cash drawer and panel button settings.
-Printing a stored logo with `FS p n 0` and the paper save and print width
-mode groups were also tested.
+The paper save and print width mode groups were also tested.
+The GUI's "Print stored logo" button printed the logo stored in slot 1 on
+an RP332. With the RP332 queue empty, the status query (`DLE EOT` 1
+through 4) reported "online" with paper loaded and "offline, paper out"
+after the roll was removed. Replies for other states, such as an open
+cover or an error, remain unverified.
 
 CI runs the host tests on Linux, builds the x86, x64 and ARM64 packages
 and tests the removal of the old `Ports` key and of old Wi-Fi keys against
@@ -342,7 +383,7 @@ The following items also remain unverified.
 
 * The IEEE-1284 ID IOCTL (`0x220034`) and its response format, overlapped
   I/O, cancellation, partial writes, the device lock across sessions and
-  its DACL, and `DLE EOT` responses from Rongta firmware.
+  its DACL.
 * The Rongta property page and its GUI launch,
   UniDrv raster band spacing, per-page feed and cut order, and paper sizes.
 * Whether paper save and print width mode persist after power-off.
