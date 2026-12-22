@@ -21,9 +21,26 @@
 //! ```
 //!
 //! [`UsbBackend`] holds the device lock to coordinate access among Wrongta
-//! programs. Windows printing does not take the lock, so
-//! the backend blocks access during active jobs. Only real-time status
-//! requests can proceed while a job waits for the printer to recover.
+//! programs. Windows printing does not take the lock, so the backend checks
+//! each local queue on the port once. A printing flag, an unknown
+//! status flag or any other active state blocks direct access.
+//! Otherwise, finished jobs, paused jobs and jobs in paused queues allow
+//! access.
+//! If the printer option "Hold mismatched documents" is on, Windows holds
+//! a job whose settings do not match the printer. A held job alone allows
+//! a status query, as does a job stopped by a printer fault. A spooling
+//! or restarting job counts as stopped if Windows reports a fault for it.
+//! Windows can skip a held job and start the next one. A waiting job
+//! (status exactly `0`) blocks the query even behind a held job unless a
+//! printer fault has stopped an earlier job that Windows does not hold.
+//! In a queue with one port, this exception lets users check whether the
+//! printer has run out of paper while later jobs wait. In a queue with
+//! several ports, any waiting job blocks the query because Windows can
+//! send it to this port. Any held, stopped, waiting or active job blocks
+//! all other commands. If a queue blocks access and Windows is not
+//! printing normally there, the message lists each cause Windows reports
+//! for the stopped job. For a queue with several ports, the message names
+//! the queue because the stopped job can belong to another port.
 //! A job that starts after the check can still interleave with commands.
 //! The backend verifies the device identity after opening the printer and
 //! uses `--timeout` for the lock wait and I/O.
@@ -765,11 +782,11 @@ fn set_one(
                     .into_iter()
                     .find(|group| group.ids().contains(&id))
                     .ok_or_else(|| format!("No configuration group is defined for {id}."))?;
+                let label = group.label();
                 return Err(format!(
-                    "The printer stores the whole {} group together. Check all its values \
-                     first, then use the GUI's Apply {} button.",
-                    group.label(),
-                    group.label()
+                    "Only the GUI sends settings for the {label} group because it shows the exact \
+                     bytes and a warning before sending anything. Check all values in the group \
+                     first, then use the GUI's \"Apply {label}\" button."
                 ));
             }
             Apply::Unsupported => return Err(format!("The RP332 does not support {id}.")),
@@ -1787,12 +1804,29 @@ mod tests {
         for (id, value, reason) in [
             ("density", "3", "does not support"),
             ("auto_cut", "on", "without a printer command"),
-            ("paper_save_top", "on", "Apply paper save"),
-            ("network_dhcp", "on", "Apply Ethernet address"),
             ("paper_width", "58", "no printer connected"),
         ] {
             let err = set_one(&mut app, id, value, true, |_, _| unreachable!()).unwrap_err();
             assert!(err.contains(reason), "{err}");
+            assert!(!app.dirty);
+        }
+        for (id, value, label) in [
+            ("black_mark", "on", "black mark"),
+            ("paper_save_top", "on", "paper save"),
+            ("print_width_mode", "80", "print width mode"),
+            ("network_dhcp", "on", "Ethernet address"),
+            ("network_mac", "02-11-22-33-44-55", "Ethernet MAC address"),
+            ("alarm_beep", "on", "sound and light alarm"),
+        ] {
+            let err = set_one(&mut app, id, value, true, |_, _| unreachable!()).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "Only the GUI sends settings for the {label} group because it shows the exact \
+                     bytes and a warning before sending anything. Check all values in the group \
+                     first, then use the GUI's \"Apply {label}\" button."
+                )
+            );
             assert!(!app.dirty);
         }
         assert!(!app.default_profile_path().exists());
