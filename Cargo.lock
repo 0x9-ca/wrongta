@@ -1951,6 +1951,7 @@ dependencies = [
  "rongta-escpos",
  "rongta-settings",
  "rongta-usb",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1976,16 +1977,6 @@ dependencies = [
  "rongta-app",
  "rongta-driver",
  "rongta-escpos",
- "rongta-monreg",
- "rongta-settings",
- "rongta-usb",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rongta-mon"
-version = "0.3.0"
-dependencies = [
  "rongta-monreg",
  "rongta-settings",
  "rongta-usb",
@@ -2025,8 +2016,10 @@ dependencies = [
 name = "rongta-ui"
 version = "0.3.0"
 dependencies = [
+ "rongta-app",
  "rongta-monreg",
  "rongta-settings",
+ "rongta-usb",
  "windows-sys 0.61.2",
 ]
 

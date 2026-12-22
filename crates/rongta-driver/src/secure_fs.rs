@@ -23,10 +23,19 @@
 //! `TrustedInstaller`. A target that is in use (a loaded
 //! DLL or a running exe) is first renamed aside and scheduled for deletion
 //! at the next reboot.
+//!
+//! Every file is installed from one open handle: the source is opened once,
+//! sharing only reading (so it cannot be written, renamed or deleted while
+//! it is open), and the architecture check and the copy both read from that
+//! handle. Payload files from the release package
+//! ([`install_payload`]) and their folder must in addition be owned by and
+//! writable only by `SYSTEM`, `Administrators` or `TrustedInstaller`.
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -38,8 +47,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_USER_MAPPED_FILE, HANDLE, HLOCAL,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SetNamedSecurityInfoW,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, GetAce, GetAclInformation, LookupAccountNameW, ACE_HEADER,
+    ACL_SIZE_INFORMATION,
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
@@ -48,14 +62,17 @@ use windows_sys::Win32::Security::{
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    CreateDirectoryW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use crate::arch::{check_pe_machine, Machine};
+use rongta_usb::trust;
 
 /// Owner and DACL of installer-owned directories (see the module
 /// documentation). `0x1200a9` is `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`.
@@ -403,7 +420,7 @@ pub(crate) fn unique_suffix() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-/// Outcome of [`install_file`].
+/// [`install_payload`] reports how it handled the target file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileUpdate {
     /// The target did not exist and was created.
@@ -424,16 +441,6 @@ pub(crate) enum FileUpdate {
     },
 }
 
-impl FileUpdate {
-    /// True when the target's contents changed.
-    pub(crate) fn changed(&self) -> bool {
-        matches!(
-            self,
-            FileUpdate::Created | FileUpdate::Replaced | FileUpdate::ReplacedInUse { .. }
-        )
-    }
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a
@@ -444,8 +451,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+/// Compare the open source with the file at `b`, from the start of both.
+fn same_contents(fa: &mut fs::File, b: &Path) -> io::Result<bool> {
+    fa.rewind()?;
+    let mut fb = fs::File::open(b)?;
     if fa.metadata()?.len() != fb.metadata()?.len() {
         return Ok(false);
     }
@@ -485,6 +494,17 @@ fn move_file(from: &Path, to: Option<&Path>, flags: u32) -> io::Result<()> {
     }
 }
 
+/// Write the whole open `source` into the new file `temp`.
+fn copy_open_file(source: &mut fs::File, temp: &Path) -> io::Result<()> {
+    source.rewind()?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
+    io::copy(source, &mut out)?;
+    out.sync_all()
+}
+
 fn is_in_use_error(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error().map(|c| c as u32),
@@ -492,33 +512,295 @@ fn is_in_use_error(e: &io::Error) -> bool {
     )
 }
 
-/// Check that `path` is a PE image for `machine`.
-pub(crate) fn check_binary(path: &Path, machine: Machine) -> Result<(), String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    check_pe_machine(&mut file, machine)
-        .map_err(|e| format!("{} cannot be installed: {e}", path.display()))
+/// Open a file to install from. Other openers may only read it while it is
+/// open: it cannot be written, renamed or deleted until the copy is done. A
+/// link is opened as itself and refused instead of followed.
+fn open_source(path: &Path) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if is_reparse_point(&meta) {
+        return Err(format!("{} is a link or junction", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    Ok(file)
 }
 
-/// Install `source` as `dir\name`.
+/// Open the folder of a payload file. Files inside may still change (the
+/// DACL check decides who can do that), but the folder itself cannot be
+/// renamed, deleted or replaced while it is open. A junction is opened as
+/// itself and refused.
+fn open_source_dir(path: &Path) -> Result<fs::File, String> {
+    let dir = fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("cannot open the folder {}: {e}", path.display()))?;
+    let meta = dir
+        .metadata()
+        .map_err(|e| format!("cannot read the folder {}: {e}", path.display()))?;
+    if is_reparse_point(&meta) {
+        return Err(format!("{} is a link or junction", path.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", path.display()));
+    }
+    Ok(dir)
+}
+
+/// SID as an `S-1-...` string.
 ///
-/// `dir` must be trusted (a system directory or one secured with
-/// [`ensure_secure_dir`]). When `machine` is given, `source` must be a PE
-/// image for that architecture.
-pub(crate) fn install_file(
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: valid SID, the string is freed with LocalFree.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return None;
+    }
+    let _free = LocalBox(text.cast());
+    let mut len = 0usize;
+    // SAFETY: NUL-terminated string from ConvertSidToStringSidW.
+    unsafe {
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(text, len)))
+    }
+}
+
+/// Check the object behind an open handle: owned by SYSTEM, Administrators
+/// or TrustedInstaller, and no DACL entry lets any other account write to
+/// it (see [`trust::ace_grants_untrusted_write`]).
+fn check_trusted(handle: &fs::File, path: &Path) -> Result<(), String> {
+    check_trusted_with(handle, path, &[], UNPACK_HINT)
+}
+
+/// [`check_trusted`] that also accepts write rights of `also_allowed` (SID
+/// strings) and ends its messages with `hint`.
+fn check_trusted_with(
+    handle: &fs::File,
+    path: &Path,
+    also_allowed: &[String],
+    hint: &str,
+) -> Result<(), String> {
+    let what = path.display();
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: valid handle, the descriptor is freed by LocalBox and owner
+    // and dacl point into it.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _free = LocalBox(descriptor);
+    if rc != 0 {
+        return Err(format!(
+            "cannot read the security of {what}: {}",
+            io::Error::from_raw_os_error(rc as i32)
+        ));
+    }
+    // SAFETY: owner points into the descriptor.
+    let owner_sid = (!owner.is_null())
+        .then(|| unsafe { sid_string(owner) })
+        .flatten();
+    if !owner_sid.as_deref().is_some_and(trust::is_trusted_sid) {
+        return Err(format!(
+            "{what} is owned by {}, not by the administrators. {hint}",
+            owner_sid.as_deref().unwrap_or("an unknown account")
+        ));
+    }
+    if dacl.is_null() {
+        return Err(format!("{what} has no access control list. {hint}"));
+    }
+    // SAFETY: plain-data Win32 struct for which all-zero is valid.
+    let mut sizes: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid ACL and correctly sized out buffer.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut sizes as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "cannot read the access control list of {what}: {}",
+            last_os_error()
+        ));
+    }
+    for index in 0..sizes.AceCount {
+        let mut ace: *mut std::ffi::c_void = null_mut();
+        // SAFETY: index < AceCount, ace points into the ACL.
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(format!("{what}: unreadable access control entry"));
+        }
+        // SAFETY: every ACE starts with ACE_HEADER followed by the access
+        // mask, a plain allow ACE has its SID right after the mask.
+        let (header, mask) = unsafe {
+            let header = (ace as *const ACE_HEADER).read_unaligned();
+            let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
+            (header, mask)
+        };
+        // SAFETY: the count byte (offset 9) is read only when AceSize >= 16.
+        let fits = header.AceSize >= 16
+            && trust::allow_ace_sid_fits(header.AceSize, unsafe { *ace.cast::<u8>().add(9) });
+        let sid = if header.AceType == trust::ACE_ACCESS_ALLOWED && fits {
+            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8), whole SID
+            // inside the ACE.
+            unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
+        } else {
+            None
+        };
+        if trust::ace_grants_write_outside(
+            header.AceType,
+            header.AceFlags,
+            mask,
+            sid.as_deref(),
+            trust::FILE_WRITE_RIGHTS,
+            also_allowed,
+        ) {
+            return Err(format!(
+                "{what} can be modified by {}. {hint}",
+                sid.as_deref().unwrap_or("other accounts")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Advice appended to a spooler folder or file trust error.
+const SPOOLER_HINT: &str = "Windows' printer driver folders and files must be writable only by \
+SYSTEM, Administrators, TrustedInstaller and the Print Spooler service; no driver was added";
+
+/// `RESTRICTED SERVICES\PrintSpoolerService`, used when the name does not
+/// resolve.
+const SID_PRINT_SPOOLER_SERVICE: &str =
+    "S-1-5-99-216390572-1995538116-3857911515-2404958512-2623887229";
+
+/// The SID string of account `name`, if Windows resolves it.
+fn lookup_sid(name: &str) -> Option<String> {
+    let account = wide(name);
+    // A SID is at most 68 bytes; u32s keep it aligned.
+    let mut sid = vec![0u32; 17];
+    let mut sid_len = (sid.len() * 4) as u32;
+    let mut domain = vec![0u16; 256];
+    let mut domain_len = domain.len() as u32;
+    let mut kind = 0;
+    // SAFETY: NUL-terminated name; the buffers are writable for the sizes
+    // given.
+    let ok = unsafe {
+        LookupAccountNameW(
+            null(),
+            account.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: LookupAccountNameW wrote a valid SID into the buffer.
+    unsafe { sid_string(sid.as_mut_ptr().cast()) }
+}
+
+/// The Print Spooler's service SIDs (`NT SERVICE\Spooler` and
+/// `RESTRICTED SERVICES\PrintSpoolerService`), which hold write rights on
+/// the spooler's driver folders.
+pub(crate) fn spooler_sids() -> Vec<String> {
+    let mut sids: Vec<String> = ["NT SERVICE\\Spooler", "RESTRICTED SERVICES\\PrintSpoolerService"]
+        .iter()
+        .filter_map(|name| lookup_sid(name))
+        .collect();
+    if !sids.iter().any(|s| s.eq_ignore_ascii_case(SID_PRINT_SPOOLER_SERVICE)) {
+        sids.push(SID_PRINT_SPOOLER_SERVICE.to_string());
+    }
+    sids
+}
+
+/// An object in the spooler's driver folders must be owned by SYSTEM,
+/// Administrators or TrustedInstaller, and only they and the spooler
+/// (`spooler`, see [`spooler_sids`]) may hold write rights on it.
+pub(crate) fn check_spooler_object(
+    handle: &fs::File,
+    path: &Path,
+    spooler: &[String],
+) -> Result<(), String> {
+    check_trusted_with(handle, path, spooler, SPOOLER_HINT)
+}
+
+/// Open a folder without following a junction (see [`open_source_dir`]).
+pub(crate) fn open_dir_no_follow(path: &Path) -> Result<fs::File, String> {
+    open_source_dir(path)
+}
+
+/// Advice appended to a payload trust error.
+const UNPACK_HINT: &str = "Unpack the release as an administrator into a folder that \
+only administrators can write (see Install in README.md) and run the install from there. \
+If the folder and files are owned by your own account, give them to the Administrators \
+group from an elevated prompt: icacls \"<folder>\" /setowner *S-1-5-32-544 /T /C";
+
+/// Install a payload file shipped with the release package as `dir\name`.
+///
+/// A payload comes from wherever the package was unpacked, so before anything
+/// is copied its folder and the file must pass [`check_trusted`]. Both stay
+/// open until the copy is done, and the file is checked and copied from the
+/// same handle (see [`install_from`]).
+pub(crate) fn install_payload(
     source: &Path,
     dir: &Path,
     name: &str,
-    machine: Option<Machine>,
+    machine: Machine,
 ) -> Result<FileUpdate, String> {
-    let meta =
-        fs::metadata(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a file", source.display()));
-    }
-    if let Some(machine) = machine {
-        check_binary(source, machine)?;
-    }
+    let source = std::path::absolute(source)
+        .map_err(|e| format!("cannot resolve {}: {e}", source.display()))?;
+    let folder = source
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", source.display()))?;
+    let folder_handle = open_source_dir(folder)?;
+    check_trusted(&folder_handle, folder)?;
+    let file = open_source(&source)?;
+    check_trusted(&file, &source)?;
+    let update = install_from(file, &source, dir, name, machine);
+    drop(folder_handle);
+    update
+}
+
+/// Install the open `file` (opened by [`open_source`] from `source`) as
+/// `dir\name`. Every read of the source goes through this one handle.
+fn install_from(
+    mut file: fs::File,
+    source: &Path,
+    dir: &Path,
+    name: &str,
+    machine: Machine,
+) -> Result<FileUpdate, String> {
+    file.rewind()
+        .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    check_pe_machine(&mut file, machine)
+        .map_err(|e| format!("{} cannot be installed: {e}", source.display()))?;
     let target = dir.join(name);
     let exists = match refuse_reparse_point(&target) {
         Ok(meta) if meta.is_dir() => {
@@ -531,7 +813,7 @@ pub(crate) fn install_file(
     if exists {
         let kept = if same_file(source, &target) {
             Some(FileUpdate::SameFile)
-        } else if same_contents(source, &target).unwrap_or(false) {
+        } else if same_contents(&mut file, &target).unwrap_or(false) {
             Some(FileUpdate::Unchanged)
         } else {
             None
@@ -547,7 +829,7 @@ pub(crate) fn install_file(
 
     // Write a fresh copy next to the target; it inherits the directory DACL.
     let temp = dir.join(format!("{name}.{}.new", unique_suffix()));
-    fs::copy(source, &temp).map_err(|e| {
+    copy_open_file(&mut file, &temp).map_err(|e| {
         let _ = fs::remove_file(&temp);
         format!(
             "cannot copy {} to {}: {e}",

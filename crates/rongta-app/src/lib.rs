@@ -17,6 +17,11 @@ use rongta_escpos::{
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
 use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
+pub mod elevate;
+pub mod printer_props;
+pub mod queue;
+pub mod spooler;
+
 /// A printer connection as seen by the application.
 ///
 /// A connection returned by [`Backend::open_with_timeout`] has exclusive use
@@ -64,10 +69,11 @@ pub trait Backend {
 
 /// [`Backend`] backed by `rongta-usb`.
 ///
-/// Every connection holds the device's cross-process [`DeviceLock`], so its
-/// output is never interleaved with a spooled job or another tool, and is
-/// opened only after checking that the device behind the cached interface
-/// path still has the identity the application selected.
+/// Each connection holds a [`DeviceLock`] to coordinate access among
+/// Wrongta programs. Windows printing does not take this lock, so
+/// [`spooler::check_idle`] checks for queued jobs before the printer opens.
+/// A job that starts after the check can still interleave with commands.
+/// The backend verifies the selected device's identity while the handle is open.
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
@@ -145,11 +151,15 @@ impl Backend for UsbBackend {
         let port = &printer.port_name;
         let lock = DeviceLock::for_printer(printer, timeout).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
-                format!("{port} is busy (a print job or another program is using it); try again")
+                format!(
+                    "{port} is busy because another Wrongta program is using it. Try again when it \
+                     has finished."
+                )
             } else {
                 format!("cannot lock {port}: {e}")
             }
         })?;
+        spooler::check_idle(printer)?;
         let mut conn = rongta_usb::Connection::open_printer(printer)
             .map_err(|e| format!("cannot open {port}: {e}"))?;
         conn.set_timeout(timeout);
@@ -589,6 +599,8 @@ impl App {
     }
 
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
+        // 1F 77 is Wi-Fi on other models and "76 mm paper mode" on the RP332.
+        rongta_escpos::rp332::check_frame(data).map_err(|e| e.to_string())?;
         let mut conn = self.open(backend)?;
         conn.write_all(data)
             .map_err(|e| format!("write failed: {e}"))?;
@@ -641,6 +653,61 @@ impl App {
     pub fn apply_settings(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
         let data = self.settings.to_escpos();
         self.write(backend, &data)
+    }
+
+    /// Send one Rongta configuration group ([`ConfigGroup`]) from the
+    /// current settings: every frame is built and checked before the first
+    /// one is written, then each frame is one write, 100 ms apart (Rongta's
+    /// tool waits 100 ms after each write). Only on an explicit user action.
+    pub fn apply_group(
+        &mut self,
+        backend: &mut dyn Backend,
+        group: rongta_settings::ConfigGroup,
+    ) -> Result<(), String> {
+        let frames = self.settings.group_frames(group)?;
+        for f in &frames {
+            rongta_escpos::rp332::check_frame(f).map_err(|e| e.to_string())?;
+        }
+        let mut conn = self.open(backend)?;
+        for (i, f) in frames.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            conn.write_all(f)
+                .map_err(|e| format!("write failed: {e}"))?;
+            self.log.push(LogEntry::sent(format_hex(f)));
+        }
+        Ok(())
+    }
+
+    /// Print the stored NV logo in `logo_slot` with `FS p n 0` (verified on
+    /// an RP332), then feed and cut. `ESC @` empties the print buffer first
+    /// because `FS p` works only at the start of a line.
+    pub fn print_stored_logo(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
+        let n = self.settings.get_u32("logo_slot");
+        let n = u8::try_from(n)
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| "choose a logo slot from 1 to 64 first".to_string())?;
+        let mut esc = EscPos::new();
+        esc.init();
+        esc.nv_image(n, 0).map_err(|e| e.to_string())?;
+        esc.feed_lines(4).cut(CutMode::Partial);
+        self.write(backend, esc.as_bytes())
+    }
+
+    /// Ask for the cutter count and mileage (`1F 1B 1F 19 00 02`). The
+    /// reply layout was not traced, so the raw answer is logged as hex.
+    pub fn query_cutter_counter(&mut self, backend: &mut dyn Backend) -> Result<Vec<u8>, String> {
+        let frame = rongta_escpos::rp332::cutter_counter_query();
+        let mut conn = self.open(backend)?;
+        let _ = conn.drain_input();
+        let reply = conn
+            .query(&frame, self.timeout)
+            .map_err(|e| format!("query failed: {e}"))?;
+        self.log.push(LogEntry::sent(format_hex(&frame)));
+        self.log.push(LogEntry::received(format_hex(&reply)));
+        Ok(reply)
     }
 
     /// Query all four status registers.
@@ -715,7 +782,7 @@ impl App {
     }
 }
 
-fn format_hex(data: &[u8]) -> String {
+pub fn format_hex(data: &[u8]) -> String {
     let mut out = String::from("TX ");
     for (i, b) in data.iter().enumerate() {
         if i > 0 {
@@ -959,6 +1026,77 @@ pub fn load_port_settings(settings_dir: &Path, port: &str) -> Option<PrinterSett
     load_port_profile(settings_dir, port, None).map(|p| p.settings)
 }
 
+/// The settings shown for `port` by a page outside the app (the printer
+/// property page): its saved profile, else the default profile, else the
+/// built-in defaults, with the warnings of the file that was read.
+pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSettings, Vec<String>) {
+    match load_port_profile(settings_dir, port, None)
+        .or_else(|| read_profile(&settings_dir.join("default.ini")))
+    {
+        Some(profile) => (profile.settings, profile.warnings),
+        None => (PrinterSettings::default(), Vec::new()),
+    }
+}
+
+/// Store one setting of `port` in this user's profile, the same file the
+/// app saves (`settings_file_name(port)` in `settings_dir`). The rest of
+/// the profile is kept: it starts from [`port_settings_or_defaults`].
+///
+/// Refused, with nothing written: an invalid port name or value, a secret
+/// setting (never stored from outside the app), a setting kept in the
+/// Windows queue or an action, and a profile that could not be read whole
+/// (rewriting it would drop the values that were not loaded). The file is
+/// written to a temporary name first and then renamed over the old one.
+/// Returns the path written.
+pub fn save_port_setting(
+    settings_dir: &Path,
+    port: &str,
+    id: &str,
+    text: &str,
+) -> Result<PathBuf, String> {
+    // The page passes names it validated. Checked again here: a printer
+    // port name, no path separators or control characters (the file name
+    // is built from it, see settings_file_name).
+    let token_ok = port.strip_prefix(PORT_PREFIX).is_some_and(|token| {
+        !token.is_empty()
+            && token.len() <= 200
+            && !token.chars().any(|c| c.is_control() || matches!(c, '\\' | '/'))
+    });
+    if !token_ok {
+        return Err(format!("{port:?} is not a printer port name"));
+    }
+    let def = rongta_settings::def(id).ok_or_else(|| format!("unknown setting {id:?}"))?;
+    if def.is_secret() {
+        return Err(format!(
+            "{id} is secret and is only stored from the Wrongta app"
+        ));
+    }
+    if def.in_queue() || rongta_settings::is_action(id) {
+        return Err(format!(
+            "{id} is not a stored setting: change it in the Wrongta app"
+        ));
+    }
+    let value = rongta_settings::parse_value(id, text)?;
+    let (mut settings, warnings) = port_settings_or_defaults(settings_dir, port);
+    if let Some(first) = warnings.first() {
+        return Err(format!(
+            "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
+        ));
+    }
+    settings.set(id, value)?;
+    std::fs::create_dir_all(settings_dir)
+        .map_err(|e| format!("cannot create {}: {e}", settings_dir.display()))?;
+    let path = settings_dir.join(settings_file_name(port));
+    let tmp = settings_dir.join(format!("{}.tmp-{}", settings_file_name(port), std::process::id()));
+    std::fs::write(&tmp, settings.to_ini())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(path)
+}
+
 /// Port registry values: setting id -> canonical text.
 pub type RegistryValues = BTreeMap<String, String>;
 
@@ -1048,19 +1186,19 @@ pub fn default_settings_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Path::new(&appdata).join("Rongta");
+            return Path::new(&appdata).join("Wrongta");
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-            return Path::new(&config).join("rongta");
+            return Path::new(&config).join("wrongta");
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(".config").join("rongta");
+            return Path::new(&home).join(".config").join("wrongta");
         }
     }
-    PathBuf::from("rongta")
+    PathBuf::from("wrongta")
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,6 +1313,89 @@ mod tests {
 
     fn printer(name: &str) -> UsbPrinter {
         printer_at(Some(name), name)
+    }
+
+    /// Two stored number settings (not secret, not in the queue, no action)
+    /// and a valid value of each that differs from its default.
+    fn two_stored_numbers() -> Vec<(&'static str, String)> {
+        rongta_settings::SETTING_DEFS
+            .iter()
+            .filter(|d| !d.is_secret() && !d.in_queue() && !rongta_settings::is_action(d.id))
+            .filter_map(|d| match d.kind {
+                rongta_settings::Kind::Number { min, max, .. } if max > min => {
+                    let v = if d.default == min.to_string() { min + 1 } else { min };
+                    Some((d.id, v.to_string()))
+                }
+                _ => None,
+            })
+            .take(2)
+            .collect()
+    }
+
+    #[test]
+    fn a_page_save_changes_one_value_of_the_users_profile_only() {
+        let dir = temp_dir("page-save");
+        let port = "RongtaUSB PORT:SN-GD100000000000001";
+        let ids = two_stored_numbers();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let (a, a_val) = (ids[0].0, ids[0].1.as_str());
+        let (b, b_val) = (ids[1].0, ids[1].1.as_str());
+        let parsed = |id: &str, v: &str| rongta_settings::parse_value(id, v).unwrap();
+        // No profile of the port yet: the default profile is the base.
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut base = PrinterSettings::default();
+        base.set(a, parsed(a, a_val)).unwrap();
+        std::fs::write(dir.join("default.ini"), base.to_ini()).unwrap();
+        let path = save_port_setting(&dir, port, b, b_val).unwrap();
+        assert_eq!(path, dir.join(settings_file_name(port)));
+        let saved = load_port_settings(&dir, port).unwrap();
+        assert_eq!(saved.get(b), Some(&parsed(b, b_val)));
+        assert_eq!(saved.get(a), Some(&parsed(a, a_val)));
+        // The default profile is not touched.
+        assert_eq!(read_profile(&dir.join("default.ini")).unwrap().settings, base);
+        // A second save keeps the first one.
+        let a_default = rongta_settings::def(a).unwrap().default;
+        save_port_setting(&dir, port, a, a_default).unwrap();
+        let saved = load_port_settings(&dir, port).unwrap();
+        assert_eq!(saved.get(b), Some(&parsed(b, b_val)));
+        assert_eq!(saved.get(a), Some(&parsed(a, a_default)));
+        // No temporary file is left.
+        let left = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(left, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_page_save_refuses_what_it_must_not_store() {
+        let dir = temp_dir("page-refuse");
+        let port = "RongtaUSB PORT:SN-GD100000000000001";
+        let secret = rongta_settings::SETTING_DEFS.iter().find(|d| d.is_secret()).unwrap();
+        let queued = rongta_settings::SETTING_DEFS.iter().find(|d| d.in_queue()).unwrap();
+        for (p, id, value) in [
+            ("USB001", "density", "3"),
+            ("RongtaUSB PORT:..\\evil", "density", "3"),
+            ("RongtaUSB PORT:", "density", "3"),
+            (port, secret.id, "x"),
+            (port, queued.id, queued.default),
+            (port, "no_such_setting", "1"),
+            (port, "density", "not a number"),
+        ] {
+            assert!(save_port_setting(&dir, p, id, value).is_err(), "{p} {id} {value}");
+        }
+        // Nothing was written by the refusals.
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
+        // A profile with a line that does not load is never rewritten.
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(settings_file_name(port));
+        let broken = format!("{}\n[base]\ndensity=not-a-density\n", rongta_settings::ini::FORMAT_MARKER);
+        std::fs::write(&file, &broken).unwrap();
+        assert!(!port_settings_or_defaults(&dir, port).1.is_empty(), "the broken line must warn");
+        assert!(save_port_setting(&dir, port, "density", "3").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1366,6 +1587,48 @@ mod tests {
     }
 
     #[test]
+    fn settings_live_in_the_wrongta_folder() {
+        // %APPDATA%\Wrongta on Windows, wrongta elsewhere. The old Rongta
+        // folder is never read: the app update moves the profiles once.
+        let dir = default_settings_dir();
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.eq_ignore_ascii_case("wrongta"), "{}", dir.display());
+    }
+
+    #[test]
+    fn a_moved_profile_loads_for_the_same_printer() {
+        // The RP332 on USB001 has no firmware serial number, so its USB
+        // instance ID determines the profile filename. Renaming the queue
+        // leaves that identity unchanged, so the printer keeps its profile.
+        const PROFILE_FILE: &str = "RongtaUSB_PORT_ID-gd100000000000001~d8a65bf563f6141a.ini";
+        let usb001 = printer_at(None, "gd100000000000001");
+        assert_eq!(usb001.port_name, "RongtaUSB PORT:ID-gd100000000000001");
+        assert_eq!(settings_file_name(&usb001.port_name), PROFILE_FILE);
+
+        let dir = temp_dir("profile-moved").join("Wrongta");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = PrinterSettings::default();
+        settings.set("density", SettingValue::Number(9)).unwrap();
+        std::fs::write(dir.join(PROFILE_FILE), settings.to_ini()).unwrap();
+
+        let profile = load_port_profile(&dir, &usb001.port_name, Some(&usb001)).unwrap();
+        assert_eq!(profile.settings.get_u32("density"), 9);
+        assert_eq!(profile.path, dir.join(PROFILE_FILE));
+        let app = App::new(dir.clone());
+        assert_eq!(app.settings_path(&usb001.port_name), dir.join(PROFILE_FILE));
+        assert_eq!(
+            app.load_settings_for(&usb001.port_name).map(|s| s.get_u32("density")),
+            Some(9)
+        );
+
+        // The second RP332 (USB003) never gets USB001's profile.
+        let usb003 = printer_at(None, "gd1000000000a0002");
+        assert_ne!(settings_file_name(&usb003.port_name), PROFILE_FILE);
+        assert!(load_port_profile(&dir, &usb003.port_name, Some(&usb003)).is_none());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
     fn legacy_fallback_never_reads_another_ports_file() {
         let dir = temp_dir("legacy-case");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1546,6 +1809,51 @@ mod tests {
         assert!(parse_hex("\u{ff11}\u{ff12}").is_err());
         let err = parse_hex("12 3g").unwrap_err();
         assert!(err.contains("'g'") && err.contains("position 5"), "{err}");
+    }
+
+    #[test]
+    fn apply_group_sends_exactly_the_group_frames() {
+        let (mut app, mut backend) = app_with_one("group");
+        app.set_setting("paper_save_top", SettingValue::Bool(true))
+            .unwrap();
+        app.apply_group(&mut backend, rongta_settings::ConfigGroup::PaperSave)
+            .unwrap();
+        let frames = app
+            .settings
+            .group_frames(rongta_settings::ConfigGroup::PaperSave)
+            .unwrap();
+        assert_eq!(backend.written(), frames.concat());
+        assert_eq!(backend.written()[7], 0x01);
+        // A group that cannot be built sends nothing at all.
+        let (mut app2, mut backend2) = app_with_one("group2");
+        app2.set_setting("network_dhcp", SettingValue::Bool(false))
+            .unwrap();
+        app2.set_setting("network_ip", SettingValue::Text("127.0.0.1".into()))
+            .unwrap();
+        assert!(app2
+            .apply_group(&mut backend2, rongta_settings::ConfigGroup::Ethernet)
+            .is_err());
+        assert!(backend2.written().is_empty());
+    }
+
+    #[test]
+    fn print_stored_logo_sends_fs_p() {
+        let (mut app, mut backend) = app_with_one("logo");
+        assert!(app.print_stored_logo(&mut backend).is_err());
+        assert!(backend.written().is_empty());
+        app.set_setting("logo_slot", SettingValue::Number(3)).unwrap();
+        app.print_stored_logo(&mut backend).unwrap();
+        let w = backend.written();
+        assert_eq!(&w[..6], &[0x1B, 0x40, 0x1C, 0x70, 0x03, 0x00]);
+        assert!(app.set_setting("logo_slot", SettingValue::Number(65)).is_err());
+    }
+
+    #[test]
+    fn writes_never_start_with_1f_77() {
+        let (mut app, mut backend) = app_with_one("guard");
+        assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
+        assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
+        assert!(backend.written().is_empty());
     }
 
     #[test]

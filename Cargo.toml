@@ -9,7 +9,6 @@ members = [
     "crates/rongta-driver",
     "crates/rongta-ui",
     "crates/rongta-monreg",
-    "crates/rongta-mon",
     "crates/rongta-tool",
 ]
 
@@ -29,9 +28,9 @@ rongta-settings = { path = "crates/rongta-settings" }
 windows-sys = { version = "0.61", default-features = false }
 
 [profile.release]
-# Keep integer-overflow checks in the shipped binaries: rongta_mon.dll parses
-# spooler/XcvData/USB input inside spoolsv.exe, and a contained panic (the FFI
-# entry points use catch_unwind) is far better than a silently wrapped length.
+# Keep integer-overflow checks in the shipped binaries. They parse data from
+# USB devices, files and the registry, partly in elevated processes, where a
+# panic is far safer than a silently wrapped length.
 overflow-checks = true
 # Unwinding (not abort) so the catch_unwind guards at the FFI boundary work.
 panic = "unwind"

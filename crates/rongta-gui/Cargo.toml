@@ -5,12 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Graphical replacement for Rongta's PrinterTool"
+autobins = false
+
+# The crate keeps its name. The program ships as wrongta-gui.exe.
+[[bin]]
+name = "wrongta-gui"
+path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Printing",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
 ] }
 

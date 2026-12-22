@@ -65,7 +65,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
 };
 
-use rongta_monreg::registry;
 use rongta_settings::{def, parse_value};
 
 use crate::model;
@@ -653,15 +652,12 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
     let param = info.l_param_init as *const OemUiPsparam;
     // SAFETY: guaranteed by the caller.
     let (printer, port_list) = unsafe { printer_and_ports(param) };
-    let target = policy::classify_port(&printer, &port_list);
-    let registered = target.editable_port().is_some_and(registry::has_port);
-    let mut info_text = target.describe(&printer);
-    if target.editable_port().is_some() && !registered {
-        info_text.push_str(" The port is not registered with the RongtaUSB monitor; read only.");
-    }
+    let target = policy::classify_port_with(&printer, &port_list, printer_for_usb_port);
+    let editable = target.editable_port().is_some();
+    let info_text = target.describe(&printer);
     let id = PAGES.register(PageState {
         target,
-        editable: registered,
+        editable,
         info_text,
         ids: Mutex::new(Vec::new()),
     });
@@ -685,6 +681,34 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
         return 0;
     }
     added
+}
+
+/// The connected Rongta printer on the Windows USB port `usb_port`
+/// (`USB001`), by its port name, when exactly one printer is on it. Found
+/// by enumerating the USB printers, as the GUI does. The old port
+/// monitor's registry store is not read.
+fn printer_for_usb_port(usb_port: &str) -> Option<String> {
+    let printers = rongta_usb::enumerate().ok()?;
+    rongta_monreg::record_for_usb_port(
+        printers
+            .iter()
+            .filter_map(|p| Some((p.port_name.as_str(), p.usb_port.as_deref()?))),
+        usb_port,
+    )
+    .map(str::to_string)
+}
+
+/// The non-secret values of `port` from the settings profile of the user
+/// who opened the page (its file, else the default profile, else the
+/// built-in defaults), as canonical text by setting id.
+fn stored_values(port: &str) -> std::collections::BTreeMap<String, String> {
+    let (settings, _) =
+        rongta_app::port_settings_or_defaults(&rongta_app::default_settings_dir(), port);
+    rongta_settings::SETTING_DEFS
+        .iter()
+        .filter(|d| !d.is_secret())
+        .filter_map(|d| Some((d.id.to_string(), rongta_monreg::setting_text(settings.get(d.id)?))))
+        .collect()
 }
 
 /// Printer name and `pPortName` for the `OEMUIPSPARAM`.
@@ -861,8 +885,8 @@ unsafe extern "system" fn ui_update_external_fonts(
 /// State of one Rongta property page.
 struct PageState {
     target: PortTarget,
-    /// Settings may be written: a single RongtaUSB port that the monitor
-    /// knows (so no phantom `Ports\<name>` key is ever created).
+    /// Settings may be written: the queue prints to exactly one port of a
+    /// connected Rongta printer (or a RongtaUSB port of an earlier version).
     editable: bool,
     info_text: String,
     /// Setting ids in list-box order.
@@ -1015,7 +1039,7 @@ unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
         SendDlgItemMessageW(hwnd, ID_LIST, LB_RESETCONTENT, 0, 0);
         let stored: std::collections::BTreeMap<String, String> = match state.target.editable_port()
         {
-            Some(port) => registry::list_settings(port).into_iter().collect(),
+            Some(port) => stored_values(port),
             None => Default::default(),
         };
         let rows = model::rows(&stored);
@@ -1056,12 +1080,12 @@ unsafe fn load_selected(hwnd: HWND, state: &PageState) {
         state
             .target
             .editable_port()
-            .and_then(|port| registry::load_setting(port, id))
+            .and_then(|port| stored_values(port).remove(id))
             .unwrap_or_else(|| setting.default.to_string())
     };
     let help = if secret {
         format!(
-            "{} This value is never stored in the port settings. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
+            "{} This page never stores this value. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
             setting.help
         )
     } else {
@@ -1104,7 +1128,7 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
         unsafe {
             message(
                 hwnd,
-                "This setting is secret and is never stored in the port settings, which every user can read. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
+                "This setting is secret and this page never stores it. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
                 "Rongta",
                 MB_OK | MB_ICONWARNING,
             )
@@ -1133,15 +1157,11 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
         unsafe { message(hwnd, &error, "Invalid value", MB_OK | MB_ICONWARNING) };
         return;
     }
-    match registry::try_save_setting(port, id, &text) {
+    match rongta_app::save_port_setting(&rongta_app::default_settings_dir(), port, id, &text) {
         // SAFETY: our own dialog.
-        Ok(()) => unsafe { refresh_list(hwnd, state, index) },
+        Ok(_) => unsafe { refresh_list(hwnd, state, index) },
         Err(error) => {
-            let text = if error.kind() == io::ErrorKind::PermissionDenied {
-                "The setting could not be stored: administrator rights are required. Open the printer properties as an administrator.".to_string()
-            } else {
-                format!("The setting could not be stored: {error}")
-            };
+            let text = format!("The setting could not be stored: {error}");
             // SAFETY: our own dialog.
             unsafe { message(hwnd, &text, "Rongta", MB_OK | MB_ICONWARNING) };
         }
@@ -1339,8 +1359,17 @@ fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), Stri
             let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
             (header, mask)
         };
-        let sid = if header.AceType == policy::ACE_ACCESS_ALLOWED && header.AceSize >= 12 {
-            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8) inside the ACE.
+        // The SID is read only when the whole SID lies inside the ACE (the
+        // shared rule's size check). The SubAuthorityCount byte at offset 9
+        // is read only when the ACE has at least 16 bytes.
+        let sid = if header.AceType == policy::ACE_ACCESS_ALLOWED
+            && header.AceSize >= 16
+            // SAFETY: AceSize >= 16 was checked first, so offset 9 is inside the ACE.
+            && rongta_usb::trust::allow_ace_sid_fits(header.AceSize, unsafe {
+                *ace.cast::<u8>().add(9)
+            }) {
+            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8), and the
+            // whole SID lies inside the ACE (checked above).
             unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
         } else {
             None
@@ -1356,7 +1385,7 @@ fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), Stri
     Ok(())
 }
 
-/// Start `rongta-gui.exe` from `%ProgramFiles%\Rongta`, after checking that
+/// Start `wrongta-gui.exe` from `%ProgramFiles%\Wrongta`, after checking that
 /// the folder and the executable are real files (no links), owned by and
 /// writable only by administrators/SYSTEM. The folder and the executable
 /// stay open (see [`open_for_check`]) until the process has been created,
@@ -1369,7 +1398,7 @@ fn launch_gui() -> Result<(), String> {
     let (dir, exe) = policy::gui_location(&base)
         .ok_or_else(|| format!("Unexpected Program Files folder {base:?}."))?;
     let dir_handle = open_for_check(&dir, true)
-        .map_err(|e| format!("The Rongta tool is not installed in {dir} ({e})."))?;
+        .map_err(|e| format!("The Wrongta tool is not installed in {dir} ({e})."))?;
     check_object(&dir_handle, &dir, true)?;
     let exe_handle =
         open_for_check(&exe, false).map_err(|e| format!("{exe} could not be opened ({e})."))?;
@@ -1420,7 +1449,7 @@ unsafe fn open_gui(hwnd: HWND) {
         unsafe {
             message(
                 hwnd,
-                &format!("The Rongta tool was not started.\n\n{error}"),
+                &format!("The Wrongta tool was not started.\n\n{error}"),
                 "Rongta",
                 MB_OK | MB_ICONWARNING,
             )

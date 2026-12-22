@@ -3,7 +3,7 @@
 //! ```text
 //! [base]
 //! density=8
-//! chinese_mode=on
+//! print_width_mode=80
 //!
 //! [communication]
 //! wifi_ssid=receipts
@@ -16,7 +16,10 @@
 //! files value by value, so one value that no longer validates (a tab, a
 //! text over the byte limit) does not discard the whole profile.
 
-use crate::{def, parse_value, Kind, PrinterSettings, Section, SettingValue, SETTING_DEFS};
+use crate::{
+    def, in_queue, parse_value, Kind, PrinterSettings, Section, SettingValue, RETIRED_KEYS,
+    SETTING_DEFS,
+};
 
 /// Serialize all settings, grouped by section.
 ///
@@ -41,7 +44,8 @@ fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String 
     for section in Section::ALL {
         let defs: Vec<_> = SETTING_DEFS
             .iter()
-            .filter(|d| d.section == section && (include_secrets || !d.is_secret()))
+            .filter(|d| d.section == section && !d.in_queue())
+            .filter(|d| include_secrets || !d.is_secret())
             .collect();
         if defs.is_empty() {
             continue;
@@ -167,15 +171,26 @@ fn has_format_marker(text: &str) -> bool {
 /// [`crate::parse_value`]. Files without [`FORMAT_MARKER`] use the text
 /// syntax of earlier versions.
 pub fn decode(text: &str) -> Result<PrinterSettings, String> {
+    decode_with_notes(text).map(|(settings, _)| settings)
+}
+
+/// Parse the file strictly and report each queue or retired key that was skipped.
+pub(super) fn decode_with_notes(text: &str) -> Result<(PrinterSettings, Vec<String>), String> {
+    let mut notes = Vec::new();
     let mut settings = PrinterSettings::default();
     let mut first = None;
-    walk(text, &mut settings, &mut |e| {
-        first = Some(e);
-        false
-    });
+    walk(
+        text,
+        &mut settings,
+        &mut |e| {
+            first = Some(e);
+            false
+        },
+        &mut |note| notes.push(note),
+    );
     match first {
         Some(e) => Err(e),
-        None => Ok(settings),
+        None => Ok((settings, notes)),
     }
 }
 
@@ -185,17 +200,36 @@ pub fn decode(text: &str) -> Result<PrinterSettings, String> {
 /// earlier version with looser rules.
 pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
     let mut settings = PrinterSettings::default();
-    let mut warnings = Vec::new();
-    walk(text, &mut settings, &mut |e| {
-        warnings.push(e);
-        true
-    });
+    let mut problems = Vec::new();
+    let mut moved = Vec::new();
+    walk(
+        text,
+        &mut settings,
+        &mut |e| {
+            problems.push(e);
+            true
+        },
+        &mut |note| moved.push(note),
+    );
+    let mut warnings = moved;
+    warnings.extend(problems);
     (settings, warnings)
 }
 
 /// Decode `text` into `settings`, reporting each problem to `problem`, which
-/// returns whether to go on.
-fn walk(text: &str, settings: &mut PrinterSettings, problem: &mut dyn FnMut(String) -> bool) {
+/// returns whether to go on, and each skipped queue or retired key to
+/// `moved`.
+///
+/// Queue settings ([`crate::SettingDef::in_queue`]) and the retired
+/// `feed_lines` and `line_spacing` are skipped without validating their
+/// values because only the Windows queue stores them. A profile therefore
+/// never changes them.
+fn walk(
+    text: &str,
+    settings: &mut PrinterSettings,
+    problem: &mut dyn FnMut(String) -> bool,
+    moved: &mut dyn FnMut(String),
+) {
     let current_syntax = has_format_marker(text);
     let mut section: Option<Section> = None;
     for (line_no, raw) in text.lines().enumerate() {
@@ -216,6 +250,23 @@ fn walk(text: &str, settings: &mut PrinterSettings, problem: &mut dyn FnMut(Stri
                 }
             }
             continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let key = key.trim();
+            if in_queue(key) {
+                moved(format!(
+                    "line {line_no}: {key} was skipped because the Windows print queue now \
+                     keeps this setting"
+                ));
+                continue;
+            }
+            if RETIRED_KEYS.contains(&key) {
+                moved(format!(
+                    "line {line_no}: {key} was skipped because the Windows print queue now \
+                     keeps the feed after print"
+                ));
+                continue;
+            }
         }
         if let Err(e) = decode_line(line, line_no, section, current_syntax, settings) {
             if !problem(e) {
@@ -326,12 +377,12 @@ mod tests {
 
     #[test]
     fn rejects_unknown_toggle_words() {
-        assert!(decode("[control]\npanel_buttons=enable\n").is_err());
-        assert!(decode("[control]\npanel_buttons=onn\n").is_err());
-        let s = decode("[control]\npanel_buttons=Off\n").unwrap();
-        assert!(!s.get_bool("panel_buttons"));
-        let s = decode("[control]\npanel_buttons=no\n").unwrap();
-        assert!(!s.get_bool("panel_buttons"));
+        assert!(decode("[control]\nauto_reprint=enable\n").is_err());
+        assert!(decode("[control]\nauto_reprint=onn\n").is_err());
+        let s = decode("[control]\nauto_reprint=On\n").unwrap();
+        assert!(s.get_bool("auto_reprint"));
+        let s = decode("[control]\nauto_reprint=yes\n").unwrap();
+        assert!(s.get_bool("auto_reprint"));
     }
 
     #[test]
@@ -362,13 +413,13 @@ mod tests {
         assert!(long.len() > 32 && long.chars().count() <= 32);
         let text = format!(
             "[base]\ndensity=3\n[communication]\nwifi_ssid={long}\nnetwork_ip=10.0.0.1\twork\n\
-             [control]\npanel_buttons=off\n"
+             [control]\nauto_reprint=on\n"
         );
         assert!(decode(&text).is_err());
         let (settings, warnings) = decode_lenient(&text);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert_eq!(settings.get_u32("density"), 3);
-        assert!(!settings.get_bool("panel_buttons"));
+        assert!(settings.get_bool("auto_reprint"));
         let defaults = PrinterSettings::default();
         assert_eq!(settings.get_str("wifi_ssid"), defaults.get_str("wifi_ssid"));
         assert_eq!(
@@ -381,6 +432,60 @@ mod tests {
         assert_eq!(back, settings);
     }
 
+    #[test]
+    fn strict_import_reports_skipped_keys_in_file_order() {
+        let text = "[base]\ncode_page=16\ndensity=3\n[paper]\nfeed_lines=3\n";
+        let (settings, notes) = PrinterSettings::from_ini_with_notes(text).unwrap();
+        assert_eq!(settings.get_u32("density"), 3);
+        assert_eq!(settings, decode(text).unwrap());
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("line 2: code_page"));
+        assert!(notes[1].starts_with("line 5: feed_lines"));
+        for invalid in ["[unknown]", "[base]\nunknown=1", "density=3", "[base]\ndensity=99"] {
+            assert!(PrinterSettings::from_ini_with_notes(&format!("{text}{invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn queue_settings_and_old_feed_keys_are_skipped() {
+        // A profile of an earlier version: queue settings and the retired
+        // feed keys, next to settings the profile still keeps.
+        let text = "[base]\ndensity=3\ncode_page=16\nchinese_mode=off\n\
+                    [paper]\nfeed_lines=3\nfeed_mm=4\ncut_mode=0\n\
+                    [print]\nline_spacing=30\ninverse=on\n\
+                    [control]\npanel_buttons=off\ndrawer_kick=on\nauto_reprint=on\n";
+        let defaults = PrinterSettings::default();
+        // Strict decode accepts the file and leaves every queue setting at
+        // its default, whatever the profile said.
+        let strict = decode(text).unwrap();
+        assert_eq!(strict.get_u32("density"), 3);
+        assert!(strict.get_bool("auto_reprint"));
+        for def in crate::queue_defs() {
+            assert_eq!(strict.get(def.id), defaults.get(def.id), "{}", def.id);
+        }
+        // Lenient decode gives the same settings and says what was skipped.
+        let (lenient, notes) = decode_lenient(text);
+        assert_eq!(lenient, strict);
+        assert_eq!(notes.len(), 9, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("code_page") && n.contains("Windows print queue now keeps this setting")));
+        assert!(notes.iter().any(|n| n.contains("feed_lines") && n.contains("keeps the feed after print")));
+        // Values a queue setting would reject do not matter: they are not
+        // read. Values of the retired keys are not read either.
+        assert!(decode("[base]\ncode_page=not-a-page\n").is_ok());
+        assert!(decode("feed_lines=99\nline_spacing=x\n").is_ok());
+        // A file in the wrong section is still skipped, not rejected.
+        assert!(decode("[communication]\nfont=1\n").is_ok());
+        // Neither kind is ever written again.
+        let out = encode(&lenient);
+        for key in ["code_page", "feed_mm", "cut_mode", "inverse", "panel_buttons", "drawer_kick"] {
+            assert!(!out.contains(&format!("\n{key}=")), "{key}\n{out}");
+        }
+        assert!(!out.contains("feed_lines") && !out.contains("line_spacing"));
+        // Other problems are still reported, after the skipped keys.
+        let (_, notes) = decode_lenient("font=2\ndensity=99\n");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("density"), "{notes:?}");
+    }
     #[test]
     fn missing_values_keep_defaults() {
         let settings = decode("[base]\ndensity=3\n").unwrap();

@@ -1,4 +1,5 @@
-//! Windows driver, port monitor and queue installation.
+//! Windows driver and queue installation, and removal of the port monitor of
+//! earlier versions.
 //!
 //! Everything here runs elevated and refuses to run when the installer's
 //! architecture differs from the native one (a 32-bit installer on 64-bit
@@ -7,80 +8,141 @@
 //!
 //! # Files
 //!
-//! * `%SystemRoot%\System32\rongta_mon.dll`: the port monitor. A loaded
-//!   monitor is replaced by renaming the old DLL aside (deleted at reboot);
-//!   the new one is loaded at the next spooler start.
-//! * `%ProgramFiles%\Rongta`: `rongta-gui.exe` (started by the OEM property
-//!   page, which finds it through the known-folder API; the `ToolPath`
-//!   registry value is still written but nothing reads it), `rongta_ui.dll`,
-//!   `rongta_mon.dll` and `rongta-tool.exe`. The folder gets a protected
+//! * `%SystemRoot%\System32\rongta_mon.dll`: the port monitor of earlier
+//!   versions. This version registers no port monitor. `wrongta-tool monitor
+//!   uninstall` removes an old registration and this file.
+//! * `%ProgramFiles%\Wrongta`: `wrongta-gui.exe` (started by the OEM property
+//!   page, which finds it through the known-folder API), `wrongta_ui.dll`
+//!   and `wrongta-tool.exe`. The folder gets a protected
 //!   DACL: only Administrators and SYSTEM can write to it.
-//! * Driver files are staged in a fresh sub folder of it named
-//!   `staging-<pid>-<nanoseconds>` (predictable, not random: creation fails
-//!   if it already exists, and only administrators can create folders
-//!   there), handed to `AddPrinterDriverExW` (which copies them into the
-//!   spooler's driver directory) and deleted afterwards.
+//! * Driver files are handed to the spooler with `AddPrinterDriverW` and
+//!   bare names from the spooler's driver directory (`spool\drivers\<env>`;
+//!   measured on Windows 11 26H2, where full paths to any other folder fail
+//!   with 3019, and `AddPrinterDriverExW` with `APD_COPY_NEW_FILES` copied
+//!   another vendor's older UniDrv files over the shared version-3 copies, so
+//!   that call is not used). Our own files have unique `WRONGTA_` names and
+//!   are written there with fail-if-exists; only files this run wrote, still
+//!   unchanged, are deleted afterwards. A file another driver or vendor put
+//!   there is never overwritten, moved or deleted, and its bare name is never
+//!   passed: such a UniDrv name is passed as the full path of the verified
+//!   Microsoft copy in the version-3 folder instead. Every UniDrv file passed
+//!   is verified as signed by Microsoft (signer "Microsoft Windows" with a
+//!   chain to a Microsoft root, catalog or embedded) at the exact path the
+//!   spooler reads, and the driver folders must be writable only by SYSTEM,
+//!   Administrators, TrustedInstaller and the spooler.
+//! * Before the add, the version-3 files the driver names are copied into
+//!   `%ProgramFiles%\Wrongta\driver-backup-<pid>-<nanoseconds>` (admin-only).
+//!   After the add the driver is read back and checked; if it fails, or a
+//!   shared version-3 file changed, the driver is deleted again and the
+//!   changed files are restored (with the spooler stopped if they are in
+//!   use). The backup is kept on failure and deleted on success. The installer
+//!   keeps an existing driver only if its registration and files match
+//!   this variant and the selected options.
+//! * The OEM UI plug-in `wrongta_ui.dll` is not part of the driver by
+//!   default ([`DriverAddOptions::include_ui_plugin`]).
 //!
 //! # UniDrv core files
 //!
 //! `UNIDRV.DLL`, `UNIDRVUI.DLL` and `UNIRES.DLL` are not in `System32` on
 //! current Windows; they ship in the inbox `ntprint.inf` driver package.
-//! They are taken, in this order, from the driver-store folder of
-//! `ntprint.inf` (as reported by `SetupGetInfDriverStoreLocationW`, or found
-//! by scanning `DriverStore\FileRepository`), from the spooler's driver
-//! directory (`spool\drivers\<env>\3`, present once any UniDrv-based driver
-//! is installed), and finally from `System32` (older Windows). A
+//! Each is taken from the spooler's version-3 folder
+//! (`spool\drivers\<env>\3`) when the copy there is verified as
+//! Microsoft's, otherwise the verified Microsoft copy with the highest file
+//! version from the driver-store folders of `ntprint.inf` (as reported by
+//! `SetupGetInfDriverStoreLocationW`, or found by scanning
+//! `DriverStore\FileRepository`) or `System32` (older Windows). A
 //! package-aware install (an INF with `Include=ntprint.inf` /
 //! `Needs=UNIDRV.OEM`) would let the spooler resolve them itself, but it
 //! requires a signed catalog (Authenticode with a certificate the machine
 //! trusts, or Microsoft/WHQL signing for Windows Update), which this project
 //! does not ship; neither variant has been tested. The non-package install
-//! used here (`AddPrinterDriverExW`, `DRIVER_INFO_3`) needs no signature at
-//! all, which is why code signing is optional. Its costs: the driver cannot
+//! used here (`AddPrinterDriverW`, `DRIVER_INFO_3`, files in the spooler's
+//! driver directory) needs no signature of ours, which is why code signing
+//! is optional. Its costs: the driver cannot
 //! be distributed through Windows Update and Point and Print cannot install
 //! it as a package. (Point and Print needs an administrator for any driver
 //! under the default `RestrictDriverInstallationToAdministrators=1`, and
 //! Windows Protected Print Mode excludes every third-party driver.)
 
 use std::ffi::OsString;
-use std::io;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_PRINTER_DRIVER_ALREADY_INSTALLED,
-    ERROR_PRINT_MONITOR_ALREADY_INSTALLED, ERROR_PRINT_MONITOR_IN_USE, ERROR_UNKNOWN_PORT,
+    GetLastError, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_PRINT_MONITOR_IN_USE, ERROR_UNKNOWN_PORT,
     ERROR_UNKNOWN_PRINT_MONITOR, HANDLE,
 };
 use windows_sys::Win32::Graphics::Printing::{
-    AddMonitorW, AddPrinterDriverExW, AddPrinterW, ClosePrinter, DeleteMonitorW, DeletePrinter,
-    EnumMonitorsW, EnumPortsW, EnumPrintersW, GetPrinterDriverDirectoryW, GetPrinterW,
-    OpenPrinterW, SetPrinterW, APD_COPY_ALL_FILES, APD_COPY_NEW_FILES, DRIVER_INFO_3W,
-    MONITOR_INFO_2W, PORT_INFO_1W, PRINTER_ALL_ACCESS, PRINTER_DEFAULTSW, PRINTER_ENUM_LOCAL,
-    PRINTER_HANDLE, PRINTER_INFO_2W, PRINTER_INFO_5W,
+    AddPrinterDriverW, AddPrinterW, ClosePrinter, DeleteMonitorW,
+    DeletePrinter, DeletePrinterDriverExW, EnumMonitorsW, EnumPortsW, EnumPrinterDriversW, EnumPrintersW,
+    GetPrinterDriverDirectoryW, GetPrinterW, OpenPrinterW, SetPrinterW,
+    DPD_DELETE_SPECIFIC_VERSION, DPD_DELETE_UNUSED_FILES, DRIVER_INFO_3W, MONITOR_INFO_2W, PORT_INFO_1W, PRINTER_ALL_ACCESS, PRINTER_DEFAULTSW,
+    PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W, PRINTER_INFO_5W,
+};
+use windows_sys::Win32::Security::Cryptography::Catalog::{
+    CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    szOID_COMMON_NAME, CertGetNameStringW, CertVerifyCertificateChainPolicy,
+    CERT_CHAIN_POLICY_MICROSOFT_ROOT, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_STATUS,
+    CERT_NAME_ATTR_TYPE,
+};
+use windows_sys::Win32::System::Services::{
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+};
+use windows_sys::Win32::Security::WinTrust::{
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
+    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process};
 
-use rongta_monreg::registry::{self, PortConfig};
-use rongta_settings::PrinterSettings;
+use rongta_monreg::registry;
 use rongta_usb::UsbPrinter;
 
-use crate::arch::{mismatch_message, Machine};
-use crate::gpd::{generate_gpd, generate_ini, port_settings, GpdConfig, OEM_UI_DLL};
+use crate::arch::{check_pe_machine, mismatch_message, Machine};
+use crate::driver_files::{
+    after_add_problems, decide_placement, driver_file_names, driver_name_matches,
+    driver_settings_problems, dedupe_paths_ignore_case, existing_driver_problems,
+    DriverRegistration, failures_text, hash_prefix,
+    placement_text, render_check_report, run_plan, signature_text, version_text, CheckLine,
+    PlanApply, RunOutcome, files_to_restore, microsoft_root_verdict, files_to_verify, hex_upper, version3_precheck,
+    Version3State,
+    is_bare_file_name, is_in_folder, is_microsoft_signer, pe_file_version, pick_highest_version,
+    sha256, signer_text, DriverFileNames, FileKind, Found, Placement, RegisteredFile,
+    UniDrvHashes, MICROSOFT_SIGNER, UNIDRV_FILES,
+};
+use crate::gpd::{generate_gpd, generate_ini, GpdConfig, OEM_UI_DLL};
 use crate::models::{
     model_for_printer, queue_name, unique_queue_name, DriverVariant, DRIVER_VARIANTS,
 };
-use crate::queues::{plan_queue, QueueInfo, QueuePlan};
+use crate::queues::{plan_usb_queue, QueueInfo, QueuePlan};
 use crate::secure_fs::{
-    check_binary, create_secure_dir, ensure_secure_dir, install_file, path_wide, program_files_dir,
-    unique_suffix, FileUpdate,
+    check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload,
+    open_dir_no_follow, path_wide, spooler_sids,
+    program_files_dir, unique_suffix, FileUpdate,
 };
 use crate::wide::{multi_sz, string_in_buffer, to_wide, wide_eq};
 
+pub use crate::driver_files::{DriverAddOptions, DEFAULT_DRIVER_ADD};
 pub use crate::secure_fs::FileRemoval;
 
 /// Name under which the port monitor is registered with the spooler, and
@@ -88,13 +150,11 @@ pub use crate::secure_fs::FileRemoval;
 pub use rongta_monreg::{MONITOR_DLL, MONITOR_NAME};
 
 /// File name of the GUI, started by the OEM property page.
-pub const GUI_EXE: &str = "rongta-gui.exe";
+pub const GUI_EXE: &str = "wrongta-gui.exe";
 /// File name of the command-line tool.
-pub const TOOL_EXE: &str = "rongta-tool.exe";
+pub const TOOL_EXE: &str = "wrongta-tool.exe";
 /// Name of the installation folder below `%ProgramFiles%`.
-pub const INSTALL_DIR_NAME: &str = "Rongta";
-/// The inbox UniDrv files every driver variant depends on.
-const UNIDRV_FILES: [&str; 3] = ["UNIDRV.DLL", "UNIDRVUI.DLL", "UNIRES.DLL"];
+pub const INSTALL_DIR_NAME: &str = "Wrongta";
 
 /// Format a Win32 error code.
 fn os_error(code: u32) -> io::Error {
@@ -187,19 +247,10 @@ fn system_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// `%ProgramFiles%\Rongta`, where the GUI, the tool and the OEM UI DLL are
+/// `%ProgramFiles%\Wrongta`, where the GUI, the tool and the OEM UI DLL are
 /// installed. Resolved through the known-folder database.
 pub fn install_dir() -> Result<PathBuf, String> {
     Ok(program_files_dir()?.join(INSTALL_DIR_NAME))
-}
-
-/// The copy of `rongta_mon.dll` in the admin-only [`install_dir`], placed
-/// there by [`install_program_files`]. The GUI registers the monitor from
-/// this path only. `rongta-tool install` and `monitor install` instead
-/// register the copy next to the tool or the `--dll` path given, which must
-/// therefore be in an administrator-only folder.
-pub fn installed_monitor_dll() -> Result<PathBuf, String> {
-    Ok(install_dir()?.join(MONITOR_DLL))
 }
 
 /// Folder of the running executable (where the release package was
@@ -297,25 +348,44 @@ impl EnumBuffer {
     }
 }
 
-/// True when the Rongta port monitor is registered with the spooler.
+/// DLL registered with the spooler under [`MONITOR_NAME`], or `None` when no
+/// monitor of that name is registered.
 ///
-/// The monitor name is compared exactly (full length, case-sensitive) with
-/// [`MONITOR_NAME`]; names are read only from inside the returned buffer.
-pub fn monitor_registered() -> io::Result<bool> {
+/// The vendor's own driver registers a monitor with the same name and a
+/// different DLL, so the name alone does not mean this project's monitor is
+/// installed (see [`monitor_registered`]). The monitor name is compared
+/// exactly (full length, case-sensitive); names are read only from inside
+/// the returned buffer. An unreadable DLL name is returned as empty.
+pub fn registered_monitor_dll() -> io::Result<Option<String>> {
     let list = EnumBuffer::fill(|buf, size, needed, returned| {
         // SAFETY: `buf` is null with size 0 or writable for `size` bytes.
         unsafe { EnumMonitorsW(null(), 2, buf, size, needed, returned) }
     })?;
     // SAFETY: level 2 fills MONITOR_INFO_2W structures.
     let monitors = unsafe { list.entries::<MONITOR_INFO_2W>() };
-    Ok(monitors.iter().any(|monitor| {
-        crate::wide::wide_in_buffer(list.bytes(), monitor.pName)
-            .is_some_and(|name| wide_eq(&name, MONITOR_NAME))
-    }))
+    Ok(monitors
+        .iter()
+        .find(|monitor| {
+            crate::wide::wide_in_buffer(list.bytes(), monitor.pName)
+                .is_some_and(|name| wide_eq(&name, MONITOR_NAME))
+        })
+        .map(|monitor| string_in_buffer(list.bytes(), monitor.pDLLName).unwrap_or_default()))
 }
 
-/// True when the spooler lists `port` (compared case-insensitively), i.e. a
-/// loaded port monitor reports it and a queue can be switched to it.
+/// True when `dll`, as the spooler reports it (a file name or a path), names
+/// [`MONITOR_DLL`]. Only the file name is compared, case-insensitively.
+fn is_own_monitor_dll(dll: &str) -> bool {
+    rongta_monreg::is_own_monitor_dll(dll)
+}
+
+/// True when this project's port monitor is registered with the spooler:
+/// the name is [`MONITOR_NAME`] and the DLL is [`MONITOR_DLL`].
+pub fn monitor_registered() -> io::Result<bool> {
+    Ok(registered_monitor_dll()?.is_some_and(|dll| is_own_monitor_dll(&dll)))
+}
+
+/// Check whether the spooler lists the printer's Windows USB port.
+/// Port names are compared without regard to case.
 fn spooler_lists_port(port: &str) -> io::Result<bool> {
     let list = EnumBuffer::fill(|buf, size, needed, returned| {
         // SAFETY: `buf` is null with size 0 or writable for `size` bytes.
@@ -378,12 +448,8 @@ fn enum_local_printers() -> Result<Vec<LocalPrinter>, String> {
 /// Result of an installation run.
 #[derive(Debug, Default, Clone)]
 pub struct InstallReport {
-    /// The port monitor is registered.
-    pub monitor: bool,
-    /// The Print Spooler must be restarted (or Windows rebooted) to load an
-    /// updated port monitor.
-    pub restart_required: bool,
     pub drivers: Vec<String>,
+    pub kept_drivers: Vec<String>,
     /// Queues created or (already present for the printer's port) kept.
     pub queues: Vec<String>,
     /// Things that worked, but differently than one might expect.
@@ -398,11 +464,11 @@ impl InstallReport {
 
     pub fn summary(&self) -> String {
         let mut out = String::new();
-        if self.monitor {
-            out.push_str("port monitor installed\n");
-        }
         for driver in &self.drivers {
             out.push_str(&format!("driver: {driver}\n"));
+        }
+        for driver in &self.kept_drivers {
+            out.push_str(&format!("Driver {driver} was already installed and was kept.\n"));
         }
         for queue in &self.queues {
             out.push_str(&format!("queue: {queue}\n"));
@@ -413,82 +479,11 @@ impl InstallReport {
         for error in &self.errors {
             out.push_str(&format!("error: {error}\n"));
         }
-        if self.restart_required {
-            out.push_str(
-                "restart the Print Spooler service (or Windows) to load the updated port monitor\n",
-            );
-        }
         out
     }
 }
 
 // -- Port monitor --------------------------------------------------------------------
-
-/// Outcome of [`install_monitor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MonitorInstall {
-    /// The DLL was installed and the monitor registered; it is active now.
-    Registered,
-    /// The monitor was already registered with an identical DLL.
-    UpToDate,
-    /// The DLL was updated while the spooler had the previous version
-    /// loaded. Restart the Print Spooler service (or Windows) to load it.
-    RestartRequired,
-}
-
-impl MonitorInstall {
-    pub fn restart_required(self) -> bool {
-        self == MonitorInstall::RestartRequired
-    }
-}
-
-/// Copy the monitor DLL into System32 and register it with the spooler.
-///
-/// The DLL must be built for the native architecture. When the monitor is
-/// already loaded, the old DLL is renamed aside (and deleted at the next
-/// reboot) and [`MonitorInstall::RestartRequired`] is returned.
-pub fn install_monitor(dll: &Path) -> Result<MonitorInstall, String> {
-    let machine = check_architecture()?;
-    let update = install_file(dll, &system_dir()?, MONITOR_DLL, Some(machine))?;
-    let registered = monitor_registered()
-        .map_err(|e| format!("cannot list the registered port monitors: {e}"))?;
-    if registered {
-        return Ok(if update.changed() {
-            MonitorInstall::RestartRequired
-        } else {
-            MonitorInstall::UpToDate
-        });
-    }
-    let mut name = to_wide(MONITOR_NAME);
-    let mut environment = to_wide(machine.environment());
-    let mut dll_name = to_wide(MONITOR_DLL);
-    let info = MONITOR_INFO_2W {
-        pName: name.as_mut_ptr(),
-        pEnvironment: environment.as_mut_ptr(),
-        pDLLName: dll_name.as_mut_ptr(),
-    };
-    // SAFETY: `info` and the strings it points to outlive the call.
-    let ok = unsafe { AddMonitorW(null(), 2, (&info as *const MONITOR_INFO_2W).cast()) };
-    if ok == 0 {
-        let code = last_error();
-        if code != ERROR_PRINT_MONITOR_ALREADY_INSTALLED {
-            return Err(error_text("AddMonitor", code));
-        }
-        // Registered concurrently: the running copy is whatever was there.
-        return Ok(if update.changed() {
-            MonitorInstall::RestartRequired
-        } else {
-            MonitorInstall::UpToDate
-        });
-    }
-    // A copy that was still mapped (renamed aside) keeps being used by the
-    // spooler under the same module name until it restarts.
-    Ok(if matches!(update, FileUpdate::ReplacedInUse { .. }) {
-        MonitorInstall::RestartRequired
-    } else {
-        MonitorInstall::Registered
-    })
-}
 
 /// Outcome of [`remove_monitor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +501,18 @@ pub struct MonitorRemoval {
 /// remove the Rongta queues first.
 pub fn remove_monitor() -> Result<MonitorRemoval, String> {
     check_architecture()?;
+    // The vendor's monitor has the same name: never unregister it, only
+    // clean up this project's DLL.
+    let registered = registered_monitor_dll()
+        .map_err(|e| format!("cannot list the registered port monitors: {e}"))?;
+    if let Some(other) = registered.filter(|dll| !is_own_monitor_dll(dll)) {
+        let dll = crate::secure_fs::remove_file(&system_dir()?.join(MONITOR_DLL))?;
+        return Err(format!(
+            "not removing the port monitor \"{MONITOR_NAME}\": it is registered with \
+             \"{other}\", the vendor's monitor, not with {MONITOR_DLL} ({MONITOR_DLL} in \
+             System32: {dll:?})"
+        ));
+    }
     let name = to_wide(MONITOR_NAME);
     // SAFETY: NUL-terminated monitor name; null server and environment.
     let ok = unsafe { DeleteMonitorW(null(), null(), name.as_ptr()) };
@@ -531,17 +538,6 @@ pub fn remove_monitor() -> Result<MonitorRemoval, String> {
 }
 
 // -- Driver ------------------------------------------------------------------------------
-
-fn all_unidrv_files_in(dir: &Path, machine: Machine) -> Result<(), String> {
-    for name in UNIDRV_FILES {
-        let path = dir.join(name);
-        if !path.is_file() {
-            return Err(format!("{} not found", path.display()));
-        }
-        check_binary(&path, machine)?;
-    }
-    Ok(())
-}
 
 /// Driver-store folder of the active `ntprint.inf` package.
 fn ntprint_store_dir() -> Option<PathBuf> {
@@ -586,8 +582,9 @@ fn scan_ntprint_store_dirs(system: &Path, machine: Machine) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// `spool\drivers\<env>` of the local spooler.
-fn printer_driver_dir(machine: Machine) -> Option<PathBuf> {
+/// `spool\drivers\<env>` of the local spooler (for example
+/// `C:\Windows\System32\spool\drivers\x64`, not its `3` sub folder).
+fn printer_driver_dir(machine: Machine) -> Result<PathBuf, String> {
     let environment = to_wide(machine.environment());
     let mut buf = vec![0u16; 1024];
     let mut needed = 0u32;
@@ -603,73 +600,701 @@ fn printer_driver_dir(machine: Machine) -> Option<PathBuf> {
         )
     };
     if ok == 0 {
-        return None;
+        return Err(error_text("GetPrinterDriverDirectory", last_error()));
     }
-    let len = buf.iter().position(|&c| c == 0)?;
-    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+    let len = buf
+        .iter()
+        .position(|&c| c == 0)
+        .filter(|&len| len > 0)
+        .ok_or("GetPrinterDriverDirectory returned no folder")?;
+    let dir = PathBuf::from(OsString::from_wide(&buf[..len]));
+    if !dir.is_absolute() {
+        return Err(format!(
+            "GetPrinterDriverDirectory returned {}, not a full path",
+            dir.display()
+        ));
+    }
+    Ok(dir)
 }
 
-/// Folder holding a consistent set of the inbox UniDrv files for `machine`.
-fn locate_unidrv(machine: Machine) -> Result<PathBuf, String> {
+/// [`install_drivers_with`] reports which drivers it added or kept.
+#[derive(Debug, Default, Clone)]
+pub struct DriverInstall {
+    pub drivers: Vec<String>,
+    pub kept_drivers: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// `ERROR_PRINTER_DRIVER_DOWNLOAD_NEEDED`. The spooler returns it when its
+/// driver signature check refuses the files (PrintService/Admin event 869,
+/// "Driver has no valid catalog").
+const ERROR_PRINTER_DRIVER_DOWNLOAD_NEEDED: u32 = 3019;
+
+const DRIVER_SIGNATURE_HINT: &str = ". Windows refused the driver's signature: \
+    Event Viewer, Applications and Services Logs, Microsoft, Windows, PrintService, \
+    Admin shows event 869 \"Driver has no valid catalog\" for it";
+
+/// Largest driver file read into memory.
+const MAX_DRIVER_FILE: u64 = 64 * 1024 * 1024;
+
+/// One file of a driver, with the bytes this installer writes or expects.
+struct DriverFile {
+    name: String,
+    kind: FileKind,
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+}
+
+impl DriverFile {
+    fn new(name: &str, kind: FileKind, bytes: Vec<u8>) -> Result<Self, String> {
+        if !is_bare_file_name(name) {
+            return Err(format!("refusing the driver file name {name:?}"));
+        }
+        let sha256 = sha256(&bytes);
+        Ok(DriverFile {
+            name: name.to_string(),
+            kind,
+            bytes,
+            sha256,
+        })
+    }
+}
+
+/// Open an existing file without following a reparse point. Links,
+/// junctions, folders and oversized files are refused. Other openers may
+/// only read the file while it is open.
+fn open_existing(path: &Path, access: u32) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!(
+            "{} is a link, junction or other reparse point",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::other(format!("{} is not a file", path.display())));
+    }
+    if meta.len() > MAX_DRIVER_FILE {
+        return Err(io::Error::other(format!("{} is too large", path.display())));
+    }
+    Ok(file)
+}
+
+/// Fail when `dir` is a reparse point or not a folder.
+fn refuse_reparse_dir(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "{} is a link, junction or other reparse point",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    Ok(())
+}
+
+fn rewind(file: &fs::File) -> io::Result<()> {
+    let mut file = file;
+    file.seek(SeekFrom::Start(0)).map(|_| ())
+}
+
+/// The whole contents of an open file, read through its handle.
+fn read_all(file: &fs::File, path: &Path) -> Result<Vec<u8>, String> {
+    let read = || -> io::Result<Vec<u8>> {
+        rewind(file)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_DRIVER_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_DRIVER_FILE {
+            return Err(io::Error::other("the file is too large"));
+        }
+        Ok(bytes)
+    };
+    read().map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// Mark an open file for deletion (it goes away when the handle closes).
+/// The handle needs `DELETE` access.
+fn delete_open_file(file: &fs::File) -> io::Result<()> {
+    // FILE_DISPOSITION_INFO: a single BOOLEAN.
+    #[repr(C)]
+    struct Disposition {
+        delete_file: u8,
+    }
+    let info = Disposition { delete_file: 1 };
+    // SAFETY: valid handle; the buffer is a FILE_DISPOSITION_INFO of the
+    // given size and outlives the call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            (&info as *const Disposition).cast(),
+            std::mem::size_of::<Disposition>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(os_error(last_error()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Create `path`, which must not exist (a link of that name is not
+/// followed), and write `bytes`. A partly written file is deleted again.
+fn create_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let cleanup = match delete_open_file(&file) {
+            Ok(()) => String::new(),
+            Err(d) => format!(" (the partial file could not be deleted: {d})"),
+        };
+        return Err(format!("cannot write {}: {e}{cleanup}", path.display()));
+    }
+    Ok(())
+}
+
+/// Delete `path` if it still holds exactly `expected` (a file this run
+/// wrote). A file the spooler already moved away is fine. A changed file
+/// is left alone.
+fn remove_written(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
+    let file = match open_existing(path, FILE_GENERIC_READ | DELETE) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot delete {}: {e}", path.display())),
+    };
+    let bytes = read_all(&file, path)?;
+    if sha256(&bytes) != *expected {
+        return Err(format!(
+            "{} changed after this installer wrote it, so it was left in place",
+            path.display()
+        ));
+    }
+    delete_open_file(&file).map_err(|e| format!("cannot delete {}: {e}", path.display()))
+}
+
+/// Delete every file in `written`; returns the problems.
+fn remove_all_written(written: &[(PathBuf, [u8; 32])]) -> Vec<String> {
+    written
+        .iter()
+        .filter_map(|(path, hash)| remove_written(path, hash).err())
+        .collect()
+}
+
+/// A file's signature: whether it is verified as Microsoft's and the
+/// signer's common name.
+struct Signature {
+    microsoft: bool,
+    signer: Option<String>,
+    verified: bool,
+    microsoft_root: bool,
+}
+
+impl Signature {
+    fn none() -> Self {
+        Signature {
+            microsoft: false,
+            signer: None,
+            verified: false,
+            microsoft_root: false,
+        }
+    }
+
+    /// From [`win_verify`]'s (valid, signer, Microsoft root).
+    fn from_verify((verified, signer, microsoft_root): (bool, Option<String>, bool)) -> Self {
+        Signature {
+            microsoft: is_microsoft_signer(verified, signer.as_deref(), microsoft_root),
+            signer,
+            verified,
+            microsoft_root,
+        }
+    }
+
+    fn describe(&self) -> String {
+        signature_text(self.signer.as_deref(), self.verified, self.microsoft_root)
+    }
+}
+
+fn trust_data() -> WINTRUST_DATA {
+    // SAFETY: all-zero is a valid WINTRUST_DATA (integers and null
+    // pointers).
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
+    data
+}
+
+/// Common name of the first signer's certificate in a verification state.
+///
+/// # Safety
+/// `state` must be the `hWVTStateData` of a `WinVerifyTrust` call that
+/// has not been closed yet.
+unsafe fn signer_common_name(state: HANDLE) -> Option<String> {
+    // SAFETY: open state from WinVerifyTrust (caller's contract).
+    let provider = unsafe { WTHelperProvDataFromStateData(state) };
+    if provider.is_null() {
+        return None;
+    }
+    // SAFETY: valid provider data from the call above.
+    let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
+    if signer.is_null() {
+        return None;
+    }
+    // SAFETY: non-null signer owned by the open state.
+    let signer = unsafe { &*signer };
+    if signer.csCertChain == 0 || signer.pasCertChain.is_null() {
+        return None;
+    }
+    // SAFETY: the chain has at least one element; element 0 is the signer.
+    let cert = unsafe { (*signer.pasCertChain).pCert };
+    if cert.is_null() {
+        return None;
+    }
+    let oid = szOID_COMMON_NAME;
+    // SAFETY: valid certificate context; a null buffer asks for the size.
+    let len = unsafe {
+        CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid.cast(), null_mut(), 0)
+    };
+    if len <= 1 || len > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: the buffer holds `len` characters.
+    let got = unsafe {
+        CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid.cast(), buf.as_mut_ptr(), len)
+    };
+    if got <= 1 || got > len {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..got as usize - 1]))
+}
+
+/// Whether the first signer's certificate chain in a verification
+/// state ends in a Microsoft root (`CERT_CHAIN_POLICY_MICROSOFT_ROOT`,
+/// with `dwFlags` 0, which accepts the Microsoft product roots).
+///
+/// # Safety
+/// `state` must be the `hWVTStateData` of a `WinVerifyTrust` call that
+/// has not been closed yet.
+unsafe fn signer_chain_has_microsoft_root(state: HANDLE) -> bool {
+    // SAFETY: open state from WinVerifyTrust (caller's contract).
+    let provider = unsafe { WTHelperProvDataFromStateData(state) };
+    if provider.is_null() {
+        return false;
+    }
+    // SAFETY: valid provider data from the call above.
+    let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
+    if signer.is_null() {
+        return false;
+    }
+    // SAFETY: non-null signer owned by the open state.
+    let chain = unsafe { (*signer).pChainContext };
+    if chain.is_null() {
+        return false;
+    }
+    // dwFlags 0: the Microsoft product roots (Windows files chain to
+    // "Microsoft Root Certificate Authority 2010"). The application-root
+    // flag would check only the 2011 application root and refuse them.
+    let para = CERT_CHAIN_POLICY_PARA {
+        cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
+        dwFlags: 0,
+        pvExtraPolicyPara: null_mut(),
+    };
+    // SAFETY: plain-data struct for which all-zero is valid.
+    let mut status: CERT_CHAIN_POLICY_STATUS = unsafe { std::mem::zeroed() };
+    status.cbSize = std::mem::size_of::<CERT_CHAIN_POLICY_STATUS>() as u32;
+    // SAFETY: valid chain owned by the open state; para and status are
+    // valid for the call.
+    let ok = unsafe {
+        CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, chain, &para, &mut status)
+    };
+    microsoft_root_verdict(ok != 0, status.dwError)
+}
+
+/// Run `WinVerifyTrust` (generic Authenticode policy, no revocation
+/// fetch) and close its state again. Returns whether the signature is
+/// valid, the signer's common name, and whether its chain ends in a
+/// Microsoft root.
+fn win_verify(data: &mut WINTRUST_DATA) -> (bool, Option<String>, bool) {
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    // SAFETY: `data` and the structures and strings it points to are valid
+    // for the call (callers keep them alive).
+    let status = unsafe {
+        WinVerifyTrust(null_mut(), &mut action, (&mut *data as *mut WINTRUST_DATA).cast())
+    };
+    let (signer, microsoft_root) = if data.hWVTStateData.is_null() {
+        (None, false)
+    } else {
+        // SAFETY: the state is open until the close call below.
+        unsafe {
+            (
+                signer_common_name(data.hWVTStateData),
+                signer_chain_has_microsoft_root(data.hWVTStateData),
+            )
+        }
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the state the call above opened.
+    unsafe {
+        WinVerifyTrust(null_mut(), &mut action, (&mut *data as *mut WINTRUST_DATA).cast());
+    }
+    (status == 0, signer, microsoft_root)
+}
+
+/// Releases a catalog admin context.
+struct CatAdmin(isize);
+
+impl Drop for CatAdmin {
+    fn drop(&mut self) {
+        // SAFETY: a context from CryptCATAdminAcquireContext2, released once.
+        unsafe {
+            CryptCATAdminReleaseContext(self.0, 0);
+        }
+    }
+}
+
+/// Check the catalogs that list the open file's SHA-256 hash. Returns the
+/// first Microsoft verdict, else the first catalog's verdict.
+fn catalog_signature(file: &fs::File, path: &Path) -> Result<Signature, String> {
+    let mut admin = 0isize;
+    let algorithm = to_wide("SHA256");
+    // SAFETY: valid out pointer and NUL-terminated algorithm name.
+    let ok = unsafe {
+        CryptCATAdminAcquireContext2(&mut admin, null(), algorithm.as_ptr(), null(), 0)
+    };
+    if ok == 0 || admin == 0 {
+        return Err(error_text("CryptCATAdminAcquireContext2", last_error()));
+    }
+    let admin = CatAdmin(admin);
+    rewind(file).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hash = [0u8; 64];
+    let mut hash_len = hash.len() as u32;
+    // SAFETY: valid admin context and file handle; the buffer holds
+    // `hash_len` bytes.
+    let ok = unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin.0,
+            file.as_raw_handle() as HANDLE,
+            &mut hash_len,
+            hash.as_mut_ptr(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(error_text(
+            &format!("hashing {} for the catalog check", path.display()),
+            last_error(),
+        ));
+    }
+    if hash_len == 0 || hash_len as usize > hash.len() {
+        return Err(format!("bad catalog hash length for {}", path.display()));
+    }
+    let tag = to_wide(&hex_upper(&hash[..hash_len as usize]));
+    let member = path_wide(path);
+    let mut first = Signature::none();
+    let mut previous = 0isize;
+    for _ in 0..64 {
+        // SAFETY: valid admin context and hash. `previous` is the catalog
+        // returned by the last call (released by this call) or 0.
+        let catalog = unsafe {
+            CryptCATAdminEnumCatalogFromHash(admin.0, hash.as_ptr(), hash_len, 0, &mut previous)
+        };
+        if catalog == 0 {
+            break;
+        }
+        previous = catalog;
+        let mut info = CATALOG_INFO {
+            cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+            wszCatalogFile: [0; 260],
+        };
+        // SAFETY: valid catalog context and output structure.
+        if unsafe { CryptCATCatalogInfoFromContext(catalog, &mut info, 0) } == 0
+            || !info.wszCatalogFile.contains(&0)
+        {
+            continue;
+        }
+        let mut catalog_info = WINTRUST_CATALOG_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            dwCatalogVersion: 0,
+            pcwszCatalogFilePath: info.wszCatalogFile.as_ptr(),
+            pcwszMemberTag: tag.as_ptr(),
+            pcwszMemberFilePath: member.as_ptr(),
+            hMemberFile: file.as_raw_handle() as HANDLE,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash_len,
+            pcCatalogContext: null_mut(),
+            hCatAdmin: admin.0,
+        };
+        let mut data = trust_data();
+        data.dwUnionChoice = WTD_CHOICE_CATALOG;
+        data.Anonymous.pCatalog = &mut catalog_info;
+        let verdict = Signature::from_verify(win_verify(&mut data));
+        if verdict.microsoft {
+            // SAFETY: the catalog context was not handed back to the enum
+            // call, so it is released here, once.
+            unsafe {
+                CryptCATAdminReleaseCatalogContext(admin.0, catalog, 0);
+            }
+            return Ok(verdict);
+        }
+        if first.signer.is_none() {
+            first = verdict;
+        }
+    }
+    Ok(first)
+}
+
+/// Verify the signature of an open file: embedded Authenticode first, then
+/// the system catalogs. Only a valid signature by "Microsoft Windows" whose
+/// chain ends in a Microsoft root counts as Microsoft's.
+fn signature_of(file: &fs::File, path: &Path) -> Result<Signature, String> {
+    rewind(file).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let wide_path = path_wide(path);
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide_path.as_ptr(),
+        hFile: file.as_raw_handle() as HANDLE,
+        pgKnownSubject: null_mut(),
+    };
+    let mut data = trust_data();
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.Anonymous.pFile = &mut file_info;
+    let embedded = Signature::from_verify(win_verify(&mut data));
+    if embedded.microsoft {
+        return Ok(embedded);
+    }
+    let catalog = catalog_signature(file, path)?;
+    if catalog.microsoft || embedded.signer.is_none() {
+        return Ok(catalog);
+    }
+    Ok(embedded)
+}
+
+/// What holds `file.name` at `path`.
+fn inspect(path: &Path, file: &DriverFile) -> Result<Found, String> {
+    let handle = match open_existing(path, FILE_GENERIC_READ) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Absent),
+        Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
+    };
+    let same_bytes = sha256(&read_all(&handle, path)?) == file.sha256;
+    let signature = match file.kind {
+        FileKind::MicrosoftUniDrv => signature_of(&handle, path)?,
+        FileKind::Ours => Signature::none(),
+    };
+    Ok(Found::Present {
+        microsoft: signature.microsoft,
+        signer: signature.signer,
+        same_bytes,
+    })
+}
+
+/// A missing terminator can hide extra dependencies, so the entire list
+/// must fit inside the spooler buffer.
+fn multi_sz_in_buffer(buf: &[u8], ptr: *const u16) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut next = ptr;
+    for _ in 0..256 {
+        let units = crate::wide::wide_in_buffer(buf, next)?;
+        if units.is_empty() {
+            return Some(out);
+        }
+        next = next.wrapping_add(units.len() + 1);
+        out.push(String::from_utf16(&units).ok()?);
+    }
+    None
+}
+
+/// Whether the file at `path` is verified as Microsoft's (`Ok(None)` when
+/// absent).
+fn microsoft_file_at(path: &Path) -> Result<Option<(bool, Option<String>)>, String> {
+    let file = match open_existing(path, FILE_GENERIC_READ) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
+    };
+    let signature = signature_of(&file, path)?;
+    Ok(Some((signature.microsoft, signature.signer)))
+}
+
+/// Microsoft's UniDrv files to install: per name the version-3 copy when it
+/// is verified as Microsoft's, otherwise the verified Microsoft copy with
+/// the highest file version from the `ntprint.inf` driver store (or, on old
+/// Windows, `System32`). Every candidate is checked and gets a line in
+/// `lines`. Read-only.
+fn microsoft_unidrv_sources(
+    machine: Machine,
+    version3: &Path,
+    lines: &mut Vec<CheckLine>,
+) -> Result<Vec<DriverFile>, String> {
     let system = system_dir()?;
     let arch_dir = machine.driver_store_subdir();
-    let mut candidates = Vec::new();
+    let mut store_dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = ntprint_store_dir() {
-        candidates.push(dir.join(arch_dir));
+        store_dirs.push(dir.join(arch_dir));
     }
-    candidates.extend(
+    store_dirs.extend(
         scan_ntprint_store_dirs(&system, machine)
             .into_iter()
             .map(|dir| dir.join(arch_dir)),
     );
-    if let Some(dir) = printer_driver_dir(machine) {
-        candidates.push(dir.join("3"));
-    }
-    candidates.push(system);
+    store_dirs.push(system);
+    // The same folder can be reached as System32 and system32: try it once.
+    let dirs = dedupe_paths_ignore_case(
+        std::iter::once(version3.to_path_buf())
+            .chain(store_dirs)
+            .collect(),
+    );
 
-    let mut reasons = Vec::new();
-    for dir in candidates {
-        match all_unidrv_files_in(&dir, machine) {
-            Ok(()) => return Ok(dir),
-            Err(reason) => reasons.push(reason),
+    let mut sources = Vec::new();
+    let mut missing = Vec::new();
+    for name in UNIDRV_FILES {
+        let mut candidates: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
+        for dir in dirs.iter().map(PathBuf::as_path) {
+            let path = dir.join(name);
+            let check = format!("candidate {}", path.display());
+            let (file, bytes) = match open_existing(&path, FILE_GENERIC_READ) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    lines.push(CheckLine::from_error(&check, &e.to_string()));
+                    continue;
+                }
+                Ok(file) => match read_all(&file, &path) {
+                    Ok(bytes) => (file, bytes),
+                    Err(e) => {
+                        lines.push(CheckLine::from_error(&check, &e));
+                        continue;
+                    }
+                },
+            };
+            // STDNAMES.GPD is text: only the DLLs are PE images.
+            if crate::driver_files::is_pe_name(name) {
+                if let Err(e) = check_pe_machine(&mut io::Cursor::new(&bytes), machine) {
+                    lines.push(CheckLine::fail(&check, &e));
+                    continue;
+                }
+            }
+            let signature = match signature_of(&file, &path) {
+                Ok(signature) => signature,
+                Err(e) => {
+                    lines.push(CheckLine::from_error(&check, &e));
+                    continue;
+                }
+            };
+            let detail = format!(
+                "{}, version {}, SHA-256 {}",
+                signature.describe(),
+                version_text(pe_file_version(&bytes)),
+                hash_prefix(&sha256(&bytes))
+            );
+            let in_version3 = dir == version3;
+            // Another vendor's copy is only a failure in the version-3
+            // folder, which the driver shares; elsewhere it is skipped.
+            lines.push(match (signature.microsoft, in_version3) {
+                (true, _) => CheckLine::pass(&check, &detail),
+                (false, true) => CheckLine::fail(&check, &format!("not Microsoft's: {detail}")),
+                (false, false) => {
+                    CheckLine::pass(&check, &format!("not Microsoft's, not used: {detail}"))
+                }
+            });
+            if signature.microsoft {
+                candidates.push((path, bytes, in_version3));
+            }
         }
+        let chosen = match candidates.iter().position(|(_, _, v3)| *v3) {
+            Some(index) => Some(index),
+            None => {
+                let versions: Vec<Option<u64>> = candidates
+                    .iter()
+                    .map(|(_, bytes, _)| pe_file_version(bytes))
+                    .collect();
+                pick_highest_version(&versions)
+            }
+        };
+        let Some(chosen) = chosen else {
+            lines.push(CheckLine::fail(
+                &format!("source {name}"),
+                &format!(
+                    "no verified Microsoft {name} (signer \"{MICROSOFT_SIGNER}\", Microsoft \
+                     root) in {} or the Windows driver store",
+                    version3.display()
+                ),
+            ));
+            missing.push(name);
+            continue;
+        };
+        let (path, bytes, _) = candidates.swap_remove(chosen);
+        lines.push(CheckLine::pass(
+            &format!("source {name}"),
+            &format!(
+                "{}, version {}, SHA-256 {}",
+                path.display(),
+                version_text(pe_file_version(&bytes)),
+                hash_prefix(&sha256(&bytes))
+            ),
+        ));
+        sources.push(DriverFile::new(name, FileKind::MicrosoftUniDrv, bytes)?);
     }
-    Err(format!(
-        "cannot find the Windows UniDrv driver files ({}): {}",
-        UNIDRV_FILES.join(", "),
-        reasons.join("; ")
-    ))
+    if missing.is_empty() {
+        Ok(sources)
+    } else {
+        Err(format!("cannot find Microsoft's {}", missing.join(", ")))
+    }
 }
 
-/// Drivers installed by [`install_drivers`].
-#[derive(Debug, Default, Clone)]
-pub struct DriverInstall {
-    pub drivers: Vec<String>,
-    pub warnings: Vec<String>,
+/// One `DRIVER_INFO_3` entry: the file the spooler reads (`path`) and the
+/// text passed for it (a bare name or a full path).
+struct Entry {
+    name: String,
+    path: PathBuf,
+    text: String,
 }
 
-fn install_driver(
+fn entry_text(entries: &[Entry], name: &str) -> Result<String, String> {
+    entries
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.text.clone())
+        .ok_or_else(|| format!("no driver file entry for {name}"))
+}
+
+/// Register one driver variant with `AddPrinterDriverW` (the only add call
+/// used: `AddPrinterDriverExW` with `APD_COPY_NEW_FILES` was measured to
+/// copy another vendor's older UniDrv files over the shared version-3
+/// copies).
+fn add_driver(
     variant: &DriverVariant,
-    dir: &Path,
-    gpd_name: &str,
-    ini_name: &str,
     machine: Machine,
+    names: &DriverFileNames,
+    entries: &[Entry],
 ) -> Result<(), String> {
     let mut name = to_wide(variant.name);
     let mut environment = to_wide(machine.environment());
-    let mut driver_path = path_wide(&dir.join("UNIDRV.DLL"));
-    let mut data_file = path_wide(&dir.join(gpd_name));
-    let mut config_file = path_wide(&dir.join("UNIDRVUI.DLL"));
-    let mut monitor = to_wide(MONITOR_NAME);
+    let mut driver_path = to_wide(&entry_text(entries, &names.driver)?);
+    let mut data_file = to_wide(&entry_text(entries, &names.data)?);
+    let mut config_file = to_wide(&entry_text(entries, &names.config)?);
     let mut datatype = to_wide("RAW");
-    let mut dependent = multi_sz(&[
-        "UNIDRV.DLL".to_string(),
-        "UNIDRVUI.DLL".to_string(),
-        "UNIRES.DLL".to_string(),
-        gpd_name.to_string(),
-        ini_name.to_string(),
-        OEM_UI_DLL.to_string(),
-    ]);
+    let dependents = names
+        .dependents
+        .iter()
+        .map(|n| entry_text(entries, n))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dependent = multi_sz(&dependents);
     let info = DRIVER_INFO_3W {
         cVersion: 3,
         pName: name.as_mut_ptr(),
@@ -679,104 +1304,1072 @@ fn install_driver(
         pConfigFile: config_file.as_mut_ptr(),
         pHelpFile: null_mut(),
         pDependentFiles: dependent.as_mut_ptr(),
-        pMonitorName: monitor.as_mut_ptr(),
+        // No language monitor: the queues print through Windows' own USB
+        // port monitor, and MONITOR_NAME is a port monitor (on many PCs the
+        // vendor's), never a language monitor.
+        pMonitorName: null_mut(),
         pDefaultDataType: datatype.as_mut_ptr(),
     };
-    let add = |flags: u32| {
-        // SAFETY: `info` and the strings it points to outlive the call.
-        let ok = unsafe {
-            AddPrinterDriverExW(null(), 3, (&info as *const DRIVER_INFO_3W).cast(), flags)
-        };
-        if ok == 0 {
-            Err(last_error())
-        } else {
-            Ok(())
+    // SAFETY: `info` and the strings it points to outlive the call.
+    let ok = unsafe { AddPrinterDriverW(null(), 3, (&info as *const DRIVER_INFO_3W).cast()) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let code = last_error();
+    let mut text = error_text(&format!("AddPrinterDriver({})", variant.name), code);
+    if code == ERROR_PRINTER_DRIVER_DOWNLOAD_NEEDED {
+        text.push_str(DRIVER_SIGNATURE_HINT);
+    }
+    Err(text)
+}
+
+/// Right before the spooler call: each entry's file is checked at the exact
+/// path the spooler reads: owner and DACL, UniDrv verified as
+/// Microsoft's, ours with our SHA-256. Returns the SHA-256 passed per name.
+fn verify_entries(
+    entries: &[Entry],
+    files: &[&DriverFile],
+    spooler: &[String],
+) -> Result<Vec<(String, [u8; 32])>, String> {
+    let mut passed = Vec::new();
+    for file in files {
+        let entry = entries
+            .iter()
+            .find(|e| e.name == file.name)
+            .ok_or_else(|| format!("no driver file entry for {}", file.name))?;
+        let path = &entry.path;
+        let handle = open_existing(path, FILE_GENERIC_READ)
+            .map_err(|e| format!("cannot check {}: {e}", path.display()))?;
+        check_spooler_object(&handle, path, spooler)?;
+        let hash = sha256(&read_all(&handle, path)?);
+        match file.kind {
+            FileKind::MicrosoftUniDrv => {
+                let signature = signature_of(&handle, path)?;
+                if !signature.microsoft {
+                    return Err(format!(
+                        "{} is not verified as Microsoft's UniDrv file (signer: {}); no driver \
+                         was added",
+                        path.display(),
+                        signer_text(signature.signer.as_deref())
+                    ));
+                }
+            }
+            FileKind::Ours => {
+                if hash != file.sha256 {
+                    return Err(format!(
+                        "{} changed after this installer wrote it; no driver was added",
+                        path.display()
+                    ));
+                }
+            }
         }
+        passed.push((file.name.clone(), hash));
+    }
+    Ok(passed)
+}
+
+/// Delete driver `name` (version 3) and the files no other driver uses.
+fn delete_driver(name: &str, machine: Machine) -> Result<(), String> {
+    let wide_name = to_wide(name);
+    let environment = to_wide(machine.environment());
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let ok = unsafe {
+        DeletePrinterDriverExW(
+            null(),
+            environment.as_ptr(),
+            wide_name.as_ptr(),
+            DPD_DELETE_UNUSED_FILES | DPD_DELETE_SPECIFIC_VERSION,
+            3,
+        )
     };
-    match add(APD_COPY_ALL_FILES) {
-        Ok(()) => Ok(()),
-        Err(ERROR_PRINTER_DRIVER_ALREADY_INSTALLED) => match add(APD_COPY_NEW_FILES) {
-            // Already installed and nothing newer to copy: up to date.
-            Ok(()) | Err(ERROR_PRINTER_DRIVER_ALREADY_INSTALLED) => Ok(()),
-            Err(code) => Err(error_text(
-                &format!("updating the files of driver {}", variant.name),
-                code,
-            )),
-        },
-        Err(code) => Err(error_text(
-            &format!("AddPrinterDriverEx({})", variant.name),
-            code,
-        )),
+    if ok == 0 {
+        Err(error_text(&format!("DeletePrinterDriverEx({name})"), last_error()))
+    } else {
+        Ok(())
     }
 }
 
-/// Stage the driver files and register every driver variant.
-pub fn install_drivers() -> Result<DriverInstall, String> {
-    let machine = check_architecture()?;
-    let unidrv = locate_unidrv(machine)?;
-    let ui_dll = locate_payload(OEM_UI_DLL)?;
-    check_binary(&ui_dll, machine)?;
+/// The registration and the name used to select it must come from the
+/// same enumeration because drivers can change between calls.
+fn installed_drivers(machine: Machine) -> Result<EnumBuffer, String> {
+    let environment = to_wide(machine.environment());
+    let list = EnumBuffer::fill(|buf, size, needed, returned| {
+        // SAFETY: The buffer is null with size zero or writable for the requested size.
+        unsafe { EnumPrinterDriversW(null(), environment.as_ptr(), 3, buf, size, needed, returned) }
+    })
+    .map_err(|e| format!("Cannot list the printer drivers ({e})."))?;
+    // SAFETY: Level 3 supplies DRIVER_INFO_3W structures.
+    let drivers = unsafe { list.entries::<DRIVER_INFO_3W>() };
+    if drivers.len() != list.count
+        || drivers.iter().any(|info| {
+            crate::wide::wide_in_buffer(list.bytes(), info.pName)
+                .is_none_or(|units| units.is_empty() || String::from_utf16(&units).is_err())
+        })
+    {
+        return Err("The spooler returned an incomplete list of driver names.".into());
+    }
+    Ok(list)
+}
 
+fn read_registration(buf: &[u8], info: &DRIVER_INFO_3W) -> Result<DriverRegistration, String> {
+    let read = |ptr: *const u16, field: &str| {
+        crate::wide::wide_in_buffer(buf, ptr)
+            .and_then(|units| String::from_utf16(&units).ok())
+            .ok_or_else(|| format!("The spooler returned an unreadable {field}."))
+    };
+    Ok(DriverRegistration {
+        version: info.cVersion,
+        name: read(info.pName, "driver name")?,
+        environment: read(info.pEnvironment, "environment")?,
+        driver: read(info.pDriverPath, "driver path")?,
+        data: read(info.pDataFile, "data file path")?,
+        config: read(info.pConfigFile, "configuration file path")?,
+        dependents: multi_sz_in_buffer(buf, info.pDependentFiles)
+            .ok_or("The spooler returned an incomplete dependent file list.")?,
+        monitor: if info.pMonitorName.is_null() {
+            None
+        } else {
+            Some(read(info.pMonitorName, "language monitor name")?)
+        },
+        datatype: Some(read(info.pDefaultDataType, "default datatype")?),
+        help: if info.pHelpFile.is_null() {
+            None
+        } else {
+            Some(read(info.pHelpFile, "help file path")?)
+        },
+    })
+}
+
+/// After the add: read the registered driver back and judge it with
+/// [`after_add_problems`] and [`driver_settings_problems`].
+fn registered_driver_problems(
+    variant: &DriverVariant,
+    target: &Target,
+    before: &UniDrvHashes,
+    after: &UniDrvHashes,
+    passed: &[(String, [u8; 32])],
+) -> Result<Vec<String>, String> {
+    let list = installed_drivers(target.machine)?;
+    // SAFETY: The driver enumeration uses level 3.
+    let drivers = unsafe { list.entries::<DRIVER_INFO_3W>() };
+    let Some(info) = drivers.iter().find(|d| {
+        d.cVersion == 3
+            && crate::wide::wide_in_buffer(list.bytes(), d.pName)
+                .is_some_and(|name| wide_eq(&name, variant.name))
+    }) else {
+        return Ok(vec![format!("driver {} is not listed after the add", variant.name)]);
+    };
+    let registration = read_registration(list.bytes(), info)?;
+    let version3_text = target.version3.to_string_lossy();
+
+    let mut files = Vec::new();
+    for registered in files_to_verify(
+        &registration.driver,
+        &registration.config,
+        &registration.dependents,
+    ) {
+        let path = PathBuf::from(&registered);
+        let (microsoft, ours, signer) = match open_existing(&path, FILE_GENERIC_READ) {
+            Err(e) => (false, false, Some(format!("unreadable: {e}"))),
+            Ok(file) => {
+                let ours = match target.ui_sha256 {
+                    Some(expected) => {
+                        path.file_name()
+                            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(OEM_UI_DLL))
+                            && sha256(&read_all(&file, &path)?) == expected
+                    }
+                    None => false,
+                };
+                let signature = signature_of(&file, &path)?;
+                (signature.microsoft, ours, signature.signer)
+            }
+        };
+        files.push(RegisteredFile {
+            in_version3: is_in_folder(&registered, &version3_text),
+            path: registered,
+            microsoft,
+            ours,
+            signer,
+        });
+    }
+    let mut problems = after_add_problems(&files, before, after, passed);
+    problems.extend(driver_settings_problems(
+        registration.monitor.as_deref(),
+        registration.datatype.as_deref(),
+    ));
+    Ok(problems)
+}
+
+/// SHA-256 of each of `names` in the version-3 folder (`None`: absent).
+fn named_hashes(version3: &Path, names: &[String]) -> Result<Vec<(String, Option<[u8; 32]>)>, String> {
+    let mut hashes = Vec::new();
+    for name in names {
+        let path = version3.join(name);
+        let hash = match open_existing(&path, FILE_GENERIC_READ) {
+            Ok(file) => Some(sha256(&read_all(&file, &path)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
+        };
+        hashes.push((name.clone(), hash));
+    }
+    Ok(hashes)
+}
+
+/// A version-3 file saved before the add.
+struct Saved {
+    name: String,
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+}
+
+/// Copy `saved` into a new folder that only Administrators and SYSTEM can
+/// write (`%ProgramFiles%\Wrongta\driver-backup-<pid>-<ns>`). Refused if it
+/// already exists or is a reparse point.
+fn write_backup(saved: &[Saved]) -> Result<PathBuf, String> {
     let base = install_dir()?;
     ensure_secure_dir(&base)?;
-    let staging = base.join(format!("staging-{}", unique_suffix()));
-    create_secure_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
+    let backup = base.join(format!("driver-backup-{}", unique_suffix()));
+    create_secure_dir(&backup)
+        .map_err(|e| format!("cannot create the backup folder {}: {e}", backup.display()))?;
+    refuse_reparse_dir(&backup)?;
+    for file in saved {
+        create_new_file(&backup.join(&file.name), &file.bytes)?;
+    }
+    Ok(backup)
+}
 
-    let result = stage_and_install(&staging, &unidrv, &ui_dll, machine);
-    let mut install = result?;
-    // The spooler has copied everything it needs into its driver directory.
-    if let Err(e) = std::fs::remove_dir_all(&staging) {
-        install.warnings.push(format!(
-            "cannot delete the staging folder {}: {e}",
-            staging.display()
-        ));
+fn is_in_use(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 1224))
+}
+
+/// Put `bytes` back at `path` (no link followed) and check its SHA-256.
+fn restore_one(path: &Path, bytes: &[u8], expected: &[u8; 32]) -> io::Result<()> {
+    let open_existing_for_write = fs::OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let mut file = match open_existing_for_write {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?,
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::other("it is a link or not a file"));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let check = open_existing(path, FILE_GENERIC_READ)?;
+    let now = read_all(&check, path).map_err(io::Error::other)?;
+    if sha256(&now) != *expected {
+        return Err(io::Error::other("the SHA-256 differs after the restore"));
+    }
+    Ok(())
+}
+
+/// Closes a service control handle.
+struct ServiceHandle(SC_HANDLE);
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        // SAFETY: a handle from OpenSCManagerW/OpenServiceW, closed once.
+        unsafe {
+            CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn wait_for_service(service: &ServiceHandle, state: u32) -> Result<(), String> {
+    for _ in 0..120 {
+        // SAFETY: plain-data struct for which all-zero is valid.
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: valid service handle and out pointer.
+        if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
+            return Err(error_text("QueryServiceStatus(Spooler)", last_error()));
+        }
+        if status.dwCurrentState == state {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err("the Print Spooler service did not reach the expected state within 60 s".into())
+}
+
+/// Stop the Print Spooler, run `work`, start the spooler again.
+fn with_spooler_stopped<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    // SAFETY: null machine and database name select the local default.
+    let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return Err(error_text("OpenSCManager", last_error()));
+    }
+    let manager = ServiceHandle(manager);
+    let name = to_wide("Spooler");
+    // SAFETY: valid manager handle and NUL-terminated name.
+    let service = unsafe {
+        OpenServiceW(manager.0, name.as_ptr(), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS)
+    };
+    if service.is_null() {
+        return Err(error_text("OpenService(Spooler)", last_error()));
+    }
+    let service = ServiceHandle(service);
+    // SAFETY: plain-data struct for which all-zero is valid.
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: valid service handle and out pointer.
+    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+        let code = last_error();
+        // ERROR_SERVICE_NOT_ACTIVE: already stopped.
+        if code != 1062 {
+            return Err(error_text("stopping the Print Spooler", code));
+        }
+    }
+    wait_for_service(&service, SERVICE_STOPPED)?;
+    let result = work();
+    // SAFETY: valid service handle, no arguments.
+    if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
+        let code = last_error();
+        // ERROR_SERVICE_ALREADY_RUNNING
+        if code != 1056 {
+            return Err(format!(
+                "{}; start it with `net start spooler`",
+                error_text("starting the Print Spooler again", code)
+            ));
+        }
+    }
+    wait_for_service(&service, SERVICE_RUNNING)?;
+    Ok(result)
+}
+
+/// Restore `names` in the version-3 folder from `saved`. Files in use
+/// are restored with the Print Spooler stopped. Returns the problems.
+fn restore_files(version3: &Path, backup: &Path, saved: &[Saved], names: &[String]) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut in_use = Vec::new();
+    for name in names {
+        let Some(file) = saved.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+            failed.push(format!("{name}: not in the backup"));
+            continue;
+        };
+        match restore_one(&version3.join(&file.name), &file.bytes, &file.sha256) {
+            Ok(()) => {}
+            Err(e) if is_in_use(&e) => in_use.push(file),
+            Err(e) => failed.push(format!("{}: {e}", file.name)),
+        }
+    }
+    if !in_use.is_empty() {
+        let restored = with_spooler_stopped(|| {
+            in_use
+                .iter()
+                .filter_map(|file| {
+                    restore_one(&version3.join(&file.name), &file.bytes, &file.sha256)
+                        .err()
+                        .map(|e| format!("{}: {e}", file.name))
+                })
+                .collect::<Vec<_>>()
+        });
+        match restored {
+            Ok(problems) => failed.extend(problems),
+            Err(e) => failed.push(format!(
+                "{} (in use; restoring with the spooler stopped failed: {e})",
+                in_use.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+    failed
+        .into_iter()
+        .map(|problem| {
+            format!(
+                "RESTORE FAILED: {problem}. The original copy is kept in {}; copy it back to {} \
+                 by hand",
+                backup.display(),
+                version3.display()
+            )
+        })
+        .collect()
+}
+
+/// Back up the version-3 files the driver names, refuse a shared file that
+/// differs from what we pass, add the driver, check it, and on any
+/// problem delete it and restore the changed version-3 files.
+fn add_and_check(
+    target: &Target,
+    variant: &DriverVariant,
+    names: &DriverFileNames,
+    entries: &[Entry],
+    files: &[&DriverFile],
+) -> Result<Vec<String>, String> {
+    let passed = verify_entries(entries, files, &target.spooler)?;
+    let dir3_text = target.version3.display().to_string();
+    let mut saved = Vec::new();
+    for file in files {
+        let path = target.version3.join(&file.name);
+        let state = match open_existing(&path, FILE_GENERIC_READ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Version3State::Absent,
+            Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
+            Ok(handle) => {
+                check_spooler_object(&handle, &path, &target.spooler)?;
+                let bytes = read_all(&handle, &path)?;
+                let hash = sha256(&bytes);
+                let microsoft = match file.kind {
+                    FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?.microsoft,
+                    FileKind::Ours => false,
+                };
+                saved.push(Saved {
+                    name: file.name.clone(),
+                    bytes,
+                    sha256: hash,
+                });
+                Version3State::Present {
+                    microsoft,
+                    sha256: hash,
+                }
+            }
+        };
+        let passed_hash = passed
+            .iter()
+            .find(|(name, _)| *name == file.name)
+            .map(|(_, hash)| *hash)
+            .ok_or_else(|| format!("{} was not checked", file.name))?;
+        version3_precheck(&dir3_text, &file.name, file.kind, &state, &passed_hash)?;
+    }
+    let all_names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let before: Vec<(String, Option<[u8; 32]>)> = all_names
+        .iter()
+        .map(|name| {
+            let hash = saved.iter().find(|s| &s.name == name).map(|s| s.sha256);
+            (name.clone(), hash)
+        })
+        .collect();
+    let backup = write_backup(&saved)?;
+
+    let added = add_driver(variant, target.machine, names, entries);
+    let after = named_hashes(target.version3, &all_names);
+    let mut problems = Vec::new();
+    let restore = match &after {
+        Ok(after) => files_to_restore(&before, after),
+        Err(e) => {
+            problems.push(e.clone());
+            saved.iter().map(|s| s.name.clone()).collect()
+        }
+    };
+    if added.is_ok() {
+        match &after {
+            Ok(after) => match registered_driver_problems(variant, target, &before, after, &passed) {
+                Ok(found) => problems.extend(found),
+                Err(e) => problems.push(e),
+            },
+            Err(_) => {}
+        }
+    }
+    for name in &restore {
+        if !problems.iter().any(|p| p.contains(name.as_str())) {
+            problems.push(format!("the shared {name} of {dir3_text} changed during the add"));
+        }
+    }
+    if added.is_ok() && problems.is_empty() {
+        let mut warnings = Vec::new();
+        if let Err(e) = fs::remove_dir_all(&backup) {
+            warnings.push(format!("cannot delete the backup folder {}: {e}", backup.display()));
+        }
+        return Ok(warnings);
+    }
+    let mut report = Vec::new();
+    match &added {
+        Err(e) => report.push(e.clone()),
+        Ok(()) => {
+            report.push(format!(
+                "driver {} failed the check after it was added: {}",
+                variant.name,
+                problems.join("; ")
+            ));
+            report.push(match delete_driver(variant.name, target.machine) {
+                Ok(()) => "the driver was deleted again".to_string(),
+                Err(e) => format!(
+                    "deleting it again failed too ({e}); remove it in Print Management"
+                ),
+            });
+        }
+    }
+    if added.is_err() && !problems.is_empty() {
+        report.push(problems.join("; "));
+    }
+    if !restore.is_empty() {
+        let failures = restore_files(target.version3, &backup, &saved, &restore);
+        if failures.is_empty() {
+            report.push(format!(
+                "restored {} in {dir3_text} from the backup {}",
+                restore.join(", "),
+                backup.display()
+            ));
+        } else {
+            report.extend(failures);
+        }
+    }
+    report.push(format!("the backup is kept in {}", backup.display()));
+    Err(report.join(". "))
+}
+
+/// The variant-specific files (GPD, and the INI with the UI plug-in).
+fn variant_files(
+    variant: &DriverVariant,
+    include_ui_plugin: bool,
+) -> Result<(DriverFileNames, Vec<DriverFile>), String> {
+    let config = GpdConfig::for_variant(variant);
+    let (gpd_name, ini_name) = (config.file_name(), config.ini_file_name());
+    let names = driver_file_names(&gpd_name, &ini_name, include_ui_plugin);
+    let mut own = vec![DriverFile::new(
+        &gpd_name,
+        FileKind::Ours,
+        generate_gpd(&config).into_bytes(),
+    )?];
+    if include_ui_plugin {
+        own.push(DriverFile::new(
+            &ini_name,
+            FileKind::Ours,
+            generate_ini().into_bytes(),
+        )?);
+    }
+    Ok((names, own))
+}
+
+/// Register every driver variant: [`plan_drivers`] (read-only checks),
+/// then [`apply_drivers`] only when every check passed.
+pub fn install_drivers_with(
+    variants: &[&'static DriverVariant],
+    options: DriverAddOptions,
+) -> Result<DriverInstall, String> {
+    let mut lines = Vec::new();
+    match run_plan(&mut DriverSteps { variants, options }, false, &mut lines) {
+        RunOutcome::Applied(result) => result,
+        RunOutcome::PlanFailed | RunOutcome::Checked => Err(failures_text(&lines)),
+    }
+}
+
+/// Run every check the installer makes before it changes anything, for the
+/// driver variants of `printers`, and render the `CHECK ...` lines.
+/// Returns the report and whether it passed. Writes nothing and calls no
+/// API that changes the spooler.
+pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String, bool) {
+    let mut lines = Vec::new();
+    let variants = driver_variants_for(printers);
+    lines.push(CheckLine::pass(
+        "driver variants",
+        &variants.iter().map(|v| v.name).collect::<Vec<_>>().join(", "),
+    ));
+    let outcome = run_plan(&mut DriverSteps { variants: &variants, options }, true, &mut lines);
+    debug_assert!(matches!(outcome, RunOutcome::Checked));
+    // The settings store root, read only: the same trust verdict every
+    // writer of the store applies, against the live key. Nothing is created.
+    let store = format!(r"store HKLM\{}", rongta_monreg::STORE_KEY);
+    lines.push(match rongta_monreg::registry::store_root_report() {
+        Ok(None) => CheckLine::pass(
+            &store,
+            "absent (created with STORE_SDDL when USB IDs are opted in)",
+        ),
+        Ok(Some((true, sddl))) => CheckLine::pass(&store, &format!("trusted, {sddl}")),
+        Ok(Some((false, sddl))) => CheckLine::fail(
+            &store,
+            &format!("NOT trusted (owner or a writer other than SYSTEM, Administrators, TrustedInstaller), {sddl}"),
+        ),
+        Err(e) => CheckLine::from_error(&store, &e.to_string()),
+    });
+    // The old port monitor's store, read only, without following links.
+    let old = format!(r"old store HKLM\{}\Ports", rongta_monreg::STORE_KEY);
+    lines.push(match rongta_monreg::registry::legacy_ports_report() {
+        Ok(None) => CheckLine::pass(&old, "absent"),
+        Ok(Some(records)) => CheckLine::pass(
+            &old,
+            &format!("present, install removes it (records: {})", records.join(", ")),
+        ),
+        Err(e) => CheckLine::skipped(&old, &format!("The store could not be read ({e}).")),
+    });
+    let monitor = format!(r"monitor store HKLM\{}\Ports", rongta_monreg::MONITOR_KEY);
+    lines.push(match registry::monitor_secrets_report() {
+        Ok(None) => CheckLine::pass(&monitor, "The monitor store is absent."),
+        Ok(Some(0)) => CheckLine::pass(&monitor, "The monitor store holds no Wi-Fi key."),
+        Ok(Some(1)) => CheckLine::pass(&monitor, "One record holds a Wi-Fi key that install removes."),
+        Ok(Some(n)) => CheckLine::pass(
+            &monitor,
+            &format!("{n} records hold Wi-Fi keys that install removes."),
+        ),
+        Err(e) => CheckLine::skipped(&monitor, &format!("The store could not be read ({e}).")),
+    });
+    render_check_report(&lines)
+}
+
+/// The driver variants for the connected printers this tool handles; with
+/// none connected, all.
+pub fn driver_variants_for(printers: &[UsbPrinter]) -> Vec<&'static DriverVariant> {
+    let handled_ids = rongta_usb::opted_in_usb_ids();
+    let mut variants: Vec<&'static DriverVariant> = Vec::new();
+    for printer in printers
+        .iter()
+        .filter(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &handled_ids))
+    {
+        let variant = DriverVariant::for_model(&model_for_printer(printer));
+        if !variants.iter().any(|v| v.name == variant.name) {
+            variants.push(variant);
+        }
+    }
+    if variants.is_empty() {
+        variants = DRIVER_VARIANTS.iter().collect();
+    }
+    variants
+}
+
+struct DriverSteps<'a> {
+    variants: &'a [&'static DriverVariant],
+    options: DriverAddOptions,
+}
+
+impl PlanApply for DriverSteps<'_> {
+    type Plan = DriverPlan;
+    type Applied = Result<DriverInstall, String>;
+
+    fn plan(&mut self, lines: &mut Vec<CheckLine>) -> Option<DriverPlan> {
+        plan_drivers(self.variants, self.options, lines)
+    }
+
+    fn apply(&mut self, plan: DriverPlan) -> Result<DriverInstall, String> {
+        apply_drivers(plan)
+    }
+}
+
+/// Everything [`apply_drivers`] needs, decided by [`plan_drivers`].
+struct DriverPlan {
+    machine: Machine,
+    driver_dir: PathBuf,
+    version3: PathBuf,
+    spooler: Vec<String>,
+    common: Vec<DriverFile>,
+    ui_sha256: Option<[u8; 32]>,
+    variants: Vec<VariantPlan>,
+    kept_drivers: Vec<String>,
+}
+
+struct VariantPlan {
+    variant: &'static DriverVariant,
+    names: DriverFileNames,
+    own: Vec<DriverFile>,
+    placements: Vec<(String, Placement)>,
+}
+
+/// SHA-256 of the file at `path` (no link followed).
+fn file_sha(path: &Path) -> Result<[u8; 32], String> {
+    let file = open_existing(path, FILE_GENERIC_READ)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(sha256(&read_all(&file, path)?))
+}
+
+/// The placement of one driver file and the SHA-256 that would be passed
+/// for it. Read-only.
+fn plan_placement(
+    driver_dir: &Path,
+    version3: &Path,
+    file: &DriverFile,
+) -> Result<(Placement, [u8; 32], String), String> {
+    let path = driver_dir.join(&file.name);
+    let found = inspect(&path, file)?;
+    // Looked up whenever a UniDrv name is taken here, also by a Microsoft
+    // copy: a verified version-3 copy is then passed by full path (c).
+    let version3_microsoft = match (&found, file.kind) {
+        (Found::Present { .. }, FileKind::MicrosoftUniDrv) => {
+            matches!(microsoft_file_at(&version3.join(&file.name))?, Some((true, _)))
+        }
+        _ => false,
+    };
+    let placement = decide_placement(
+        &driver_dir.display().to_string(),
+        &file.name,
+        file.kind,
+        &found,
+        version3_microsoft,
+    );
+    let passed = match &placement {
+        Placement::UseInPlace => file_sha(&path)?,
+        Placement::UseVersion3Path => file_sha(&version3.join(&file.name))?,
+        Placement::CopyIn | Placement::Refuse(_) => file.sha256,
+    };
+    let detail = match &found {
+        Found::Absent => format!("{} is free", path.display()),
+        Found::Present {
+            microsoft,
+            signer,
+            same_bytes,
+        } => format!(
+            "{} exists (signer {}, Microsoft {}, same bytes as ours {})",
+            path.display(),
+            signer_text(signer.as_deref()),
+            microsoft,
+            same_bytes
+        ),
+    };
+    Ok((placement, passed, detail))
+}
+
+/// Read the version-3 file through one handle so the security and content
+/// checks apply to the same file.
+fn version3_state(
+    version3: &Path,
+    name: &str,
+    kind: FileKind,
+    machine: Machine,
+    spooler: &[String],
+) -> Result<Version3State, String> {
+    let path = version3.join(name);
+    let handle = match open_existing(&path, FILE_GENERIC_READ) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Version3State::Absent),
+        Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
+        Ok(handle) => handle,
+    };
+    check_spooler_object(&handle, &path, spooler)?;
+    let bytes = read_all(&handle, &path)?;
+    if crate::driver_files::is_pe_name(name) {
+        check_pe_machine(&mut io::Cursor::new(&bytes), machine)
+            .map_err(|e| format!("{} cannot be used: {e}", path.display()))?;
+    }
+    let sha256 = sha256(&bytes);
+    let microsoft = match kind {
+        FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?.microsoft,
+        FileKind::Ours => false,
+    };
+    Ok(Version3State::Present { microsoft, sha256 })
+}
+
+/// Check existing registrations before looking for sources or planning
+/// file placement because only missing variants need an add.
+fn plan_drivers(
+    variants: &[&'static DriverVariant],
+    options: DriverAddOptions,
+    lines: &mut Vec<CheckLine>,
+) -> Option<DriverPlan> {
+    let machine = match check_architecture() {
+        Ok(machine) => {
+            lines.push(CheckLine::pass("architecture", machine.environment()));
+            machine
+        }
+        Err(e) => {
+            lines.push(CheckLine::fail("architecture", &e));
+            return None;
+        }
+    };
+    let list = match installed_drivers(machine) {
+        Ok(list) => list,
+        Err(e) => {
+            lines.push(CheckLine::fail("existing drivers", &e));
+            return None;
+        }
+    };
+    // SAFETY: The driver enumeration uses level 3.
+    let drivers = unsafe { list.entries::<DRIVER_INFO_3W>() };
+    let driver_dir = match printer_driver_dir(machine) {
+        Ok(dir) => dir,
+        Err(e) => {
+            lines.push(CheckLine::fail("driver folder", &e));
+            return None;
+        }
+    };
+    let version3 = driver_dir.join("3");
+    let spooler = spooler_sids();
+    lines.push(CheckLine::pass("spooler SIDs", &spooler.join(", ")));
+    for dir in [&driver_dir, &version3] {
+        let check = format!("owner and DACL {}", dir.display());
+        if *dir == version3
+            && fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            lines.push(CheckLine::pass(&check, "absent"));
+            continue;
+        }
+        match open_dir_no_follow(dir).and_then(|h| check_spooler_object(&h, dir, &spooler)) {
+            Ok(()) => lines.push(CheckLine::pass(
+                &check,
+                "owner and writers are only SYSTEM, Administrators, TrustedInstaller and the \
+                 spooler",
+            )),
+            Err(e) => lines.push(CheckLine::from_error(&check, &e)),
+        }
+    }
+    let mut ui_sha256 = None;
+    let mut plugin = None;
+    if options.include_ui_plugin {
+        let read = (|| -> Result<DriverFile, String> {
+            let path = locate_payload(OEM_UI_DLL)?;
+            let file = open_existing(&path, FILE_GENERIC_READ)
+                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            let bytes = read_all(&file, &path)?;
+            check_pe_machine(&mut io::Cursor::new(&bytes), machine)
+                .map_err(|e| format!("{} cannot be installed: {e}", path.display()))?;
+            DriverFile::new(OEM_UI_DLL, FileKind::Ours, bytes)
+        })();
+        match read {
+            Ok(file) => {
+                ui_sha256 = Some(file.sha256);
+                lines.push(CheckLine::pass("UI plug-in", &hash_prefix(&file.sha256)));
+                plugin = Some(file);
+            }
+            Err(e) => lines.push(CheckLine::from_error("UI plug-in", &e)),
+        }
+    }
+    let Some(version3_text) = version3.to_str() else {
+        lines.push(CheckLine::fail("driver folder", "The version-3 path contains invalid Unicode."));
+        return None;
+    };
+    let mut kept_drivers = Vec::new();
+    let mut missing = Vec::new();
+    for variant in variants.iter().copied() {
+        let (names, own) = match variant_files(variant, options.include_ui_plugin) {
+            Ok(files) => files,
+            Err(e) => {
+                lines.push(CheckLine::fail(variant.name, &e));
+                continue;
+            }
+        };
+        let mut matches = drivers.iter().filter(|info| {
+            string_in_buffer(list.bytes(), info.pName)
+                .is_some_and(|name| driver_name_matches(&name, variant.name))
+        });
+        let Some(info) = matches.next() else {
+            missing.push((variant, names, own));
+            continue;
+        };
+        let problems = if matches.next().is_some() {
+            vec!["Several drivers have this name.".to_string()]
+        } else {
+            match read_registration(list.bytes(), info) {
+                Err(e) => vec![e],
+                Ok(registered) => {
+                    let expected: Vec<_> = own
+                        .iter()
+                        .chain(plugin.iter())
+                        .map(|file| (file.name.clone(), file.sha256))
+                        .collect();
+                    // Only installer names can reach the file system because
+                    // registered paths may point outside the driver folder.
+                    let states: Vec<_> = names
+                        .files
+                        .iter()
+                        .map(|(name, kind)| {
+                            (
+                                name.clone(),
+                                version3_state(&version3, name, *kind, machine, &spooler),
+                            )
+                        })
+                        .collect();
+                    existing_driver_problems(
+                        &registered,
+                        variant.name,
+                        machine.environment(),
+                        version3_text,
+                        &names,
+                        &expected,
+                        &states,
+                    )
+                }
+            }
+        };
+        if problems.is_empty() {
+            lines.push(CheckLine::pass(
+                variant.name,
+                "The driver is already installed and will be kept.",
+            ));
+            kept_drivers.push(variant.name.to_string());
+        } else {
+            lines.push(CheckLine::fail(
+                variant.name,
+                &format!(
+                    "{} Remove the driver in Print Management or run `printui /s /t2`. \
+                     Windows may require you to remove the queues that use it first.",
+                    problems.join(" ")
+                ),
+            ));
+        }
+    }
+    let mut common = Vec::new();
+    if !missing.is_empty() {
+        // Staged UniDrv files replace the shared copies at the next reboot,
+        // so the installer must wait before adding a driver.
+        let staged_dir = version3.join("New");
+        let staged: Vec<&str> = UNIDRV_FILES
+            .iter()
+            .copied()
+            .filter(|name| fs::symlink_metadata(staged_dir.join(name)).is_ok())
+            .collect();
+        lines.push(crate::driver_files::staged_unidrv_check(&staged));
+        common = microsoft_unidrv_sources(machine, &version3, lines).ok()?;
+        common.extend(plugin);
+    }
+    let mut variant_plans = Vec::new();
+    for (variant, names, own) in missing {
+        let mut placements = Vec::new();
+        for file in common.iter().chain(own.iter()) {
+            let check = format!("{} {}", variant.name, file.name);
+            let (placement, passed, detail) =
+                match plan_placement(&driver_dir, &version3, file) {
+                    Ok(planned) => planned,
+                    Err(e) => {
+                        lines.push(CheckLine::from_error(&check, &e));
+                        continue;
+                    }
+                };
+            lines.push(match &placement {
+                Placement::Refuse(reason) => CheckLine::fail(&check, reason),
+                other => CheckLine::pass(
+                    &check,
+                    &format!(
+                        "{}; {detail}; passes SHA-256 {}",
+                        placement_text(other),
+                        hash_prefix(&passed)
+                    ),
+                ),
+            });
+            let v3_check = format!("{check} version-3 precheck");
+            match version3_state(&version3, &file.name, file.kind, machine, &spooler) {
+                Ok(state) => {
+                    let state_text = match &state {
+                        Version3State::Absent => "absent".to_string(),
+                        Version3State::Present { microsoft, sha256 } => format!(
+                            "present, Microsoft {microsoft}, SHA-256 {}",
+                            hash_prefix(sha256)
+                        ),
+                    };
+                    lines.push(
+                        match version3_precheck(version3_text, &file.name, file.kind, &state, &passed)
+                        {
+                            Ok(()) => CheckLine::pass(&v3_check, &state_text),
+                            Err(e) => CheckLine::fail(&v3_check, &e),
+                        },
+                    );
+                }
+                Err(e) => lines.push(CheckLine::from_error(&v3_check, &e)),
+            }
+            placements.push((file.name.clone(), placement));
+        }
+        variant_plans.push(VariantPlan {
+            variant,
+            names,
+            own,
+            placements,
+        });
+    }
+    Some(DriverPlan {
+        machine,
+        driver_dir,
+        version3,
+        spooler,
+        common,
+        ui_sha256,
+        variants: variant_plans,
+        kept_drivers,
+    })
+}
+
+/// Where and how the drivers are added.
+struct Target<'a> {
+    machine: Machine,
+    driver_dir: &'a Path,
+    version3: &'a Path,
+    ui_sha256: Option<[u8; 32]>,
+    /// The Print Spooler's service SIDs.
+    spooler: Vec<String>,
+}
+
+/// Placement (c): a UniDrv name is taken in the shared driver directory
+/// (another vendor's copy or a Microsoft copy), so this entry names the verified Microsoft file of the
+/// version-3 folder by its full path instead of the bare name (tested on
+/// Windows 11 26H2 with `AddPrinterDriverW`: the version-3 files stayed
+/// unchanged).
+fn version3_path_entry(target: &Target, name: &str) -> Result<Entry, String> {
+    let path = target.version3.join(name);
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{} is not valid Unicode", path.display()))?
+        .to_string();
+    Ok(Entry {
+        name: name.to_string(),
+        path,
+        text,
+    })
+}
+
+/// The only step that changes anything: per variant, write the free names
+/// (fail-if-exists), add the driver with `AddPrinterDriverW` through
+/// [`add_and_check`] (which checks every file again), and delete the files
+/// this run wrote (only if unchanged).
+fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
+    let target = Target {
+        machine: plan.machine,
+        driver_dir: &plan.driver_dir,
+        version3: &plan.version3,
+        ui_sha256: plan.ui_sha256,
+        spooler: plan.spooler.clone(),
+    };
+    let mut install = DriverInstall {
+        kept_drivers: plan.kept_drivers,
+        ..DriverInstall::default()
+    };
+    for variant_plan in &plan.variants {
+        let variant = variant_plan.variant;
+        let files: Vec<&DriverFile> = plan.common.iter().chain(variant_plan.own.iter()).collect();
+        let mut written: Vec<(PathBuf, [u8; 32])> = Vec::new();
+        let result = (|| -> Result<Vec<String>, String> {
+            let mut entries = Vec::new();
+            for file in &files {
+                let placement = variant_plan
+                    .placements
+                    .iter()
+                    .find(|(name, _)| *name == file.name)
+                    .map(|(_, placement)| placement)
+                    .ok_or_else(|| format!("no plan for {}", file.name))?;
+                let path = target.driver_dir.join(&file.name);
+                let bare = Entry {
+                    name: file.name.clone(),
+                    path: path.clone(),
+                    text: file.name.clone(),
+                };
+                match placement {
+                    Placement::CopyIn => {
+                        create_new_file(&path, &file.bytes)?;
+                        written.push((path, file.sha256));
+                        entries.push(bare);
+                    }
+                    Placement::UseInPlace => entries.push(bare),
+                    Placement::UseVersion3Path => {
+                        entries.push(version3_path_entry(&target, &file.name)?)
+                    }
+                    Placement::Refuse(reason) => return Err(reason.clone()),
+                }
+            }
+            add_and_check(&target, variant, &variant_plan.names, &entries, &files)
+        })();
+        let cleanup = remove_all_written(&written);
+        match result {
+            Ok(warnings) => {
+                install.warnings.extend(warnings);
+                install.warnings.extend(cleanup);
+                install.drivers.push(variant.name.to_string());
+            }
+            Err(error) if cleanup.is_empty() => return Err(error),
+            Err(error) => return Err(format!("{error} (also: {})", cleanup.join("; "))),
+        }
     }
     Ok(install)
 }
 
-fn stage_and_install(
-    staging: &Path,
-    unidrv: &Path,
-    ui_dll: &Path,
-    machine: Machine,
-) -> Result<DriverInstall, String> {
-    let stage = || -> Result<(), String> {
-        for name in UNIDRV_FILES {
-            install_file(&unidrv.join(name), staging, name, Some(machine))?;
-        }
-        install_file(ui_dll, staging, OEM_UI_DLL, Some(machine))?;
-        Ok(())
-    };
-    let outcome = stage().and_then(|()| {
-        let mut install = DriverInstall::default();
-        for variant in DRIVER_VARIANTS {
-            let config = GpdConfig::for_variant(variant);
-            let (gpd_name, ini_name) = (config.file_name(), config.ini_file_name());
-            let gpd_path = staging.join(&gpd_name);
-            std::fs::write(&gpd_path, generate_gpd(&config))
-                .map_err(|e| format!("cannot write {}: {e}", gpd_path.display()))?;
-            let ini_path = staging.join(&ini_name);
-            std::fs::write(&ini_path, generate_ini())
-                .map_err(|e| format!("cannot write {}: {e}", ini_path.display()))?;
-            install_driver(variant, staging, &gpd_name, &ini_name, machine)?;
-            install.drivers.push(variant.name.to_string());
-        }
-        Ok(install)
-    });
-    outcome.map_err(|error| match std::fs::remove_dir_all(staging) {
-        Ok(()) => error,
-        Err(e) => format!(
-            "{error} (also could not delete the staging folder {}: {e})",
-            staging.display()
-        ),
-    })
-}
-
 // -- Program files ---------------------------------------------------------------------
 
-/// Copy the GUI, the OEM UI DLL, the monitor DLL and the tool into
-/// `%ProgramFiles%\Rongta` and record the GUI's path (`ToolPath`, kept for
-/// compatibility; the OEM property page does not read it). Files are taken
+/// Copy the GUI, the OEM UI DLL and the tool into `%ProgramFiles%\Wrongta`.
+/// Nothing is written to the registry (the `ToolPath` value earlier
+/// versions wrote under `HKLM\SOFTWARE\wrongta` was never read and is no
+/// longer written; an existing one is left alone). Files are taken
 /// from the folder of the running program; a file that is already the
 /// installed copy (the GUI started from the install folder) is left alone.
 /// A file in use is renamed aside to `<name>.<pid>-<ns>.old` (deleted at
@@ -788,11 +2381,9 @@ pub fn install_program_files(report: &mut InstallReport) {
         let source_dir = exe_dir()?;
         let target_dir = install_dir()?;
         ensure_secure_dir(&target_dir)?;
-        let mut gui_installed = false;
         for (name, required) in [
             (GUI_EXE, true),
             (OEM_UI_DLL, true),
-            (MONITOR_DLL, false),
             (TOOL_EXE, false),
         ] {
             let source = source_dir.join(name);
@@ -800,7 +2391,6 @@ pub fn install_program_files(report: &mut InstallReport) {
                 // Not shipped next to the running program: an already
                 // installed copy is still usable.
                 let installed = target_dir.join(name).is_file();
-                gui_installed |= name == GUI_EXE && installed;
                 if required && !installed {
                     report
                         .errors
@@ -808,12 +2398,11 @@ pub fn install_program_files(report: &mut InstallReport) {
                 }
                 continue;
             }
-            match install_file(&source, &target_dir, name, Some(machine)) {
+            match install_payload(&source, &target_dir, name, machine) {
                 Ok(FileUpdate::ReplacedInUse {
                     aside,
                     delete_scheduled,
                 }) => {
-                    gui_installed |= name == GUI_EXE;
                     report.warnings.push(format!(
                         "{name} was in use; the old copy {} {}",
                         aside.display(),
@@ -824,17 +2413,8 @@ pub fn install_program_files(report: &mut InstallReport) {
                         }
                     ));
                 }
-                Ok(_) => gui_installed |= name == GUI_EXE,
+                Ok(_) => {}
                 Err(e) => report.errors.push(e),
-            }
-        }
-        if gui_installed {
-            let gui = target_dir.join(GUI_EXE);
-            if !registry::save_global("ToolPath", &gui.to_string_lossy()) {
-                report.errors.push(format!(
-                    "cannot record {} as ToolPath in the registry",
-                    gui.display()
-                ));
             }
         }
         Ok(())
@@ -851,97 +2431,58 @@ pub fn install_program_files(report: &mut InstallReport) {
 pub struct QueueResult {
     /// Name of the queue for the printer.
     pub name: String,
-    /// True when a new queue was created; false when a Rongta queue already
-    /// used the printer's port and was kept.
-    pub created: bool,
-    /// Non-fatal problems (for example settings that could not be stored).
-    pub errors: Vec<String>,
     pub warnings: Vec<String>,
 }
 
-/// Register the printer's port and make sure a Windows print queue uses it.
+/// Make sure a Windows print queue prints to the printer's USB port.
 ///
 /// Idempotent: when a queue with one of our drivers already prints to the
 /// port, it is kept and no second queue is created. A queue that prints to
-/// the port an earlier version gave this printer is moved to the new port
-/// (keeping the old port's stored settings), and the old port is removed
-/// when no other queue uses it.
+/// the port an earlier version gave this printer is moved to the USB port.
 ///
-/// The move waits while the spooler cannot use the new port yet:
-/// `monitor_restart_pending` (an updated monitor DLL is not loaded yet), or
-/// the running monitor does not report the port. The queue then stays on
-/// its old port, which the new monitor still resolves, nothing is changed,
-/// and a warning asks to run the installation again after the spooler
-/// restart.
-pub fn create_queue(
-    printer: &UsbPrinter,
-    settings: &PrinterSettings,
-    monitor_restart_pending: bool,
-) -> Result<QueueResult, String> {
+/// Windows' USB port monitor supplies the port. The app stores settings in
+/// the user's INI files. [`install_all_with`] handles any leftover registry
+/// entries from earlier versions before it calls this function.
+///
+/// If the spooler cannot use the Windows USB port yet, the queue stays
+/// on its previous port until a later installation can move it.
+pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     check_architecture()?;
+    // `port` is the printer's name in this project (the `--port` selector).
+    // The queue prints to `usb_port`, the port of Windows' own USB port
+    // monitor.
     let port = printer.port_name.as_str();
     if !rongta_monreg::is_valid_port_name(port) {
         return Err(format!("invalid port name {port:?}"));
     }
+    let usb_port = match printer.usb_port.as_deref() {
+        Some(usb) if rongta_monreg::is_valid_usb_port(usb) => usb,
+        _ => {
+            return Err(format!(
+                "Windows has not given the printer {port} a USB printer port (USB001, ...) yet; \
+                 check in Device Manager that it uses the \"USB Printing Support\" driver, then \
+                 run install again"
+            ))
+        }
+    };
     let mut result = QueueResult::default();
     let existing = enum_local_printers()?;
     let infos: Vec<QueueInfo> = existing.iter().map(LocalPrinter::info).collect();
-    let mut plan = plan_queue(&infos, printer);
+    let mut plan = plan_usb_queue(&infos, printer, usb_port);
     if matches!(plan, QueuePlan::Migrate { .. }) {
-        let usable = !monitor_restart_pending
-            && spooler_lists_port(port).unwrap_or_else(|e| {
-                result
-                    .warnings
-                    .push(format!("cannot list the spooler's ports: {e}"));
-                false
-            });
+        let usable = spooler_lists_port(usb_port).unwrap_or_else(|e| {
+            result
+                .warnings
+                .push(format!("cannot list the spooler's ports: {e}"));
+            false
+        });
         plan = plan.migrate_when(usable);
     }
-    if let QueuePlan::MigrateLater { queue, old_port } = plan {
-        result
-            .warnings
-            .push(migrate_later_message(&queue, &old_port, port));
-        result.name = queue;
-        return Ok(result);
-    }
-
-    // Values an administrator set on the old port's property page win over
-    // the caller's, as they would have for the old port.
-    let mut settings = settings.clone();
-    if let QueuePlan::Migrate { old_port, .. } = &plan {
-        for (id, text) in registry::list_settings(old_port) {
-            if let Ok(value) = rongta_settings::parse_value(&id, &text) {
-                let _ = settings.set(&id, value);
-            }
-        }
-    }
-
-    // Make the port visible to the spooler even when the printer is unplugged.
-    let config = PortConfig {
-        identity: Some(printer.id.to_string()),
-        device_path: Some(printer.path.clone()),
-        timeout_ms: Some(rongta_monreg::DEFAULT_TIMEOUT_MS),
-    };
-    registry::try_save_port(port, &config)
-        .map_err(|e| format!("cannot store port {port} in the registry: {e}"))?;
-    if let Err(e) = registry::purge_secrets(port) {
-        result
-            .errors
-            .push(format!("cannot remove stored secrets of port {port}: {e}"));
-    }
-    for (key, value) in port_settings(&settings) {
-        if let Err(e) = registry::try_save_setting(port, &key, &value) {
-            result
-                .errors
-                .push(format!("cannot store setting {key} for port {port}: {e}"));
-        }
-    }
-
     match plan {
         QueuePlan::Keep { queue } => {
             result
                 .warnings
-                .push(format!("queue {queue} already prints to {port}; kept it"));
+                .push(format!("queue {queue} already prints to {usb_port}; kept it"));
             result.name = queue;
             return Ok(result);
         }
@@ -949,7 +2490,6 @@ pub fn create_queue(
             queue,
             old_port,
             ports,
-            old_port_unused,
         } => {
             match set_queue_ports(&queue, &ports) {
                 Ok(()) => {}
@@ -957,33 +2497,22 @@ pub fn create_queue(
                     // The spooler stopped listing the port since we looked.
                     result
                         .warnings
-                        .push(migrate_later_message(&queue, &old_port, port));
+                        .push(migrate_later_message(&queue, &old_port, usb_port));
                     result.name = queue;
                     return Ok(result);
                 }
                 Err(SetPortsError::Other(e)) => return Err(e),
             }
             result.warnings.push(format!(
-                "moved queue {queue} from {old_port} (named by an earlier version) to {port}"
+                "moved queue {queue} from {old_port} (named by an earlier version) to {usb_port}"
             ));
-            if old_port_unused {
-                if let Err(e) = registry::delete_port(&old_port) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        result
-                            .warnings
-                            .push(format!("cannot remove the old port {old_port}: {e}"));
-                    }
-                }
-            }
             result.name = queue;
             return Ok(result);
         }
-        // Returned before anything was written (above); kept for
-        // exhaustiveness.
         QueuePlan::MigrateLater { queue, old_port } => {
             result
                 .warnings
-                .push(migrate_later_message(&queue, &old_port, port));
+                .push(migrate_later_message(&queue, &old_port, usb_port));
             result.name = queue;
             return Ok(result);
         }
@@ -994,7 +2523,7 @@ pub fn create_queue(
     let name = unique_queue_name(&queue_name(printer), &names);
     let variant = DriverVariant::for_model(&model_for_printer(printer));
     let mut name_w = to_wide(&name);
-    let mut port_w = to_wide(port);
+    let mut port_w = to_wide(usb_port);
     let mut driver_w = to_wide(variant.name);
     let mut processor_w = to_wide("WinPrint");
     let mut datatype_w = to_wide("RAW");
@@ -1033,8 +2562,59 @@ pub fn create_queue(
             .push(error_text(&format!("ClosePrinter({name})"), last_error()));
     }
     result.name = name;
-    result.created = true;
     Ok(result)
+}
+
+/// Send `data` to the local queue `queue` as one RAW print job named
+/// `document`. Prints on paper: call only after the user confirmed this
+/// exact print and the queue it goes to.
+pub fn print_raw(queue: &str, document: &str, data: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Printing::{
+        EndDocPrinter, EndPagePrinter, StartDocPrinterW, StartPagePrinter, WritePrinter,
+        DOC_INFO_1W,
+    };
+    let len = u32::try_from(data.len()).map_err(|_| "print data too large".to_string())?;
+    let name_w = to_wide(queue);
+    let mut handle = PRINTER_HANDLE::default();
+    // SAFETY: NUL-terminated name, valid out pointer, default access.
+    if unsafe { OpenPrinterW(name_w.as_ptr(), &mut handle, null()) } == 0 {
+        return Err(error_text(&format!("OpenPrinter({queue})"), last_error()));
+    }
+    let close = |handle: PRINTER_HANDLE| {
+        // SAFETY: `handle` came from OpenPrinterW and is closed once.
+        unsafe { ClosePrinter(handle) };
+    };
+    let mut doc_w = to_wide(document);
+    let mut datatype_w = to_wide("RAW");
+    let info = DOC_INFO_1W {
+        pDocName: doc_w.as_mut_ptr(),
+        pOutputFile: null_mut(),
+        pDatatype: datatype_w.as_mut_ptr(),
+    };
+    // SAFETY: open handle, level 1 with a DOC_INFO_1W that outlives the call.
+    let job = unsafe { StartDocPrinterW(handle, 1, &info) };
+    if job == 0 {
+        let e = error_text(&format!("StartDocPrinter({queue})"), last_error());
+        close(handle);
+        return Err(e);
+    }
+    let mut written = 0u32;
+    // SAFETY: open handle with a started document; `data` holds `len` bytes.
+    let ok = unsafe {
+        StartPagePrinter(handle) != 0
+            && WritePrinter(handle, data.as_ptr().cast(), len, &mut written) != 0
+            && EndPagePrinter(handle) != 0
+    };
+    let error = (!ok || written != len)
+        .then(|| error_text(&format!("WritePrinter({queue})"), last_error()));
+    // SAFETY: open handle with a started document.
+    let ended = unsafe { EndDocPrinter(handle) } != 0;
+    close(handle);
+    match error {
+        Some(e) => Err(e),
+        None if !ended => Err(format!("EndDocPrinter({queue}) failed")),
+        None => Ok(()),
+    }
 }
 
 /// Open a local queue with full access, closed on drop.
@@ -1066,9 +2646,8 @@ impl Drop for QueueHandle {
 
 fn migrate_later_message(queue: &str, old_port: &str, port: &str) -> String {
     format!(
-        "queue {queue} still prints to {old_port} (named by an earlier version), which keeps \
-         working; the running port monitor does not provide {port} yet, so restart the Print \
-         Spooler and run the installation again to move the queue"
+        "Queue {queue} remains on {old_port} because the Print Spooler could not use the \
+         Windows USB port {port}. Run the installation again when the port is available."
     )
 }
 
@@ -1117,22 +2696,24 @@ fn set_queue_ports(name: &str, ports: &str) -> Result<(), SetPortsError> {
     Ok(())
 }
 
-/// Names of the local queues (with any driver) that print to `port`.
-pub fn queues_using_port(port: &str) -> Result<Vec<String>, String> {
-    Ok(enum_local_printers()?
-        .iter()
-        .map(LocalPrinter::info)
-        .filter(|q| q.uses_port(port))
-        .map(|q| q.name)
-        .collect())
-}
-
 /// Names of queues that use one of our drivers.
 pub fn list_queues() -> Result<Vec<String>, String> {
     Ok(enum_local_printers()?
         .into_iter()
         .filter(|q| is_rongta_driver(&q.driver))
         .map(|q| q.name)
+        .collect())
+}
+
+/// Every queue of the Rongta drivers as Windows lists it now: its current
+/// name and its ports. Read fresh on every call, so a queue renamed in
+/// Windows shows its new name. Match a queue to a printer with
+/// [`crate::queues::queues_of_printer`] (by port, never by name).
+pub fn list_queue_infos() -> Result<Vec<QueueInfo>, String> {
+    Ok(enum_local_printers()?
+        .iter()
+        .map(LocalPrinter::info)
+        .filter(|q| q.rongta)
         .collect())
 }
 
@@ -1195,16 +2776,18 @@ pub fn remove_all_queues() -> Result<Vec<String>, String> {
 
 // -- Everything ----------------------------------------------------------------------------
 
-/// Install the program files, the monitor, all driver variants and one
+/// Install the program files, all driver variants and one
 /// queue per printer.
 ///
-/// `monitor_dll`: the monitor DLL to install, or `None` to require an
-/// already registered monitor.
-pub fn install_all(
-    monitor_dll: Option<&Path>,
-    printers: &[UsbPrinter],
-    settings_for: impl Fn(&UsbPrinter) -> PrinterSettings,
-) -> InstallReport {
+/// No port monitor is installed: each queue prints to the port Windows'
+/// own USB port monitor gave the printer (see [`create_queue`]).
+pub fn install_all(printers: &[UsbPrinter]) -> InstallReport {
+    install_all_with(printers, DEFAULT_DRIVER_ADD)
+}
+
+/// [`install_all`] with explicit driver-add options
+/// (`wrongta-tool install --ui-plugin` adds the UI plug-in to the driver).
+pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
     let mut report = InstallReport::default();
     if let Err(e) = check_architecture() {
         report.errors.push(e);
@@ -1219,45 +2802,65 @@ pub fn install_all(
         );
     }
     install_program_files(&mut report);
-    match monitor_dll {
-        Some(dll) => match install_monitor(dll) {
-            Ok(outcome) => {
-                report.monitor = true;
-                report.restart_required |= outcome.restart_required();
-            }
-            Err(e) => report.errors.push(e),
-        },
-        None => match monitor_registered() {
-            Ok(true) => report.monitor = true,
-            Ok(false) => report
-                .errors
-                .push("the Rongta port monitor is not installed".into()),
-            Err(e) => report
-                .errors
-                .push(format!("cannot list the registered port monitors: {e}")),
-        },
+    // Delete old plain-text Wi-Fi keys before checking drivers because a
+    // driver from another version can still stop an upgrade.
+    report.warnings.extend(rongta_monreg::monitor_secrets::install_messages(
+        registry::remove_monitor_secrets(),
+    ));
+    // Queues print through Windows' own USB port monitor. No port monitor
+    // of this project is registered, so none of its code loads in the
+    // spooler. One registered under the shared name (an earlier version of
+    // this project or the vendor's driver) is left alone.
+    if monitor_registered().unwrap_or(false) {
+        report.warnings.push(format!(
+            "a port monitor named \"{MONITOR_NAME}\" is still registered (an earlier version \
+             of this project or the vendor's driver). The queues created now do not use it. \
+             Once no queue prints to a \"RongtaUSB PORT:\" port, remove it with the vendor's \
+             uninstaller or `wrongta-tool monitor uninstall` and restart the Print Spooler."
+        ));
     }
-    match install_drivers() {
+    // Only the driver variants of the connected printers this tool handles,
+    // so a failure names the driver that matters. With none connected, all.
+    let variants = driver_variants_for(printers);
+    match install_drivers_with(&variants, options) {
         Ok(install) => {
             report.drivers = install.drivers;
+            report.kept_drivers = install.kept_drivers;
             report.warnings.extend(install.warnings);
         }
         Err(e) => {
             report.errors.push(e);
+            let dir = install_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|_| r"%ProgramFiles%\Wrongta".to_string());
+            report.errors.push(format!(
+                "The driver step failed after the installer copied the program files to {dir}, so \
+                 this run set up no queues. A driver that this run added before the failure stays \
+                 installed."
+            ));
             return report;
         }
     }
-    // Older versions stored the Wi-Fi key in the port registry key.
-    if let Err(e) = registry::purge_all_secrets() {
-        report.errors.push(format!(
-            "cannot remove stored secrets from the registry: {e}"
-        ));
+    // Remove the HKLM\SOFTWARE\wrongta\Ports key that development builds
+    // after v0.3.0 used for port records. Keep the store root and its USB ID
+    // opt-in list. Since nothing uses the Ports key, report any removal
+    // failure and continue installing.
+    report.warnings.extend(rongta_monreg::legacy::install_messages(registry::remove_legacy_ports()));
+    for check in crate::serials::check_serials(printers) {
+        report.warnings.push(crate::serials::explain(&check));
     }
+    let opted_in = rongta_usb::opted_in_usb_ids();
     for printer in printers {
-        match create_queue(printer, &settings_for(printer), report.restart_required) {
+        if !rongta_usb::usb_ids::is_handled(printer.vid, printer.pid, &opted_in) {
+            report.warnings.push(format!(
+                "no queue for {:04X}:{:04X} at {}: not a printer model set up automatically",
+                printer.vid, printer.pid, printer.instance
+            ));
+            continue;
+        }
+        match create_queue(printer) {
             Ok(queue) => {
                 report.queues.push(queue.name);
-                report.errors.extend(queue.errors);
                 report.warnings.extend(queue.warnings);
             }
             Err(e) => report.errors.push(e),

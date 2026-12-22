@@ -102,7 +102,7 @@ pub enum Kind {
     /// Free text (network names, keys, ...).
     ///
     /// `max_len` is in UTF-8 bytes. Secret values are never written to the
-    /// registry (see [`PrinterSettings::port_values`]).
+    /// registry or included in [`PrinterSettings::to_ini_without_secrets`].
     Text {
         max_len: usize,
         secret: bool,
@@ -120,6 +120,8 @@ pub enum TextFormat {
     Ipv4,
     /// Printable ASCII (0x20..=0x7E) only, e.g. WPA passphrases.
     PrintableAscii,
+    /// Empty (not set) or a MAC address: six hex pairs separated by `-` or `:`.
+    Mac,
 }
 
 /// Where a setting is exposed to Windows.
@@ -150,6 +152,13 @@ pub enum Apply {
     /// the GPD is generated from the built-in defaults, so a stored
     /// `auto_cut` value has no effect.)
     Stored,
+    /// A Rongta configuration frame ([`rongta_escpos::rp332`]), read from
+    /// Rongta's PrinterTool. Sent only when the user applies the setting's
+    /// [`ConfigGroup`] explicitly, never with a print job.
+    Config,
+    /// Not supported on the RP332: no working command is known. Stored in
+    /// profiles only, never sent.
+    Unsupported,
 }
 
 /// A value of one setting.
@@ -224,6 +233,81 @@ impl SettingDef {
     pub fn is_secret(&self) -> bool {
         matches!(self.kind, Kind::Text { secret: true, .. })
     }
+
+    /// Returns true for settings stored only in the Windows queue. The print
+    /// ticket holds document settings, and printer properties hold printer
+    /// settings. They are never written to the INI profile or the port
+    /// registry, and values for them found there are dropped.
+    pub fn in_queue(&self) -> bool {
+        self.queue_feature().is_some()
+    }
+
+    /// Name of the feature of the generated GPD that holds this setting in
+    /// the queue, or `None` when the setting is not kept in the queue.
+    ///
+    /// Two settings have a GPD feature name but are not kept under it:
+    /// `paper_width` (the standard PaperSize feature carries the width, so
+    /// the GPD has no PaperWidth feature) and `cut_mode` (the generator's
+    /// own [`QUEUE_FEATURE_PAPER_CUT`] feature carries the cut, together
+    /// with whether to cut at all).
+    pub fn queue_feature(&self) -> Option<&'static str> {
+        if self.gpd == Gpd::Hidden || self.apply != Apply::EscPos {
+            return None;
+        }
+        match self.id {
+            "paper_width" => None,
+            "cut_mode" => Some(QUEUE_FEATURE_PAPER_CUT),
+            _ => Some(self.gpd_feature),
+        }
+    }
+
+    /// Where the queue keeps this setting, `None` when it is not a queue
+    /// setting (see [`SettingDef::in_queue`]).
+    pub fn queue_store(&self) -> Option<QueueStore> {
+        self.queue_feature()?;
+        match self.gpd {
+            Gpd::DocumentProperty => Some(QueueStore::PrintTicket),
+            Gpd::PrinterProperty => Some(QueueStore::PrinterProperty),
+            Gpd::Hidden => None,
+        }
+    }
+}
+
+/// GPD feature of the generated driver that carries `cut_mode` (and the
+/// choice not to cut) in the queue.
+pub const QUEUE_FEATURE_PAPER_CUT: &str = "PaperCut";
+
+/// Keys of earlier versions that are no longer settings and are removed
+/// from the port registry: the feed is `feed_mm` now, itself a queue
+/// setting.
+pub const RETIRED_KEYS: &[&str] = &["feed_lines", "line_spacing"];
+
+/// Where the Windows queue keeps a queue setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueStore {
+    /// A document setting: part of the queue's print ticket (per user, or
+    /// the queue's default for every user).
+    PrintTicket,
+    /// A printer setting: a printer property of the queue (Unidrv keeps it
+    /// with the printer, not in the ticket).
+    PrinterProperty,
+}
+
+/// True when `id` names a setting kept in the Windows queue (see
+/// [`SettingDef::in_queue`]).
+pub fn in_queue(id: &str) -> bool {
+    def(id).is_some_and(SettingDef::in_queue)
+}
+
+/// The settings kept in the Windows queue, in table order.
+pub fn queue_defs() -> impl Iterator<Item = &'static SettingDef> {
+    SETTING_DEFS.iter().filter(|d| d.in_queue())
+}
+
+/// True for the keys that must not stay in the port registry: secret
+/// settings, queue settings and [`RETIRED_KEYS`].
+pub fn is_unstored_key(id: &str) -> bool {
+    is_secret(id) || in_queue(id) || RETIRED_KEYS.contains(&id)
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +522,59 @@ const WIFI_MODE_CHOICES: &[Choice] = &[
     },
 ];
 
+const PAPER_SAVE_RATE_CHOICES: &[Choice] = &[
+    Choice {
+        value: 0,
+        label: "None",
+    },
+    Choice {
+        value: 1,
+        label: "25%",
+    },
+    Choice {
+        value: 2,
+        label: "50%",
+    },
+    Choice {
+        value: 3,
+        label: "75%",
+    },
+];
+
+const PRINT_WIDTH_MODE_CHOICES: &[Choice] = &[
+    Choice {
+        value: 80,
+        label: "80 mm",
+    },
+    Choice {
+        value: 58,
+        label: "58 mm",
+    },
+];
+
+const DUPLEX_CHOICES: &[Choice] = &[
+    Choice {
+        value: 0,
+        label: "Auto",
+    },
+    Choice {
+        value: 1,
+        label: "100M full duplex",
+    },
+    Choice {
+        value: 2,
+        label: "100M half duplex",
+    },
+    Choice {
+        value: 3,
+        label: "10M full duplex",
+    },
+    Choice {
+        value: 4,
+        label: "10M half duplex",
+    },
+];
+
 const PRINT_MODE_CHOICES: &[Choice] = &[
     Choice {
         value: 0,
@@ -485,7 +622,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "density",
         Base,
         "Print density",
-        "Thermal head energy, 0 (lightest) to 15 (darkest).",
+        "Not supported on the RP332 (no working command found). Rongta sets density only as Light or Dark inside its base write, which also resends baud, code page and seven other fields. wrongta no longer sends GS ( K.",
         Kind::Number {
             min: 0,
             max: 15,
@@ -493,20 +630,20 @@ pub const SETTING_DEFS: &[SettingDef] = &[
             unit: ""
         },
         "8",
-        PrinterProperty,
-        EscPos,
-        "PrintDensity"
+        Hidden,
+        Unsupported,
+        ""
     ),
     def!(
         "speed",
         Base,
         "Print speed",
-        "Motor speed; lower speeds usually print darker.",
+        "Not supported on the RP332 (no working command found). Setting it in Rongta's tools had no effect on the RP332.",
         Kind::Enum(SPEED_CHOICES),
         "0",
-        PrinterProperty,
-        EscPos,
-        "PrintSpeed"
+        Hidden,
+        Unsupported,
+        ""
     ),
     def!(
         "paper_width",
@@ -518,6 +655,17 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         PrinterProperty,
         EscPos,
         "PaperWidth"
+    ),
+    def!(
+        "print_width_mode",
+        Base,
+        "Print width mode",
+        "Rongta's 80 print mode: the printer's own 80 mm or 58 mm print width.",
+        Kind::Enum(PRINT_WIDTH_MODE_CHOICES),
+        "80",
+        Hidden,
+        Config,
+        ""
     ),
     def!(
         "code_page",
@@ -556,36 +704,40 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "print_mode",
         Base,
         "Print mode",
-        "Standard line mode or page mode.",
+        "Page mode is unsupported on the RP332 because it ignored ESC L in testing.",
         Kind::Enum(PRINT_MODE_CHOICES),
         "0",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     // Paper -------------------------------------------------------------
+    // This replaces `feed_lines` (ESC d) and `line_spacing` (ESC 3) because a
+    // LineSpacing feature with 256 options made AddPrinter fail with error
+    // 1003. Like the vendor's FeedPaper feature, it uses ESC J for an exact
+    // feed. Loading a profile skips the two old keys (see `ini::decode_lenient`).
     def!(
-        "feed_lines",
+        "feed_mm",
         Paper,
-        "Feed lines after print",
-        "Paper feed before a cut.",
+        "Feed after print",
+        "Exact paper feed after each page, before the cut (0 = none).",
         Kind::Number {
             min: 0,
-            max: 10,
+            max: 30,
             step: 1,
-            unit: "lines"
+            unit: "mm"
         },
-        "3",
+        "11",
         DocumentProperty,
         EscPos,
-        "FeedLines",
+        "FeedAfterPrint",
         action
     ),
     def!(
         "paper_save",
         Paper,
         "Paper save",
-        "Reduce blank space at the top and bottom of a page (0 = off).",
+        "Replaced by the five paper save settings (Rongta's paper save page). Kept for old profiles, never sent.",
         Kind::Number {
             min: 0,
             max: 100,
@@ -593,9 +745,64 @@ pub const SETTING_DEFS: &[SettingDef] = &[
             unit: "%"
         },
         "0",
-        PrinterProperty,
-        Stored,
-        "PaperSave"
+        Hidden,
+        Unsupported,
+        ""
+    ),
+    def!(
+        "paper_save_top",
+        Paper,
+        "Delete blank space at top",
+        "Paper save: remove blank space at the top of a receipt.",
+        Kind::Toggle,
+        "off",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "paper_save_bottom",
+        Paper,
+        "Delete blank space below",
+        "Paper save: remove blank space at the bottom of a receipt.",
+        Kind::Toggle,
+        "off",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "paper_save_line_interval",
+        Paper,
+        "Line interval cut rate",
+        "Paper save: shorten the space between lines.",
+        Kind::Enum(PAPER_SAVE_RATE_CHOICES),
+        "0",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "paper_save_line_feed",
+        Paper,
+        "Line feed cut rate",
+        "Paper save: shorten line feeds.",
+        Kind::Enum(PAPER_SAVE_RATE_CHOICES),
+        "0",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "paper_save_barcode",
+        Paper,
+        "Barcode height cut rate",
+        "Paper save: shorten barcodes.",
+        Kind::Enum(PAPER_SAVE_RATE_CHOICES),
+        "0",
+        Hidden,
+        Config,
+        ""
     ),
     def!(
         "left_margin",
@@ -684,6 +891,28 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         Stored,
         "AutoReprint"
     ),
+    def!(
+        "alarm_beep",
+        Control,
+        "Alarm beep",
+        "Sound and light alarm: beep.",
+        Kind::Toggle,
+        "off",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "alarm_light",
+        Control,
+        "Alarm light",
+        "Sound and light alarm: light.",
+        Kind::Toggle,
+        "off",
+        Hidden,
+        Config,
+        ""
+    ),
     // Print -------------------------------------------------------------
     def!(
         "alignment",
@@ -707,28 +936,12 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         EscPos,
         "Inverse"
     ),
-    def!(
-        "line_spacing",
-        Print,
-        "Line spacing",
-        "Line spacing in dots.",
-        Kind::Number {
-            min: 0,
-            max: 255,
-            step: 1,
-            unit: "dots"
-        },
-        "30",
-        DocumentProperty,
-        EscPos,
-        "LineSpacing"
-    ),
     // Heat --------------------------------------------------------------
     def!(
         "heat_time",
         Heat,
         "Heat time",
-        "Thermal head heating time (model dependent).",
+        "Not supported on the RP332 (no working command found). Setting it in Rongta's tools had no effect on the RP332.",
         Kind::Number {
             min: 0,
             max: 255,
@@ -737,14 +950,14 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "80",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     def!(
         "heat_interval",
         Heat,
         "Heat interval",
-        "Cooling interval between heating pulses.",
+        "Not supported on the RP332 (no working command found).",
         Kind::Number {
             min: 0,
             max: 255,
@@ -753,7 +966,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "20",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     // Black mark --------------------------------------------------------
@@ -764,9 +977,9 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "Use paper with black marks and align to the mark.",
         Kind::Toggle,
         "off",
-        PrinterProperty,
-        Stored,
-        "BlackMark"
+        Hidden,
+        Config,
+        ""
     ),
     def!(
         "black_mark_length",
@@ -781,7 +994,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "200",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -797,7 +1010,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "20",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -813,7 +1026,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "10",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -829,7 +1042,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "10",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     // Communication -----------------------------------------------------
@@ -901,7 +1114,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         Kind::Toggle,
         "on",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -916,7 +1129,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "192.168.1.100",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -931,7 +1144,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "255.255.255.0",
         Hidden,
-        Stored,
+        Config,
         ""
     ),
     def!(
@@ -946,14 +1159,40 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "192.168.1.1",
         Hidden,
-        Stored,
+        Config,
+        ""
+    ),
+    def!(
+        "network_duplex",
+        Communication,
+        "Duplex mode",
+        "Ethernet link speed and duplex.",
+        Kind::Enum(DUPLEX_CHOICES),
+        "0",
+        Hidden,
+        Config,
+        ""
+    ),
+    def!(
+        "network_mac",
+        Communication,
+        "MAC address",
+        "Ethernet MAC address, applied on its own. Empty: not set.",
+        Kind::Text {
+            max_len: 17,
+            secret: false,
+            format: TextFormat::Mac
+        },
+        "",
+        Hidden,
+        Config,
         ""
     ),
     def!(
         "network_port",
         Communication,
         "TCP port",
-        "Raw printing port (9100 by default).",
+        "Not supported on the RP332 (no working command found). Rongta's tool shows 9100 but never sends a port.",
         Kind::Number {
             min: 1,
             max: 65535,
@@ -962,18 +1201,18 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "9100",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     def!(
         "wifi_mode",
         Communication,
         "Wi-Fi mode",
-        "Station mode joins an access point.",
+        "Not supported on the RP332: it has no Wi-Fi, and Rongta's Wi-Fi command 1F 77 is a paper mode command on other models, so it is never sent.",
         Kind::Enum(WIFI_MODE_CHOICES),
         "0",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     def!(
@@ -988,7 +1227,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     def!(
@@ -1003,7 +1242,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         },
         "",
         Hidden,
-        Stored,
+        Unsupported,
         ""
     ),
     // Logo --------------------------------------------------------------
@@ -1011,10 +1250,10 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "logo_slot",
         Logo,
         "Logo slot",
-        "NV logo slot used by the logo tools.",
+        "The Print stored logo button prints the logo in this slot using FS p n 0, verified on the RP332. Select 0 for no logo. Upload logos from the Logo tab in Rongta's PrinterTool because wrongta does not upload or clear logos.",
         Kind::Number {
             min: 0,
-            max: 7,
+            max: 64,
             step: 1,
             unit: ""
         },
@@ -1025,14 +1264,202 @@ pub const SETTING_DEFS: &[SettingDef] = &[
     ),
 ];
 
+/// Rongta configuration settings that are sent together by one explicit
+/// "Apply" of the user. Each group's frames come from
+/// [`rongta_escpos::rp332`]: what Rongta's PrinterTool V2.63.0 sends, with
+/// the RP332's response NOT verified until a printer test says so. The
+/// printer cannot report any of these values back, so the app keeps the
+/// values it last wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigGroup {
+    BlackMark,
+    PaperSave,
+    PrintWidth,
+    Ethernet,
+    EthernetMac,
+    Alarms,
+}
+
+impl ConfigGroup {
+    pub const ALL: [ConfigGroup; 6] = [
+        ConfigGroup::BlackMark,
+        ConfigGroup::PaperSave,
+        ConfigGroup::PrintWidth,
+        ConfigGroup::Ethernet,
+        ConfigGroup::EthernetMac,
+        ConfigGroup::Alarms,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConfigGroup::BlackMark => "black mark",
+            ConfigGroup::PaperSave => "paper save",
+            ConfigGroup::PrintWidth => "print width mode",
+            ConfigGroup::Ethernet => "Ethernet address",
+            ConfigGroup::EthernetMac => "Ethernet MAC address",
+            ConfigGroup::Alarms => "sound and light alarm",
+        }
+    }
+
+    /// The printer test that confirmed this group on the RP332, if any. A
+    /// confirmed group acted on paper in the same job, also after ESC @, and
+    /// its restore frame took. Whether the value survives a power cycle is
+    /// not tested for any group.
+    pub fn confirmed(self) -> Option<&'static str> {
+        match self {
+            ConfigGroup::PaperSave => Some(
+                "Confirmed on the RP332: with all five on, the blank lines were \
+                 removed and the barcode was much shorter, and all off restored it.",
+            ),
+            ConfigGroup::PrintWidth => Some(
+                "Confirmed on the RP332: 58 mm narrowed the print area and 80 mm \
+                 restored the full width.",
+            ),
+            ConfigGroup::BlackMark
+            | ConfigGroup::Ethernet
+            | ConfigGroup::EthernetMac
+            | ConfigGroup::Alarms => None,
+        }
+    }
+
+    /// The settings this group sends.
+    pub fn ids(self) -> &'static [&'static str] {
+        match self {
+            ConfigGroup::BlackMark => &[
+                "black_mark_length",
+                "black_mark_width",
+                "black_mark_print_position",
+                "black_mark_cut_position",
+                "black_mark",
+            ],
+            ConfigGroup::PaperSave => &[
+                "paper_save_top",
+                "paper_save_bottom",
+                "paper_save_line_interval",
+                "paper_save_line_feed",
+                "paper_save_barcode",
+            ],
+            ConfigGroup::PrintWidth => &["print_width_mode"],
+            ConfigGroup::Ethernet => &[
+                "network_dhcp",
+                "network_ip",
+                "network_mask",
+                "network_gateway",
+                "network_duplex",
+            ],
+            ConfigGroup::EthernetMac => &["network_mac"],
+            ConfigGroup::Alarms => &["alarm_beep", "alarm_light"],
+        }
+    }
+
+    /// What to know before applying, shown with the Apply button.
+    pub fn warning(self) -> &'static str {
+        match self {
+            ConfigGroup::BlackMark => "Rongta's setting manual says to power the printer off and on after enabling black mark. With black mark on and plain receipt paper the printer may feed looking for a mark. Restore: apply again with black mark off.",
+            ConfigGroup::PaperSave => "Restore: apply again with all five values off or None (Rongta's own defaults in its tool).",
+            ConfigGroup::PrintWidth => "A 58 mm mode on 80 mm paper prints narrow receipts. Restore: apply again with the old width.",
+            ConfigGroup::Ethernet => "A wrong address can make a network printer unreachable over the network (USB keeps working). Applying a static address turns DHCP off first. Restore: apply the old address or DHCP again over USB.",
+            ConfigGroup::EthernetMac => "A duplicate MAC address breaks the network for two devices. Restore: apply the old MAC address, printed on the self-test page.",
+            ConfigGroup::Alarms => "Restore: apply again with the old values.",
+        }
+    }
+}
+
+impl PrinterSettings {
+    /// The configuration frames of `group`, in the order they are sent. Each
+    /// frame is one write. Fails when a stored value cannot be encoded.
+    pub fn group_frames(&self, group: ConfigGroup) -> Result<Vec<Vec<u8>>, String> {
+        use rongta_escpos::rp332;
+        let e = |err: rongta_escpos::EscPosError| err.to_string();
+        let mm16 = |id: &str| -> Result<u16, String> {
+            u16::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
+        };
+        let mmi16 = |id: &str| -> Result<i16, String> {
+            i16::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
+        };
+        let rate = |id: &str| -> Result<u8, String> {
+            u8::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
+        };
+        let ip = |id: &str| -> Result<[u8; 4], String> {
+            self.get_str(id)
+                .parse::<std::net::Ipv4Addr>()
+                .map(|a| a.octets())
+                .map_err(|_| format!("{id} is not an IPv4 address"))
+        };
+        let frames = match group {
+            ConfigGroup::BlackMark => vec![
+                rp332::black_mark_length(mm16("black_mark_length")?).map_err(e)?,
+                rp332::black_mark_width(mm16("black_mark_width")?).map_err(e)?,
+                rp332::black_mark_print_offset(mmi16("black_mark_print_position")?).map_err(e)?,
+                rp332::black_mark_cut_offset(mmi16("black_mark_cut_position")?).map_err(e)?,
+                rp332::black_mark(self.get_bool("black_mark")),
+            ],
+            ConfigGroup::PaperSave => vec![rp332::paper_save(&rp332::PaperSave {
+                top_blank: self.get_bool("paper_save_top"),
+                bottom_blank: self.get_bool("paper_save_bottom"),
+                line_interval_rate: rate("paper_save_line_interval")?,
+                line_feed_rate: rate("paper_save_line_feed")?,
+                barcode_height_rate: rate("paper_save_barcode")?,
+            })
+            .map_err(e)?],
+            ConfigGroup::PrintWidth => {
+                let mm = u8::try_from(self.get_u32("print_width_mode"))
+                    .map_err(|_| "print_width_mode is too large".to_string())?;
+                vec![rp332::print_width_mode(mm).map_err(e)?]
+            }
+            ConfigGroup::Ethernet => {
+                let mut out = Vec::new();
+                if self.get_bool("network_dhcp") {
+                    out.push(rp332::ethernet_dhcp(true));
+                } else {
+                    let [a, b] = rp332::ethernet_static(
+                        ip("network_ip")?,
+                        ip("network_mask")?,
+                        ip("network_gateway")?,
+                    )
+                    .map_err(e)?;
+                    out.push(a);
+                    out.push(b);
+                }
+                let duplex = match self.get_u32("network_duplex") {
+                    0 => rp332::Duplex::Auto,
+                    1 => rp332::Duplex::Full100,
+                    2 => rp332::Duplex::Half100,
+                    3 => rp332::Duplex::Full10,
+                    4 => rp332::Duplex::Half10,
+                    other => return Err(format!("network_duplex {other} is not a duplex mode")),
+                };
+                out.push(rp332::ethernet_duplex(duplex));
+                out
+            }
+            ConfigGroup::EthernetMac => {
+                let text = self.get_str("network_mac");
+                if text.is_empty() {
+                    return Err("no MAC address is set".to_string());
+                }
+                let mac = parse_mac(&text).ok_or_else(|| "network_mac is not a MAC address".to_string())?;
+                vec![rp332::ethernet_mac(mac).map_err(e)?]
+            }
+            ConfigGroup::Alarms => vec![
+                rp332::alarm_beep(self.get_bool("alarm_beep")),
+                rp332::alarm_light(self.get_bool("alarm_light")),
+            ],
+        };
+        for f in &frames {
+            rp332::check_frame(f).map_err(e)?;
+        }
+        Ok(frames)
+    }
+}
+
 /// Look up a setting definition by id.
 pub fn def(id: &str) -> Option<&'static SettingDef> {
     SETTING_DEFS.iter().find(|d| d.id == id)
 }
 
-/// True when `id` names a secret setting. Secret values are excluded from
-/// [`PrinterSettings::port_values`] and must never be persisted to the
-/// registry or logged.
+/// Return true when `id` names a secret setting. Never log secrets or
+/// write them to the registry. Use [`PrinterSettings::to_ini_without_secrets`]
+/// for shared files.
 pub fn is_secret(id: &str) -> bool {
     def(id).is_some_and(SettingDef::is_secret)
 }
@@ -1217,18 +1644,6 @@ impl PrinterSettings {
         out
     }
 
-    /// Per-port settings written to the port monitor's registry key.
-    ///
-    /// Secret settings (see [`is_secret`]) are excluded: neither the spooler
-    /// nor the port monitor needs them, and the key is readable by users.
-    pub fn port_values(&self) -> Vec<(&'static str, SettingValue)> {
-        SETTING_DEFS
-            .iter()
-            .filter(|d| !d.is_secret())
-            .filter_map(|d| self.get(d.id).map(|v| (d.id, v.clone())))
-            .collect()
-    }
-
     // -- ESC/POS --------------------------------------------------------
 
     /// Build the command stream that applies the printer *mode* settings.
@@ -1254,7 +1669,7 @@ impl PrinterSettings {
         out
     }
 
-    /// End-of-job action sequence for these settings: feed `feed_lines`,
+    /// End-of-job action sequence for these settings: feed `feed_mm`,
     /// cut with `cut_mode` when `auto_cut` is on, kick the drawer when
     /// `drawer_kick` is on, then beep as configured by `buzzer`.
     ///
@@ -1268,8 +1683,8 @@ impl PrinterSettings {
                 out.extend_from_slice(&cmd);
             }
         };
-        if self.get_u32("feed_lines") > 0 {
-            push("feed_lines");
+        if self.get_u32("feed_mm") > 0 {
+            push("feed_mm");
         }
         if self.get_bool("auto_cut") {
             push("cut_mode");
@@ -1302,6 +1717,11 @@ impl PrinterSettings {
     /// Parse an INI file strictly (see [`ini::decode`]).
     pub fn from_ini(text: &str) -> Result<Self, String> {
         ini::decode(text)
+    }
+
+    /// Parse an INI file strictly and return a note for each skipped queue or retired key.
+    pub fn from_ini_with_notes(text: &str) -> Result<(Self, Vec<String>), String> {
+        ini::decode_with_notes(text)
     }
 
     /// Parse an INI file, skipping values that cannot be used; returns one
@@ -1409,7 +1829,34 @@ fn validate_text(id: &str, s: &str, max_len: usize, format: TextFormat) -> Resul
             .parse::<std::net::Ipv4Addr>()
             .map(|_| ())
             .map_err(|_| format!("{id} must be an IPv4 address such as 192.168.1.100")),
+        TextFormat::Mac => {
+            if s.is_empty() {
+                Ok(())
+            } else {
+                parse_mac(s).map(|_| ()).ok_or_else(|| {
+                    format!("{id} must be a MAC address such as 00-11-22-33-44-55")
+                })
+            }
+        }
     }
+}
+
+/// Parse `aa-bb-cc-dd-ee-ff` or `aa:bb:cc:dd:ee:ff` (one separator kind).
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let sep = if s.contains('-') { '-' } else { ':' };
+    let mut out = [0u8; 6];
+    let mut parts = s.split(sep);
+    for byte in &mut out {
+        let p = parts.next()?;
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(p, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Every selectable value of a setting.
@@ -1444,6 +1891,7 @@ pub fn option_label(def: &SettingDef, value: u32) -> String {
                 "Off".into()
             }
         }
+        Kind::Number { .. } if def.id == "feed_mm" && value == 0 => "None".into(),
         Kind::Number { unit, .. } => {
             if unit.is_empty() {
                 value.to_string()
@@ -1459,6 +1907,31 @@ pub fn option_label(def: &SettingDef, value: u32) -> String {
 // ESC/POS encoding
 // ---------------------------------------------------------------------------
 
+/// Dots per inch the plain ESC/POS commands of this crate assume (the
+/// 203 dpi models). The GPD generator passes each driver variant's own dpi
+/// to [`feed_mm_to_dots`].
+pub const DEFAULT_DPI: u32 = 203;
+
+/// `mm` millimetres in printer dots at `dpi`, rounded to the nearest dot
+/// (half up).
+pub fn feed_mm_to_dots(mm: u32, dpi: u32) -> u32 {
+    let tenth_dots = u128::from(mm) * u128::from(dpi) * 10;
+    u32::try_from((tenth_dots + 127) / 254).unwrap_or(u32::MAX)
+}
+
+/// ESC J n commands that feed exactly `dots` dots: one command per 255
+/// dots or less, nothing for 0.
+pub fn feed_command(dots: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut left = dots;
+    while left > 0 {
+        let n = left.min(255);
+        out.extend_from_slice(&[0x1B, 0x4A, n as u8]);
+        left -= n;
+    }
+    out
+}
+
 /// ESC/POS command bytes for one setting value, if the setting is printable.
 ///
 /// `current` supplies the other settings for commands that carry more than
@@ -1471,8 +1944,6 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
     validate(def, SettingValue::Number(value)).ok()?;
     let mut out = Vec::new();
     match id {
-        "density" => out.extend_from_slice(&[0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, value as u8]),
-        "speed" => out.extend_from_slice(&[0x1D, 0x28, 0x4B, 0x02, 0x00, 0x32, value as u8]),
         "paper_width" => {
             let dots: u16 = match value {
                 58 => 384,
@@ -1490,7 +1961,7 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
                 out.extend_from_slice(&[0x1C, 0x2E]);
             }
         }
-        "feed_lines" => out.extend_from_slice(&[0x1B, 0x64, value as u8]),
+        "feed_mm" => out.extend_from_slice(&feed_command(feed_mm_to_dots(value, DEFAULT_DPI))),
         "left_margin" => {
             out.extend_from_slice(&[0x1D, 0x4C, (value & 0xFF) as u8, (value >> 8) as u8])
         }
@@ -1512,7 +1983,6 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
         "panel_buttons" => out.extend_from_slice(&[0x1B, 0x63, 0x35, u8::from(value == 0)]),
         "alignment" => out.extend_from_slice(&[0x1B, 0x61, value as u8]),
         "inverse" => out.extend_from_slice(&[0x1D, 0x42, u8::from(value != 0)]),
-        "line_spacing" => out.extend_from_slice(&[0x1B, 0x33, value as u8]),
         _ => return None,
     }
     let _ = current;
@@ -1547,6 +2017,156 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_groups_cover_every_config_setting_once() {
+        let mut seen = std::collections::HashSet::new();
+        for g in ConfigGroup::ALL {
+            for id in g.ids() {
+                let d = def(id).unwrap_or_else(|| panic!("{id} has no definition"));
+                assert_eq!(d.apply, Apply::Config, "{id}");
+                assert_eq!(d.gpd, Gpd::Hidden, "{id}");
+                assert!(seen.insert(*id), "{id} is in two groups");
+            }
+        }
+        for d in SETTING_DEFS.iter().filter(|d| d.apply == Apply::Config) {
+            assert!(seen.contains(d.id), "{} is in no group", d.id);
+        }
+    }
+
+    #[test]
+    fn unsupported_settings_are_never_sent() {
+        let ids: Vec<&str> = SETTING_DEFS
+            .iter()
+            .filter(|d| d.apply == Apply::Unsupported)
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "density",
+                "speed",
+                "print_mode",
+                "paper_save",
+                "heat_time",
+                "heat_interval",
+                "network_port",
+                "wifi_mode",
+                "wifi_ssid",
+                "wifi_key"
+            ]
+        );
+        let s = PrinterSettings::default();
+        for id in &ids {
+            assert_eq!(escpos_command(id, s.get_u32(id), &s), None, "{id}");
+            assert_eq!(def(id).unwrap().gpd, Gpd::Hidden, "{id}");
+        }
+        // No GS ( K (Epson density/speed) anywhere in the mode stream.
+        let bytes = s.to_escpos();
+        assert!(!bytes.windows(3).any(|w| w == [0x1D, 0x28, 0x4B]), "{bytes:02X?}");
+        for f in s.gpd_features().iter().chain(s.action_gpd_features().iter()) {
+            assert!(f.name != "PrintDensity" && f.name != "PrintSpeed", "{}", f.name);
+        }
+    }
+
+    #[test]
+    fn only_the_groups_tested_on_paper_are_confirmed() {
+        let confirmed: Vec<ConfigGroup> = ConfigGroup::ALL
+            .into_iter()
+            .filter(|g| g.confirmed().is_some())
+            .collect();
+        assert_eq!(confirmed, [ConfigGroup::PaperSave, ConfigGroup::PrintWidth]);
+    }
+
+    #[test]
+    fn group_frames_exact_bytes_for_defaults() {
+        let s = PrinterSettings::default();
+        assert_eq!(
+            s.group_frames(ConfigGroup::BlackMark).unwrap(),
+            vec![
+                vec![0x1F, 0x1B, 0x1F, 0x81, 0x04, 0x05, 0x06, 0x06, 0x40],
+                vec![0x1F, 0x1B, 0x1F, 0x82, 0x04, 0x05, 0x06, 0x00, 0xA0],
+                vec![0x1D, 0x28, 0x46, 0x04, 0x00, 0x01, 0x00, 0x00, 0x50],
+                vec![0x1D, 0x28, 0x46, 0x04, 0x00, 0x02, 0x00, 0x00, 0x50],
+                vec![0x1F, 0x1B, 0x1F, 0x80, 0x04, 0x05, 0x06, 0x66],
+            ]
+        );
+        assert_eq!(
+            s.group_frames(ConfigGroup::PaperSave).unwrap(),
+            vec![vec![
+                0x1D, 0x28, 0x45, 0x10, 0x00, 0x05, 0x65, 0, 0, 0x66, 0, 0, 0x67, 0, 0, 0x68, 0, 0,
+                0x69, 0, 0, 0x1D, 0x28, 0x45, 0x04, 0x00, 0x02, 0x4F, 0x55, 0x54
+            ]]
+        );
+        assert_eq!(
+            s.group_frames(ConfigGroup::PrintWidth).unwrap(),
+            vec![vec![0x1F, 0x1B, 0x1F, 0xA4, 0x01, 0x02, 0x03, 0x11, 0x12, 0x13, 0x55]]
+        );
+        assert_eq!(
+            s.group_frames(ConfigGroup::Ethernet).unwrap(),
+            vec![vec![0x1F, 0x62, 0x44, 0x01], vec![0x1F, 0x70, 0, 0, 0]]
+        );
+        assert!(s.group_frames(ConfigGroup::EthernetMac).is_err());
+        assert_eq!(
+            s.group_frames(ConfigGroup::Alarms).unwrap(),
+            vec![vec![0x1F, 0x1B, 0x1F, 0x19, 0x02, 0x00], vec![0x1F, 0x1B, 0x1F, 0x19, 0x03, 0x00]]
+        );
+    }
+
+    #[test]
+    fn group_frames_follow_the_stored_values() {
+        let mut s = PrinterSettings::default();
+        s.set("network_dhcp", SettingValue::Bool(false)).unwrap();
+        s.set_text("network_ip", "10.1.2.3").unwrap();
+        s.set_text("network_mask", "255.255.0.0").unwrap();
+        s.set_text("network_gateway", "10.1.0.1").unwrap();
+        s.set_u32("network_duplex", 2).unwrap();
+        assert_eq!(
+            s.group_frames(ConfigGroup::Ethernet).unwrap(),
+            vec![
+                vec![0x1F, 0x62, 0x44, 0x00],
+                vec![
+                    0x1F, 0x69, 10, 1, 2, 3, 0x1F, 0x25, 0x00, 255, 255, 0, 0, 0x1F, 0x25, 0x01,
+                    10, 1, 0, 1
+                ],
+                vec![0x1F, 0x70, 1, 1, 0],
+            ]
+        );
+        s.set_text("network_ip", "127.0.0.1").unwrap();
+        assert!(s.group_frames(ConfigGroup::Ethernet).is_err());
+        s.set_text("network_mac", "02-11-22-33-44-55").unwrap();
+        assert_eq!(
+            s.group_frames(ConfigGroup::EthernetMac).unwrap(),
+            vec![vec![0x1F, 0x6D, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55]]
+        );
+        s.set_text("network_mac", "01:00:5e:00:00:01").unwrap();
+        assert!(s.group_frames(ConfigGroup::EthernetMac).is_err());
+        assert!(s.set_text("network_mac", "02-11-22-33-44").is_err());
+        assert!(s.set_text("network_mac", "02-11-22-33-44-55-66").is_err());
+        assert!(s.set_text("network_mac", "02-11:22-33-44-55").is_err());
+        assert!(s.set_text("network_mac", "0g-11-22-33-44-55").is_err());
+        s.set("black_mark", SettingValue::Bool(true)).unwrap();
+        s.set_u32("black_mark_length", 1000).unwrap();
+        let bm = s.group_frames(ConfigGroup::BlackMark).unwrap();
+        assert_eq!(bm[0], [0x1F, 0x1B, 0x1F, 0x81, 0x04, 0x05, 0x06, 0x1F, 0x40]);
+        assert_eq!(bm[4], [0x1F, 0x1B, 0x1F, 0x80, 0x04, 0x05, 0x06, 0x44]);
+        s.set_u32("print_width_mode", 58).unwrap();
+        assert_eq!(
+            s.group_frames(ConfigGroup::PrintWidth).unwrap()[0][10],
+            0x33
+        );
+        assert!(s.set_u32("print_width_mode", 76).is_err());
+        s.set_u32("paper_save_line_feed", 3).unwrap();
+        assert!(s.set_u32("paper_save_line_feed", 4).is_err());
+        assert_eq!(s.group_frames(ConfigGroup::PaperSave).unwrap()[0][16], 3);
+        for g in ConfigGroup::ALL {
+            if let Ok(frames) = s.group_frames(g) {
+                for f in frames {
+                    assert!(!f.starts_with(&[0x1F, 0x77]), "{g:?} {f:02X?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn table_ids_are_unique_and_defaults_valid() {
         let mut seen = std::collections::BTreeSet::new();
         for def in SETTING_DEFS {
@@ -1567,10 +2187,71 @@ mod tests {
         let mut settings = PrinterSettings::default();
         settings.set_u32("density", 12).unwrap();
         settings.set_text("wifi_ssid", "receipts").unwrap();
-        settings.set_bool("inverse", true).unwrap();
+        settings.set_bool("alarm_beep", true).unwrap();
         let text = settings.to_ini();
         let back = PrinterSettings::from_ini(&text).unwrap();
         assert_eq!(settings, back);
+    }
+
+    /// These constants group the 11 queue settings by store.
+    const TICKET_IDS: [&str; 9] = [
+        "code_page",
+        "font",
+        "chinese_mode",
+        "feed_mm",
+        "left_margin",
+        "cut_mode",
+        "buzzer",
+        "alignment",
+        "inverse",
+    ];
+    const PRINTER_PROPERTY_IDS: [&str; 2] = ["drawer_kick", "panel_buttons"];
+
+    #[test]
+    fn exactly_the_eleven_settings_live_in_the_queue() {
+        let mut want: Vec<&str> = TICKET_IDS.iter().chain(&PRINTER_PROPERTY_IDS).copied().collect();
+        want.sort_unstable();
+        let mut got: Vec<&str> = queue_defs().map(|d| d.id).collect();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        for id in TICKET_IDS {
+            assert_eq!(def(id).unwrap().queue_store(), Some(QueueStore::PrintTicket), "{id}");
+        }
+        for id in PRINTER_PROPERTY_IDS {
+            assert_eq!(def(id).unwrap().queue_store(), Some(QueueStore::PrinterProperty), "{id}");
+        }
+        // The two exceptions to "has a GPD feature".
+        assert!(!in_queue("paper_width"));
+        assert_eq!(def("paper_width").unwrap().queue_store(), None);
+        assert_eq!(def("cut_mode").unwrap().queue_feature(), Some("PaperCut"));
+        assert_eq!(def("drawer_kick").unwrap().queue_feature(), Some("CashDrawer"));
+        assert_eq!(def("panel_buttons").unwrap().queue_feature(), Some("PanelButtons"));
+        assert!(!in_queue("density") && !in_queue("auto_cut") && !in_queue("no_such_setting"));
+        // Queue feature names are unique, so a ticket feature maps back to
+        // exactly one setting.
+        let mut names: Vec<&str> = queue_defs().filter_map(SettingDef::queue_feature).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 11);
+    }
+
+    #[test]
+    fn queue_settings_are_never_stored_outside_the_queue() {
+        let mut settings = PrinterSettings::default();
+        settings.set_u32("code_page", 16).unwrap();
+        settings.set_bool("panel_buttons", false).unwrap();
+        settings.set_u32("feed_mm", 4).unwrap();
+        for text in [settings.to_ini(), settings.to_ini_without_secrets()] {
+            for def in queue_defs() {
+                assert!(!text.contains(&format!("\n{}=", def.id)), "{}\n{text}", def.id);
+            }
+        }
+        for key in ["feed_lines", "line_spacing", "code_page", "drawer_kick", "wifi_key"] {
+            assert!(is_unstored_key(key), "{key}");
+        }
+        for key in ["density", "auto_cut", "paper_width", "wifi_ssid", "no_such_setting"] {
+            assert!(!is_unstored_key(key), "{key}");
+        }
     }
 
     #[test]
@@ -1582,10 +2263,11 @@ mod tests {
     }
 
     #[test]
-    fn density_command_matches_gs_open_k() {
+    fn density_has_no_command_on_the_rp332() {
+        // Rongta never sends GS ( K: density is part of its base write only.
         let settings = PrinterSettings::default();
-        let cmd = escpos_command("density", 8, &settings).unwrap();
-        assert_eq!(cmd, vec![0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, 8]);
+        assert_eq!(escpos_command("density", 8, &settings), None);
+        assert_eq!(escpos_command("speed", 0, &settings), None);
     }
 
     #[test]
@@ -1617,7 +2299,8 @@ mod tests {
     /// Byte sequences of the one-shot action commands.
     fn contains_action_command(bytes: &[u8]) -> bool {
         bytes.windows(2).any(|w| {
-            w == [0x1B, 0x64] // ESC d (feed)
+            w == [0x1B, 0x64] // ESC d (feed lines)
+                || w == [0x1B, 0x4A] // ESC J (feed dots)
                 || w == [0x1D, 0x56] // GS V (cut)
                 || w == [0x1B, 0x42] // ESC B (buzzer)
                 || w == [0x1B, 0x70] // ESC p (drawer)
@@ -1629,7 +2312,7 @@ mod tests {
         let mut settings = PrinterSettings::default();
         settings.set_bool("drawer_kick", true).unwrap();
         settings.set_u32("buzzer", 2).unwrap();
-        settings.set_u32("feed_lines", 5).unwrap();
+        settings.set_u32("feed_mm", 5).unwrap();
         for feature in settings.gpd_features() {
             for option in &feature.options {
                 assert!(
@@ -1640,7 +2323,7 @@ mod tests {
             }
         }
         assert!(!contains_action_command(&settings.to_escpos()));
-        for id in ["cut_mode", "feed_lines", "buzzer", "drawer_kick"] {
+        for id in ["cut_mode", "feed_mm", "buzzer", "drawer_kick"] {
             assert!(is_action(id), "{id}");
         }
         assert!(!is_action("density"));
@@ -1649,10 +2332,11 @@ mod tests {
     #[test]
     fn action_stream_follows_settings() {
         let mut settings = PrinterSettings::default();
-        // defaults: feed 3, partial cut, auto cut on, no drawer, no buzzer
-        assert_eq!(settings.action_escpos(), vec![0x1B, 0x64, 3, 0x1D, 0x56, 1]);
+        // defaults: feed 11 mm (88 dots at 203 dpi), partial cut, auto cut
+        // on, no drawer, no buzzer
+        assert_eq!(settings.action_escpos(), vec![0x1B, 0x4A, 88, 0x1D, 0x56, 1]);
         settings.set_bool("auto_cut", false).unwrap();
-        settings.set_u32("feed_lines", 0).unwrap();
+        settings.set_u32("feed_mm", 0).unwrap();
         assert!(settings.action_escpos().is_empty());
         settings.set_bool("drawer_kick", true).unwrap();
         settings.set_u32("buzzer", 1).unwrap();
@@ -1663,16 +2347,42 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_not_port_values() {
+    fn feed_is_exact_and_split_at_255_dots() {
+        assert_eq!(feed_mm_to_dots(0, 203), 0);
+        assert_eq!(feed_mm_to_dots(1, 203), 8); // 7.99
+        assert_eq!(feed_mm_to_dots(11, 203), 88); // 87.91
+        assert_eq!(feed_mm_to_dots(30, 203), 240); // 239.76
+        assert_eq!(feed_mm_to_dots(30, 180), 213); // 212.60
+        assert_eq!(feed_mm_to_dots(u32::MAX, u32::MAX), u32::MAX);
+        assert!(feed_command(0).is_empty());
+        assert_eq!(feed_command(255), vec![0x1B, 0x4A, 255]);
+        assert_eq!(feed_command(256), vec![0x1B, 0x4A, 255, 0x1B, 0x4A, 1]);
+        assert_eq!(feed_command(600), vec![0x1B, 0x4A, 255, 0x1B, 0x4A, 255, 0x1B, 0x4A, 90]);
+        let s = PrinterSettings::default();
+        for mm in 0..=30u32 {
+            let bytes = escpos_command("feed_mm", mm, &s).unwrap();
+            assert_eq!(bytes, feed_command(feed_mm_to_dots(mm, DEFAULT_DPI)), "{mm} mm");
+            assert!(!bytes.windows(2).any(|w| w == [0x1B, 0x64] || w == [0x1B, 0x33]));
+        }
+        let d = def("feed_mm").unwrap();
+        assert_eq!(option_values(d), (0..=30).collect::<Vec<u32>>());
+        assert_eq!(option_label(d, 0), "None");
+        assert_eq!(option_label(d, 7), "7 mm");
+        assert!(def("feed_lines").is_none() && def("line_spacing").is_none());
+    }
+
+    #[test]
+    fn shared_ini_excludes_secret_keys_and_values() {
         let mut settings = PrinterSettings::default();
         settings.set_text("wifi_key", "hunter22").unwrap();
         assert!(is_secret("wifi_key"));
         assert!(!is_secret("wifi_ssid"));
         assert!(!is_secret("no_such_setting"));
-        let values = settings.port_values();
-        assert!(values.iter().all(|(id, _)| !is_secret(id)));
-        assert!(values.iter().any(|(id, _)| *id == "wifi_ssid"));
-        assert!(!settings.to_ini_without_secrets().contains("hunter22"));
+        settings.set_text("wifi_ssid", "receipts").unwrap();
+        let shared = settings.to_ini_without_secrets();
+        assert!(shared.contains("wifi_ssid=receipts"));
+        assert!(!shared.contains("wifi_key"));
+        assert!(!shared.contains("hunter22"));
         assert!(settings.to_ini().contains("wifi_key=hunter22"));
     }
 
@@ -1697,8 +2407,8 @@ mod tests {
     #[test]
     fn values_are_stored_canonically() {
         let mut s = PrinterSettings::default();
-        s.set("inverse", SettingValue::Number(1)).unwrap();
-        assert_eq!(s.get("inverse"), Some(&SettingValue::Bool(true)));
+        s.set("alarm_beep", SettingValue::Number(1)).unwrap();
+        assert_eq!(s.get("alarm_beep"), Some(&SettingValue::Bool(true)));
         assert!(s.set("density", SettingValue::Bool(true)).is_err());
         assert_eq!(PrinterSettings::from_ini(&s.to_ini()).unwrap(), s);
     }
@@ -1706,7 +2416,9 @@ mod tests {
     #[test]
     fn escpos_command_rejects_out_of_range_values() {
         let s = PrinterSettings::default();
-        assert!(escpos_command("feed_lines", 300, &s).is_none());
+        assert!(escpos_command("feed_mm", 31, &s).is_none());
+        assert!(escpos_command("feed_lines", 3, &s).is_none());
+        assert!(escpos_command("line_spacing", 30, &s).is_none());
         assert!(escpos_command("density", 16, &s).is_none());
         assert!(escpos_command("unknown", 0, &s).is_none());
         assert_eq!(escpos_command("buzzer", 0, &s), Some(Vec::new()));
@@ -1740,16 +2452,14 @@ mod tests {
     }
 
     #[test]
-    fn apply_stream_contains_paper_width_and_density() {
+    fn apply_stream_contains_paper_width_and_no_density() {
         let mut settings = PrinterSettings::default();
         settings.set_u32("paper_width", 58).unwrap();
         settings.set_u32("density", 4).unwrap();
         let bytes = settings.to_escpos();
         assert_eq!(&bytes[..2], &[rongta_escpos::ESC, b'@']);
         assert!(bytes.windows(4).any(|w| w == [0x1D, 0x57, 0x80, 0x01]));
-        assert!(bytes
-            .windows(7)
-            .any(|w| w == [0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, 4]));
+        assert!(!bytes.windows(3).any(|w| w == [0x1D, 0x28, 0x4B]));
     }
 
     #[test]

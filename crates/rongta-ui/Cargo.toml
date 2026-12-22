@@ -6,12 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 description = "UniDrv OEM UI plug-in exposing Rongta settings in Windows printer properties"
 
+# The crate keeps its name. The DLL ships as wrongta_ui.dll.
 [lib]
+name = "wrongta_ui"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rongta-settings = { workspace = true }
 rongta-monreg = { path = "../rongta-monreg" }
+rongta-usb = { workspace = true }
+# The user's settings profile (the same INI files the GUI and tool use).
+rongta-app = { path = "../rongta-app" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

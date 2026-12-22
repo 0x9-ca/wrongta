@@ -5,6 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Command-line replacement for Rongta's PrinterTool"
+autobins = false
+
+# The crate keeps its name. The program ships as wrongta-tool.exe.
+[[bin]]
+name = "wrongta-tool"
+path = "src/main.rs"
 
 [dependencies]
 rongta-usb = { workspace = true }
@@ -12,7 +18,7 @@ rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-app = { path = "../rongta-app" }
 rongta-driver = { path = "../rongta-driver" }
-# Registry layout and setting validation shared with the port monitor; the
-# registry module itself is Windows-only.
+# Port name validation and access to the registry keys of earlier versions.
+# The registry module itself is Windows-only.
 rongta-monreg = { path = "../rongta-monreg" }
 clap = { version = "4", features = ["derive"] }

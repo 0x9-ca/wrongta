@@ -6,7 +6,7 @@
 //! name, SIDs and ACEs) and asks these functions what to do, so the rules can
 //! be unit tested on any host.
 
-use rongta_monreg::is_valid_port_name;
+use rongta_monreg::{is_valid_port_name, is_valid_usb_port};
 
 /// Which port the property page edits for a queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +17,8 @@ pub enum PortTarget {
     /// port, so the page does not guess which one to change. Holds the
     /// RongtaUSB ports of the pool (may be empty).
     Pooled(Vec<String>),
-    /// The queue's port is not a RongtaUSB monitor port (`USB001`, `LPT1:`,
-    /// a TCP/IP port, ...). The monitor never reads settings for it.
+    /// The queue's port is not a `RongtaUSB PORT:` name (`USB001`, `LPT1:`,
+    /// a TCP/IP port, ...).
     NotRongta(String),
     /// The queue is a connection to a printer shared by another computer:
     /// settings in this machine's registry would have no effect.
@@ -40,14 +40,14 @@ impl PortTarget {
     pub fn describe(&self, printer: &str) -> String {
         match self {
             PortTarget::Single(port) => format!(
-                "{printer} - port {port}. Settings are stored for this port and applied by the Rongta tool."
+                "{printer} - port {port}. Changes are saved in your own Wrongta settings, the same ones the Wrongta app uses."
             ),
             PortTarget::Pooled(_) => format!(
                 "{printer} prints to several ports. Edit the settings of each port with the full tool."
             ),
-            PortTarget::NotRongta(port) => {
-                format!("{printer} uses port {port}, which is not a RongtaUSB port. Read only.")
-            }
+            PortTarget::NotRongta(port) => format!(
+                "{printer} uses port {port}, and no connected Rongta printer was found on it. Read only."
+            ),
             PortTarget::Remote => format!(
                 "{printer} is shared by another computer. Change its settings on that computer."
             ),
@@ -66,6 +66,18 @@ pub fn is_remote_printer(printer_name: &str) -> bool {
 /// spooler's `PRINTER_INFO_2.pPortName` (a comma separated list for pooled
 /// printers).
 pub fn classify_port(printer_name: &str, port_list: &str) -> PortTarget {
+    classify_port_with(printer_name, port_list, |_| None)
+}
+
+/// [`classify_port`] for queues on Windows' own USB ports: a `USBxxx`
+/// port counts as a Rongta port when `resolve_usb` names the connected
+/// printer on it (its RongtaUSB port name, found by USB enumeration). The
+/// page then edits that printer's settings in the user's profile.
+pub fn classify_port_with(
+    printer_name: &str,
+    port_list: &str,
+    resolve_usb: impl Fn(&str) -> Option<String>,
+) -> PortTarget {
     if is_remote_printer(printer_name) {
         return PortTarget::Remote;
     }
@@ -74,16 +86,74 @@ pub fn classify_port(printer_name: &str, port_list: &str) -> PortTarget {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
+    let settings_key = |port: &str| -> Option<String> {
+        if is_valid_port_name(port) {
+            Some(port.to_string())
+        } else if is_valid_usb_port(port) {
+            resolve_usb(port).filter(|key| is_valid_port_name(key))
+        } else {
+            None
+        }
+    };
     match ports.as_slice() {
         [] => PortTarget::Unknown,
-        [port] if is_valid_port_name(port) => PortTarget::Single((*port).to_string()),
-        [port] => PortTarget::NotRongta((*port).to_string()),
-        many => PortTarget::Pooled(
-            many.iter()
-                .filter(|p| is_valid_port_name(p))
-                .map(|p| (*p).to_string())
-                .collect(),
-        ),
+        [port] => match settings_key(port) {
+            Some(key) => PortTarget::Single(key),
+            None => PortTarget::NotRongta((*port).to_string()),
+        },
+        many => PortTarget::Pooled(many.iter().filter_map(|p| settings_key(p)).collect()),
+    }
+}
+
+#[cfg(test)]
+mod usb_port_tests {
+    use super::*;
+
+    const KEY: &str = "RongtaUSB PORT:SN-GD100000000000001";
+
+    fn resolve(port: &str) -> Option<String> {
+        (port == "USB001").then(|| KEY.to_string())
+    }
+
+    #[test]
+    fn usb_ports_map_to_their_printer_record() {
+        assert_eq!(
+            classify_port_with("Receipt", "USB001", resolve),
+            PortTarget::Single(KEY.to_string())
+        );
+        assert_eq!(
+            classify_port_with("Receipt", "USB003", resolve),
+            PortTarget::NotRongta("USB003".to_string())
+        );
+        assert_eq!(
+            classify_port_with("Receipt", "LPT1:", resolve),
+            PortTarget::NotRongta("LPT1:".to_string())
+        );
+        assert_eq!(
+            classify_port_with("Receipt", "USB001,USB003", resolve),
+            PortTarget::Pooled(vec![KEY.to_string()])
+        );
+        assert_eq!(
+            classify_port_with(r"\\server\Receipt", "USB001", resolve),
+            PortTarget::Remote
+        );
+    }
+
+    #[test]
+    fn a_bad_record_name_is_never_edited() {
+        let bad = |_: &str| Some(r"..\Monitors".to_string());
+        assert_eq!(
+            classify_port_with("Receipt", "USB001", bad),
+            PortTarget::NotRongta("USB001".to_string())
+        );
+    }
+
+    #[test]
+    fn without_a_resolver_usb_ports_stay_read_only() {
+        assert_eq!(
+            classify_port("Receipt", "USB001"),
+            PortTarget::NotRongta("USB001".to_string())
+        );
     }
 }
 
@@ -93,9 +163,9 @@ pub fn classify_port(printer_name: &str, port_list: &str) -> PortTarget {
 
 /// Folder under `%ProgramFiles%` the installer puts the tools in. It is
 /// created with an administrators/SYSTEM-only DACL.
-pub const INSTALL_SUBDIR: &str = "Rongta";
+pub const INSTALL_SUBDIR: &str = "Wrongta";
 /// File name of the full configuration tool.
-pub const GUI_EXE: &str = "rongta-gui.exe";
+pub const GUI_EXE: &str = "wrongta-gui.exe";
 
 /// Directory and executable path of the full tool, given the Program Files
 /// folder returned by `SHGetKnownFolderPath(FOLDERID_ProgramFiles)`.
@@ -124,74 +194,39 @@ pub fn gui_location(program_files: &str) -> Option<(String, String)> {
     Some((dir, exe))
 }
 
-/// `LocalSystem`.
-const SID_SYSTEM: &str = "S-1-5-18";
-/// `BUILTIN\Administrators`.
-const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
-/// `NT SERVICE\TrustedInstaller`.
-const SID_TRUSTED_INSTALLER: &str =
-    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+// The trust rule is the one of `rongta-usb` (accounts, ACE types, fail
+// closed on unknown ACE types). Only the rights checked here are the
+// folder and file rights.
+pub use rongta_usb::trust::{
+    is_trusted_sid, ACE_ACCESS_ALLOWED, ACE_ACCESS_ALLOWED_CALLBACK,
+    ACE_ACCESS_ALLOWED_CALLBACK_OBJECT, ACE_ACCESS_ALLOWED_OBJECT, ACE_INHERIT_ONLY,
+};
 
-/// True for the accounts that may own or modify the tool's folder: SYSTEM,
-/// the Administrators group and TrustedInstaller.
-pub fn is_trusted_sid(sid: &str) -> bool {
-    [SID_SYSTEM, SID_ADMINISTRATORS, SID_TRUSTED_INSTALLER]
-        .iter()
-        .any(|trusted| trusted.eq_ignore_ascii_case(sid))
-}
+/// File and folder rights that let a holder replace or add files, or change
+/// the object's security (the shared `FILE_WRITE_RIGHTS`).
+pub const WRITE_RIGHTS: u32 = rongta_usb::trust::FILE_WRITE_RIGHTS;
 
-/// `ACCESS_ALLOWED_ACE_TYPE`.
-pub const ACE_ACCESS_ALLOWED: u8 = 0;
-/// `ACCESS_ALLOWED_OBJECT_ACE_TYPE`.
-pub const ACE_ACCESS_ALLOWED_OBJECT: u8 = 5;
-/// `ACCESS_ALLOWED_CALLBACK_ACE_TYPE`.
-pub const ACE_ACCESS_ALLOWED_CALLBACK: u8 = 9;
-/// `ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE`.
-pub const ACE_ACCESS_ALLOWED_CALLBACK_OBJECT: u8 = 11;
-/// `INHERIT_ONLY_ACE`: the ACE does not apply to the object itself.
-pub const ACE_INHERIT_ONLY: u8 = 0x08;
-
-/// Access rights that let a holder replace or add files, or change the
-/// object's security: `FILE_WRITE_DATA`/`FILE_ADD_FILE`,
-/// `FILE_APPEND_DATA`/`FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD`,
-/// `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE`, `GENERIC_ALL`.
-pub const WRITE_RIGHTS: u32 = 0x0000_0002
-    | 0x0000_0004
-    | 0x0000_0040
-    | 0x0001_0000
-    | 0x0004_0000
-    | 0x0008_0000
-    | 0x4000_0000
-    | 0x1000_0000;
-
-/// True when an ACE in a DACL lets someone other than a trusted account
-/// ([`is_trusted_sid`]) write to the object.
-///
-/// `sid` is the string SID of a plain allow ACE; `None` when it could not
-/// be read. Object and callback allow ACEs are treated as untrusted grants
-/// when they carry write rights, since their SID is not checked here.
-/// Deny ACEs and inherit-only ACEs never make an object less safe.
+/// True when an ACE in the DACL of the tool's folder or executable lets
+/// someone other than a trusted account ([`is_trusted_sid`]) write to it:
+/// the shared rule [`rongta_usb::trust::ace_grants_untrusted_write`] with
+/// [`WRITE_RIGHTS`]. Object, callback and unknown allow ACE types with
+/// write rights count as untrusted grants (fail closed).
 pub fn ace_grants_untrusted_write(
     ace_type: u8,
     ace_flags: u8,
     mask: u32,
     sid: Option<&str>,
 ) -> bool {
-    if ace_flags & ACE_INHERIT_ONLY != 0 || mask & WRITE_RIGHTS == 0 {
-        return false;
-    }
-    match ace_type {
-        ACE_ACCESS_ALLOWED => !sid.is_some_and(is_trusted_sid),
-        ACE_ACCESS_ALLOWED_OBJECT
-        | ACE_ACCESS_ALLOWED_CALLBACK
-        | ACE_ACCESS_ALLOWED_CALLBACK_OBJECT => true,
-        _ => false,
-    }
+    rongta_usb::trust::ace_grants_untrusted_write(ace_type, ace_flags, mask, sid, WRITE_RIGHTS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `NT SERVICE\TrustedInstaller`.
+    const SID_TRUSTED_INSTALLER: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     const PORT: &str = "RongtaUSB PORT:SN-12345678";
 
@@ -262,15 +297,15 @@ mod tests {
         assert_eq!(
             gui_location(r"C:\Program Files"),
             Some((
-                r"C:\Program Files\Rongta".to_string(),
-                r"C:\Program Files\Rongta\rongta-gui.exe".to_string()
+                r"C:\Program Files\Wrongta".to_string(),
+                r"C:\Program Files\Wrongta\wrongta-gui.exe".to_string()
             ))
         );
         assert_eq!(
             gui_location(r"D:\Programs\"),
             Some((
-                r"D:\Programs\Rongta".to_string(),
-                r"D:\Programs\Rongta\rongta-gui.exe".to_string()
+                r"D:\Programs\Wrongta".to_string(),
+                r"D:\Programs\Wrongta\wrongta-gui.exe".to_string()
             ))
         );
         for bad in [
@@ -377,5 +412,38 @@ mod tests {
         ));
         // Deny ACEs never weaken the check.
         assert!(!ace_grants_untrusted_write(1, 0, MODIFY, Some("S-1-1-0")));
+        // An allow ACE type this code does not know, with write rights:
+        // refused (fail closed, the shared rule).
+        for unknown in [0x16u8, 0x20, 0x7F, 0xFF] {
+            assert!(
+                ace_grants_untrusted_write(unknown, 0, MODIFY, None),
+                "type {unknown:#x}"
+            );
+        }
+        // Compound allow ACE (type 4) with write rights: refused.
+        assert!(ace_grants_untrusted_write(4, 0, MODIFY, None));
+    }
+
+    #[test]
+    fn the_rule_is_the_shared_rule() {
+        assert_eq!(WRITE_RIGHTS, rongta_usb::trust::FILE_WRITE_RIGHTS);
+        for ace_type in 0..=u8::MAX {
+            for flags in [0u8, ACE_INHERIT_ONLY, 0x03, 0x10] {
+                for mask in [0u32, 0x0012_00A9, 0x0013_01BF, 0x1000_0000, 0x4_0000] {
+                    for sid in [None, Some("S-1-5-18"), Some("S-1-1-0")] {
+                        assert_eq!(
+                            ace_grants_untrusted_write(ace_type, flags, mask, sid),
+                            rongta_usb::trust::ace_grants_untrusted_write(
+                                ace_type,
+                                flags,
+                                mask,
+                                sid,
+                                rongta_usb::trust::FILE_WRITE_RIGHTS
+                            )
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The installer must only install binaries that match the architecture of
 //! the running Windows: the spooler (`spoolsv.exe`) is always native, so a
-//! 32-bit `rongta_mon.dll` cannot be loaded by a 64-bit spooler, and a
+//! 32-bit driver DLL cannot be loaded by a 64-bit spooler, and a
 //! 32-bit installer running under WOW64 would copy files into `SysWOW64`
 //! (file-system redirection) and register drivers for the wrong
 //! environment. This module is platform independent so the checks can be
@@ -111,8 +111,7 @@ impl fmt::Display for Machine {
 pub fn mismatch_message(build: Machine, native: Machine) -> Option<String> {
     (build != native).then(|| {
         format!(
-            "this is the {build} build, but Windows is {native}: the print spooler cannot \
-             load {build} drivers or port monitors. Use the {} package instead",
+            "The {native} Windows print spooler cannot load {build} drivers. Use the {} package.",
             native.package_name()
         )
     })
