@@ -23,6 +23,8 @@ pub mod serials;
 #[cfg(windows)]
 pub mod install;
 #[cfg(windows)]
+mod interrupt;
+#[cfg(windows)]
 pub mod usb_opt_in;
 #[cfg(windows)]
 mod usb_ports;

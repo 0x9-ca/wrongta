@@ -774,6 +774,22 @@ pub(crate) fn install_payload(
     name: &str,
     machine: Machine,
 ) -> Result<FileUpdate, String> {
+    let payload = open_payload(source)?;
+    install_from(payload.file, &payload.path, dir, name, machine)
+}
+
+/// A payload file that passed [`check_trusted`] together with its folder.
+/// Both stay open, so the file read through `file` is the one checked.
+pub(crate) struct Payload {
+    pub(crate) file: fs::File,
+    pub(crate) path: PathBuf,
+    _folder: fs::File,
+}
+
+/// Open a payload file shipped with the release package and check it and its
+/// folder. Every use of a payload, including one that only reads it, must go
+/// through here.
+pub(crate) fn open_payload(source: &Path) -> Result<Payload, String> {
     let source = std::path::absolute(source)
         .map_err(|e| format!("cannot resolve {}: {e}", source.display()))?;
     let folder = source
@@ -783,9 +799,11 @@ pub(crate) fn install_payload(
     check_trusted(&folder_handle, folder)?;
     let file = open_source(&source)?;
     check_trusted(&file, &source)?;
-    let update = install_from(file, &source, dir, name, machine);
-    drop(folder_handle);
-    update
+    Ok(Payload {
+        file,
+        path: source,
+        _folder: folder_handle,
+    })
 }
 
 /// Install the open `file` (opened by [`open_source`] from `source`) as

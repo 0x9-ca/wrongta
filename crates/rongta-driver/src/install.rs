@@ -138,7 +138,7 @@ use crate::models::{
 use crate::queues::{check_queue_move, plan_usb_queue, unmatched_usb_queues, QueueInfo, QueuePlan};
 use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
-    check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload,
+    check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload, open_payload,
     open_dir_no_follow, path_wide, spooler_sids,
     program_files_dir, unique_suffix, FileUpdate,
 };
@@ -2113,10 +2113,11 @@ fn plan_drivers(
     let mut plugin = None;
     if options.include_ui_plugin {
         let read = (|| -> Result<DriverFile, String> {
-            let path = locate_payload(OEM_UI_DLL)?;
-            let file = open_existing(&path, FILE_GENERIC_READ)
-                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            let bytes = read_all(&file, &path)?;
+            // Windows loads this DLL into other programs, so it must pass the
+            // same owner and permission checks as the program files.
+            let payload = open_payload(&locate_payload(OEM_UI_DLL)?)?;
+            let path = &payload.path;
+            let bytes = read_all(&payload.file, path)?;
             check_pe_machine(&mut io::Cursor::new(&bytes), machine)
                 .map_err(|e| format!("{} cannot be installed: {e}", path.display()))?;
             DriverFile::new(OEM_UI_DLL, FileKind::Ours, bytes)
@@ -2776,6 +2777,7 @@ pub fn remove_queue(name: &str) -> Result<(), String> {
 /// Delete every Rongta queue. Every queue is attempted; when some fail, the
 /// error lists both the removed and the failed ones.
 pub fn remove_all_queues() -> Result<Vec<String>, String> {
+    let _uninterrupted = crate::interrupt::Guard::new();
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for queue in list_queues()? {
@@ -2811,6 +2813,9 @@ pub fn install_all(printers: &[UsbPrinter]) -> InstallReport {
 /// [`install_all`] with explicit driver-add options
 /// (`wrongta-tool install --ui-plugin` adds the UI plug-in to the driver).
 pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
+    // Ending the process here could skip the restore of shared driver files
+    // or leave the Print Spooler stopped.
+    let _uninterrupted = crate::interrupt::Guard::new();
     let mut report = InstallReport::default();
     if let Err(e) = check_architecture() {
         report.errors.push(e);

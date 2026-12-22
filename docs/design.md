@@ -469,7 +469,12 @@ ticked.
   registration. "Install driver + create queues" calls `install_all` with
   the printer list from the last Refresh. "List queues" lists Rongta queues and
   "Remove all Rongta queues" asks for confirmation. Installation and
-  removal require an elevated GUI.
+  removal require an elevated GUI. The window stays open until either has
+  finished, and `wrongta-tool` holds back Ctrl+C meanwhile, because the
+  installer may have to start the Print Spooler again. Windows gives a
+  closed console only a few seconds. End task, a crash or a shutdown can
+  still interrupt the work. Run `net start spooler` if printing has stopped
+  afterwards.
 * The Activity log records job outcomes. Queue saves report their result
   below the tab's buttons. Other failures appear in the error banner.
 * At start-up the GUI, like `wrongta-tool`, restricts run-time DLL loading

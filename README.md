@@ -189,6 +189,8 @@ spooler's driver directory. The default driver uses a generated
 Microsoft signatures on `UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL` and
 `STDNAMES.GPD`. The hidden option `wrongta-tool install --ui-plugin` also
 registers the OEM UI plug-in `wrongta_ui.dll` and its generated INI file.
+The installer checks the owner and write permissions of that DLL and its
+folder in the same way as for the program files.
 
 ### When unsigned binaries do matter
 
@@ -543,7 +545,10 @@ Printer Tool.
 elevated privileges. The property page's "Open full tool" button starts
 `wrongta-gui.exe`. Both launch only the installed copy in
 `%ProgramFiles%\Wrongta` after checking the ownership and write permissions
-of the folder and executable.
+of the folder and executable. For the administrator prompt, Wrongta passes
+Windows the machine-wide start command for programs, because each user can
+change their own. A GUI that already runs as administrator starts the
+checked file directly.
 
 Versions up to v0.3.0 kept machine-wide settings under the old port
 monitor's registry key, which the installer leaves in place (see
