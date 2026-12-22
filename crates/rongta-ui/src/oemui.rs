@@ -24,41 +24,24 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::io;
 use std::ptr::{addr_of, null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::core::{GUID, PWSTR};
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HMODULE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+    GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HMODULE,
+    HWND, LPARAM, WPARAM,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, GetPrinterW, OpenPrinterW, PRINTER_HANDLE, PRINTER_INFO_2W,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 use windows_sys::Win32::UI::Controls::{PROPSHEETPAGEW, PSP_DLGINDIRECT, PSP_USETITLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetDlgItemTextW, GetPropW, MessageBoxW, RemovePropW, SendDlgItemMessageW,
     SetDlgItemTextW, SetPropW, BN_CLICKED, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
@@ -1177,279 +1160,10 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
 // Launching the full tool
 // ---------------------------------------------------------------------------
 
-/// Owned kernel handle.
-struct Handle(HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned and valid.
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// Memory returned by an API that must be released with `LocalFree`.
-struct LocalMem(*mut c_void);
-
-impl Drop for LocalMem {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: allocated by the API with LocalAlloc.
-            unsafe { LocalFree(self.0) };
-        }
-    }
-}
-
-/// `%ProgramFiles%` from the known-folder API (never from the environment,
-/// which the user controls).
-fn program_files() -> io::Result<String> {
-    let mut path: PWSTR = null_mut();
-    // SAFETY: valid GUID and out pointer; the result is freed below.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_ProgramFiles,
-            KF_FLAG_DEFAULT as u32,
-            null_mut(),
-            &mut path,
-        )
-    };
-    // SAFETY: path is a NUL-terminated string when hr is S_OK.
-    let text = (hr == S_OK).then(|| unsafe { ptr_to_string(path) });
-    // SAFETY: CoTaskMemFree accepts null and must be called in every case.
-    unsafe { CoTaskMemFree(path as *const c_void) };
-    text.ok_or_else(|| io::Error::other(format!("Program Files folder not available (0x{hr:08X})")))
-}
-
-/// Open a file or directory for inspection without following reparse
-/// points, and pin it until the handle is closed.
-///
-/// NT enforces share modes only against handles that hold data access
-/// (read, write, execute or delete), so both handles request data access:
-///
-/// * the executable is opened with `FILE_READ_DATA | FILE_EXECUTE` and
-///   shared for reading only, so nobody can open it for writing or for
-///   `DELETE` (which a rename or delete needs) while it is open, and the
-///   open itself fails if someone already holds such a handle.
-///   `CreateProcessW`'s own open (execute, sharing read and delete) is
-///   compatible with it;
-/// * the folder is opened with `FILE_LIST_DIRECTORY` and shared for reading
-///   and writing but not deleting, so it cannot be renamed or deleted while
-///   other files in it stay usable.
-fn open_for_check(path: &str, directory: bool) -> io::Result<Handle> {
-    let name = wide(path);
-    let (access, share, flags) = if directory {
-        (
-            FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    } else {
-        (
-            FILE_READ_DATA | FILE_EXECUTE | READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    // SAFETY: NUL-terminated path; the handle is owned by the returned value.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            access,
-            share,
-            null(),
-            OPEN_EXISTING,
-            flags,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(Handle(handle))
-    }
-}
-
-/// SID as an `S-1-...` string.
-///
-/// # Safety
-/// `sid` must point to a valid SID.
-unsafe fn sid_string(sid: PSID) -> Option<String> {
-    let mut text: PWSTR = null_mut();
-    // SAFETY: valid SID; the string is freed with LocalFree.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return None;
-    }
-    let _free = LocalMem(text.cast());
-    // SAFETY: NUL-terminated string from ConvertSidToStringSidW.
-    Some(unsafe { ptr_to_string(text) })
-}
-
-/// Check that a handle's object is not a reparse point, has the expected
-/// type, is owned by SYSTEM/Administrators/TrustedInstaller and that its
-/// DACL lets nobody else write to it.
-fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), String> {
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid handle and out pointer.
-    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-        return Err(format!("{path}: {}", io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("{path} is a link or junction."));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
-        return Err(format!("{path} has the wrong type."));
-    }
-
-    let mut owner: PSID = null_mut();
-    let mut dacl: *mut ACL = null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: valid handle; the descriptor is freed by LocalMem and owner
-    // and dacl point into it.
-    let rc = unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    let _free = LocalMem(descriptor);
-    if rc != 0 {
-        return Err(format!(
-            "{path}: {}",
-            io::Error::from_raw_os_error(rc as i32)
-        ));
-    }
-    // SAFETY: owner points into the descriptor.
-    let owner_sid = (!owner.is_null())
-        .then(|| unsafe { sid_string(owner) })
-        .flatten();
-    if !owner_sid.as_deref().is_some_and(policy::is_trusted_sid) {
-        return Err(format!(
-            "{path} is owned by {}, not by the administrators.",
-            owner_sid.as_deref().unwrap_or("an unknown account")
-        ));
-    }
-    if dacl.is_null() {
-        return Err(format!("{path} has no access control list."));
-    }
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut sizes: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid ACL and correctly sized out buffer.
-    if unsafe {
-        GetAclInformation(
-            dacl,
-            (&mut sizes as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    } == 0
-    {
-        return Err(format!("{path}: {}", io::Error::last_os_error()));
-    }
-    for index in 0..sizes.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: index < AceCount; ace points into the ACL.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(format!("{path}: unreadable access control entry."));
-        }
-        // SAFETY: every ACE starts with ACE_HEADER followed by the access
-        // mask; a plain allow ACE has its SID right after the mask.
-        let (header, mask) = unsafe {
-            let header = (ace as *const ACE_HEADER).read_unaligned();
-            let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
-            (header, mask)
-        };
-        // The SID is read only when the whole SID lies inside the ACE (the
-        // shared rule's size check). The SubAuthorityCount byte at offset 9
-        // is read only when the ACE has at least 16 bytes.
-        let sid = if header.AceType == policy::ACE_ACCESS_ALLOWED
-            && header.AceSize >= 16
-            // SAFETY: AceSize >= 16 was checked first, so offset 9 is inside the ACE.
-            && rongta_usb::trust::allow_ace_sid_fits(header.AceSize, unsafe {
-                *ace.cast::<u8>().add(9)
-            }) {
-            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8), and the
-            // whole SID lies inside the ACE (checked above).
-            unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
-        } else {
-            None
-        };
-        if policy::ace_grants_untrusted_write(header.AceType, header.AceFlags, mask, sid.as_deref())
-        {
-            return Err(format!(
-                "{path} can be modified by {}.",
-                sid.as_deref().unwrap_or("other accounts")
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Start `wrongta-gui.exe` from `%ProgramFiles%\Wrongta`, after checking that
-/// the folder and the executable are real files (no links), owned by and
-/// writable only by administrators/SYSTEM. The folder and the executable
-/// stay open (see [`open_for_check`]) until the process has been created,
-/// so between the check and the launch the executable cannot be written,
-/// renamed or deleted and the folder cannot be renamed or deleted. The
-/// folder handle shares writing: changes inside the folder are excluded
-/// only by the verified DACL, not by the open handle.
-fn launch_gui() -> Result<(), String> {
-    let base = program_files().map_err(|e| e.to_string())?;
-    let (dir, exe) = policy::gui_location(&base)
-        .ok_or_else(|| format!("Unexpected Program Files folder {base:?}."))?;
-    let dir_handle = open_for_check(&dir, true)
-        .map_err(|e| format!("The Wrongta tool is not installed in {dir} ({e})."))?;
-    check_object(&dir_handle, &dir, true)?;
-    let exe_handle =
-        open_for_check(&exe, false).map_err(|e| format!("{exe} could not be opened ({e})."))?;
-    check_object(&exe_handle, &exe, false)?;
-
-    let application = wide(&exe);
-    let mut command_line = wide(&format!("\"{exe}\""));
-    let directory = wide(&dir);
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: absolute application path (no search), mutable command line
-    // buffer, NUL-terminated directory, valid in/out structures.
-    let ok = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            command_line.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            0,
-            null(),
-            directory.as_ptr(),
-            &startup,
-            &mut process,
-        )
-    };
-    if ok == 0 {
-        return Err(format!(
-            "{exe} could not be started ({}).",
-            io::Error::last_os_error()
-        ));
-    }
-    drop(Handle(process.hThread));
-    drop(Handle(process.hProcess));
-    drop(exe_handle);
-    drop(dir_handle);
-    Ok(())
-}
-
 /// # Safety
 /// `hwnd` must be the page dialog.
 unsafe fn open_gui(hwnd: HWND) {
-    if let Err(error) = launch_gui() {
+    if let Err(error) = rongta_app::installed::launch_gui() {
         // SAFETY: our own dialog.
         unsafe {
             message(

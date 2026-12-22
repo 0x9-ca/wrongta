@@ -1684,6 +1684,30 @@ mod tests {
     }
 
     #[test]
+    fn queue_settings_parses_queue_names_after_separator() {
+        for name in ["--all-users", "Kitchen Receipt Printer"] {
+            let cli = Cli::try_parse_from([
+                "wrongta-tool",
+                "queue-settings",
+                "--set",
+                "buzzer=V1",
+                "--set",
+                "cut_mode=NoCut",
+                "--all-users",
+                "--",
+                name,
+            ])
+            .unwrap();
+            let Command::QueueSettings { queue, set, all_users } = cli.command else {
+                panic!("expected queue-settings");
+            };
+            assert_eq!(queue, name);
+            assert_eq!(set, ["buzzer=V1", "cut_mode=NoCut"]);
+            assert!(all_users);
+        }
+    }
+
+    #[test]
     fn queue_listing_names_its_scope() {
         use rongta_app::queue::Scope;
         assert_eq!(queue_source(Scope::CurrentUser, 9), "your own settings");

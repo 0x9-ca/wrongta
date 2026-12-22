@@ -2,11 +2,8 @@
 //!
 //! The GUI uses this to change the queue settings for every user through
 //! `wrongta-tool queue-settings ... --all-users`, which needs the Manage
-//! Printers right. Only a program file next to the running program is
-//! started, with arguments quoted by the rules `CommandLineToArgvW` and the
-//! Rust runtime read them back with.
+//! Printers right. The installation must pass the same checks as the GUI.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Longest wait for the elevated program once it started.
@@ -53,29 +50,12 @@ pub fn command_line(args: &[&str]) -> Result<String, String> {
         .join(" "))
 }
 
-/// `name` in the folder of the running program, if that file exists. Never
-/// a name with a folder part.
-pub fn sibling_program(name: &str) -> Result<PathBuf, String> {
-    if name.is_empty()
-        || name.contains(['\\', '/', ':'])
-        || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name)
-    {
-        return Err(format!("{name} is not a bare file name"));
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
-    let path = exe.with_file_name(name);
-    if !path.is_file() {
-        return Err(format!("{} not found", path.display()));
-    }
-    Ok(path)
-}
-
 #[cfg(windows)]
 pub use win::run_elevated;
 
 /// Elevation needs Windows.
 #[cfg(not(windows))]
-pub fn run_elevated(_program: &Path, _args: &[&str]) -> Result<u32, String> {
+pub fn run_elevated(_args: &[&str]) -> Result<(u32, String), String> {
     Err("running as administrator is only possible on Windows".into())
 }
 
@@ -173,9 +153,10 @@ mod win {
         .ok_or_else(|| "shell32 or kernel32 is not available".to_string())
     }
 
-    /// Start `program` with `args` as administrator (UAC prompt), hidden,
-    /// wait for it and return its exit code.
-    pub fn run_elevated(program: &Path, args: &[&str]) -> Result<u32, String> {
+    /// Run the installed tool as administrator and return its exit code and verified path.
+    pub fn run_elevated(args: &[&str]) -> Result<(u32, String), String> {
+        let installed = crate::installed::checked_tool()?;
+        let program = Path::new(&installed.exe);
         let api = api()?;
         if !program.is_absolute() {
             return Err("the program path must be absolute".into());
@@ -186,6 +167,7 @@ mod win {
         }
         let params: Vec<u16> = command_line(args)?.encode_utf16().chain(Some(0)).collect();
         let verb: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+        let directory: Vec<u16> = installed.dir.encode_utf16().chain(Some(0)).collect();
         let mut info = ShellExecuteInfo {
             cb_size: std::mem::size_of::<ShellExecuteInfo>() as u32,
             mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -193,7 +175,7 @@ mod win {
             verb: verb.as_ptr(),
             file: file.as_ptr(),
             parameters: params.as_ptr(),
-            directory: std::ptr::null(),
+            directory: directory.as_ptr(),
             show: SW_HIDE,
             inst_app: null_mut(),
             id_list: null_mut(),
@@ -230,7 +212,7 @@ mod win {
         if got == 0 {
             return Err("cannot read the exit code".into());
         }
-        Ok(code)
+        Ok((code, installed.exe))
     }
 }
 
@@ -316,13 +298,9 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_and_paths_are_refused() {
+    fn control_characters_are_refused() {
         assert!(quote_arg("a\0b").is_err());
         assert!(quote_arg("a\nb").is_err());
         assert!(quote_arg("a\rb").is_err());
-        assert!(sibling_program("..\\x.exe").is_err());
-        assert!(sibling_program("sub/x.exe").is_err());
-        assert!(sibling_program("").is_err());
-        assert!(sibling_program("no-such-program-here.exe").is_err());
     }
 }

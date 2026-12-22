@@ -18,6 +18,8 @@ use rongta_settings::{def, PrinterSettings, Section, SettingValue};
 use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
 pub mod elevate;
+#[cfg(any(windows, test))]
+pub mod installed;
 pub mod printer_props;
 pub mod queue;
 pub mod spooler;

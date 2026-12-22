@@ -811,30 +811,59 @@ fn write_queue_for_me(queue: &str, edits: &[(&'static str, String)]) -> Result<(
     rongta_app::queue::write(queue, rongta_app::queue::Scope::CurrentUser, &wanted).map(|_| ())
 }
 
-/// Write `edits` for every user: `wrongta-tool queue-settings QUEUE --set
-/// ... --all-users`, started as administrator from this program's folder.
-fn write_queue_for_everyone(queue: &str, edits: &[(&'static str, String)]) -> Result<(), String> {
-    let tool = rongta_app::elevate::sibling_program("wrongta-tool.exe")?;
-    let sets: Vec<String> = edits.iter().map(|(i, o)| format!("{i}={o}")).collect();
-    let mut args: Vec<&str> = vec!["queue-settings", queue];
-    for set in &sets {
-        args.push("--set");
-        args.push(set);
+fn queue_tool_args(queue: &str, edits: &[(&'static str, String)]) -> Vec<String> {
+    let mut args = vec!["queue-settings".to_owned()];
+    for (id, option) in edits {
+        args.push("--set".to_owned());
+        args.push(format!("{id}={option}"));
     }
-    args.push("--all-users");
-    match rongta_app::elevate::run_elevated(&tool, &args)? {
-        0 => Ok(()),
-        code => {
-            // The elevated run has no window: give the exact command so the
-            // reason can be read in an administrator PowerShell window.
-            let line = rongta_app::elevate::command_line(&args).unwrap_or_default();
-            Err(format!(
-                "wrongta-tool ended with code {code}. To see the reason, run in an administrator \
-                 PowerShell window: & '{}' {line}",
-                tool.display()
-            ))
+    // The separator keeps a leading hyphen in the queue name literal.
+    args.extend(["--all-users".to_owned(), "--".to_owned(), queue.to_owned()]);
+    args
+}
+
+/// Save queue changes for every user through the installed command line tool.
+fn write_queue_for_everyone(queue: &str, edits: &[(&'static str, String)]) -> Result<(), String> {
+    let args = queue_tool_args(queue, edits);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match rongta_app::elevate::run_elevated(&args)? {
+        (0, _) => Ok(()),
+        (code, exe) => Err(queue_tool_error(code, &exe, &args)),
+    }
+}
+
+fn queue_tool_error(code: u32, exe: &str, args: &[&str]) -> String {
+    fn literal(value: &str) -> String {
+        // PowerShell treats some typographic quotes as delimiters, so insert them by code point.
+        let mut quoted = String::from("'");
+        let mut expression = false;
+        for ch in value.chars() {
+            match ch {
+                '\'' => quoted.push_str("''"),
+                '\u{2018}'..='\u{201b}' => {
+                    quoted.push_str(&format!("' + [char]{} + '", ch as u32));
+                    expression = true;
+                }
+                _ => quoted.push(ch),
+            }
+        }
+        quoted.push('\'');
+        if expression {
+            format!("({quoted})")
+        } else {
+            quoted
         }
     }
+
+    let mut command = format!("& {}", literal(exe));
+    for arg in args {
+        command.push(' ');
+        command.push_str(&literal(arg));
+    }
+    format!(
+        "The queue settings tool exited with code {code}. To see the reason, run this command \
+         in PowerShell as administrator.\n\n{command}"
+    )
 }
 
 /// Open the Windows printer properties of `queue` (printui.dll).
@@ -4136,6 +4165,28 @@ mod tests {
     use super::*;
     use rongta_escpos::is_status_byte;
     use rongta_settings::{PrinterSettings, SETTING_DEFS};
+
+    #[test]
+    fn queue_tool_treats_an_option_as_a_literal_queue_name() {
+        let args = queue_tool_args("--all-users", &[("x", "1".into()), ("y", "2".into())]);
+        assert_eq!(
+            args,
+            ["queue-settings", "--set", "x=1", "--set", "y=2", "--all-users", "--", "--all-users"]
+        );
+    }
+
+    #[test]
+    fn queue_tool_error_shows_the_verified_command() {
+        let args = queue_tool_args("a'b & $(x)\u{2019}", &[("x", "1".into()), ("y", "2".into())]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            queue_tool_error(5, r"Z:\Test Files\Wrongta\wrongta-tool.exe", &args),
+            "The queue settings tool exited with code 5. To see the reason, run this command \
+             in PowerShell as administrator.\n\n\
+             & 'Z:\\Test Files\\Wrongta\\wrongta-tool.exe' 'queue-settings' '--set' 'x=1' '--set' 'y=2' \
+             '--all-users' '--' ('a''b & $(x)' + [char]8217 + '')"
+        );
+    }
 
     /// Headless demo GUI with its settings in a private folder.
     fn demo_gui(tag: &str) -> RongtaGui {
