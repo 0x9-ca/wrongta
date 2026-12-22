@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, RichText};
+use rongta_app::user_files::{self, WriteMode};
 use rongta_app::{
     default_settings_dir, App, Backend, Connection, LogEntry, LogKind, TestPage, UsbBackend,
 };
@@ -279,13 +280,20 @@ fn load_text_size(dir: &std::path::Path) -> Result<Option<u32>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Remember the text size: written to a temporary file, then renamed over
-/// TEXT_SIZE_FILE.
+/// Save the text size in the settings folder.
 fn save_text_size(dir: &std::path::Path, percent: u32) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{TEXT_SIZE_FILE}.tmp"));
-    std::fs::write(&tmp, format!("{percent}\n"))?;
-    std::fs::rename(&tmp, dir.join(TEXT_SIZE_FILE))
+    let text = format!("{percent}\n");
+    user_files::write(
+        dir,
+        &dir.join(TEXT_SIZE_FILE),
+        &text,
+        WriteMode::Replace {
+            temporary: &tmp,
+            remove_on_failure: false,
+        },
+    )
+    .map_err(|e| e.source)
 }
 
 fn clamp_text_size(percent: u32) -> u32 {

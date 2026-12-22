@@ -367,6 +367,25 @@ Rules:
   `&` replaced by `_` for `ID-` tokens containing only `[A-Za-z0-9-.&]`.
   For a connected printer it also checks the legacy file for its USB
   instance, even when its current name uses `SN-`.
+* When Wrongta runs as administrator and other programs of the same
+  user do not (a split token), it uses the user's ordinary rights to
+  create `%APPDATA%\Wrongta` and to write directly to settings files there.
+  Otherwise, any program running as that user could redirect the folder
+  and cause Wrongta to overwrite a file only administrators may change.
+  Wrongta uses a copy of the process token with the Administrators group
+  disabled, all privileges except `SeChangeNotifyPrivilege` disabled and
+  the integrity level set to medium.
+  If it cannot prepare or use that token, it reports an error and writes
+  no settings file.
+  With these rights, Wrongta refuses settings files that are links and
+  saves only to a local disk because a share on the same PC would
+  restore administrator rights for the write. Wrongta reports an error
+  for every network folder, including user profiles stored on a company
+  server, so start Wrongta normally to save settings there.
+  Wrongta reads settings with the process's rights. With UAC off or
+  without elevation, Wrongta writes profiles with the process's rights.
+  The restriction never applies to reports, machine-wide settings or
+  exports to paths the user enters.
 * The GUI and CLI use INI profiles for application settings. They no
   longer synchronise with the old registry store or use `.lastsync`
   snapshots. Windows keeps nine document settings in the queue's print

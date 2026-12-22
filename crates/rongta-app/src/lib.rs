@@ -23,6 +23,7 @@ pub mod installed;
 pub mod printer_props;
 pub mod queue;
 pub mod spooler;
+pub mod user_files;
 
 /// A printer connection as seen by the application.
 ///
@@ -571,11 +572,8 @@ impl App {
     }
 
     pub fn save_default_settings(&mut self) -> Result<(), String> {
-        std::fs::create_dir_all(&self.settings_dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.settings_dir.display()))?;
         let path = self.default_profile_path();
-        std::fs::write(&path, self.settings.to_ini())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
         self.log.push(LogEntry::success(format!(
             "Saved default profile to {}",
             path.display()
@@ -586,11 +584,8 @@ impl App {
     /// Persist the current settings for the selected printer.
     pub fn save_settings(&mut self) -> Result<(), String> {
         let port = self.require_printer()?.port_name.clone();
-        std::fs::create_dir_all(&self.settings_dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.settings_dir.display()))?;
         let path = self.settings_path(&port);
-        std::fs::write(&path, self.settings.to_ini())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
         self.dirty = false;
         self.log.push(LogEntry::success(format!(
             "Saved settings to {}",
@@ -1076,8 +1071,8 @@ pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSet
 /// Refused, with nothing written: an invalid port name or value, a secret
 /// setting (never stored from outside the app), a setting kept in the
 /// Windows queue or an action, and a profile that could not be read whole
-/// (rewriting it would drop the values that were not loaded). The file is
-/// written to a temporary name first and then renamed over the old one.
+/// (rewriting it would drop the values that were not loaded). Ordinary saves
+/// rename a temporary file over the old one. Reduced rights require a direct write.
 /// Returns the path written.
 pub fn save_port_setting(
     settings_dir: &Path,
@@ -1115,16 +1110,21 @@ pub fn save_port_setting(
         ));
     }
     settings.set(id, value)?;
-    std::fs::create_dir_all(settings_dir)
-        .map_err(|e| format!("cannot create {}: {e}", settings_dir.display()))?;
     let path = settings_dir.join(settings_file_name(port));
-    let tmp = settings_dir.join(format!("{}.tmp-{}", settings_file_name(port), std::process::id()));
-    std::fs::write(&tmp, settings.to_ini())
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", path.display()));
-    }
+    let tmp = settings_dir.join(format!(
+        "{}.tmp-{}",
+        settings_file_name(port),
+        std::process::id()
+    ));
+    user_files::write(
+        settings_dir,
+        &path,
+        &settings.to_ini(),
+        user_files::WriteMode::Replace {
+            temporary: &tmp,
+            remove_on_failure: true,
+        },
+    )?;
     Ok(path)
 }
 
@@ -1161,10 +1161,12 @@ pub fn save_registry_snapshot(
         .filter(|(id, value)| !id.contains(['=', '\n', '\r']) && !value.contains(['\n', '\r']))
         .map(|(id, value)| format!("{id}={value}\n"))
         .collect();
-    std::fs::create_dir_all(settings_dir)
-        .map_err(|e| format!("cannot create {}: {e}", settings_dir.display()))?;
     let path = registry_snapshot_path(settings_dir, port);
-    std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    write_settings_file(settings_dir, &path, text)
+}
+
+fn write_settings_file(dir: &Path, path: &Path, text: String) -> Result<(), String> {
+    user_files::write(dir, path, &text, user_files::WriteMode::Direct).map_err(String::from)
 }
 
 /// [`registry_overrides`] for `port` with the snapshot saved in

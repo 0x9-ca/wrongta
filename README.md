@@ -530,6 +530,24 @@ Wrongta uses per-user profiles and Windows queue settings.
    job starts with the queue's mode settings, which replace temporary
    settings sent directly to the printer. The INI files omit queue settings.
 
+When Wrongta runs as administrator and other programs of the same user
+do not, it uses the user's ordinary rights to create `%APPDATA%\Wrongta`
+and to write directly to settings files there. Otherwise, any program
+running as that user could redirect the folder and use Wrongta's
+elevated rights to overwrite a file only administrators may change. If
+Wrongta cannot prepare or use ordinary rights, it reports an error and
+writes no settings file.
+With these rights, Wrongta refuses settings files that are links and
+saves only to a local disk because a share on the same PC would restore
+administrator rights for the write. Wrongta reports an error for every
+network folder, including user profiles stored on a company server, so
+start Wrongta normally to save settings there.
+
+Wrongta reads settings with its own rights. With UAC off or without
+elevation, Wrongta writes settings with its own rights. Regardless of
+elevation, Wrongta uses its own rights to write reports, machine-wide
+settings and exports to paths you enter.
+
 Use **Settings > Windows queue settings** or `wrongta-tool queue-settings
 <queue>` to inspect a queue. "Save for me" changes your preferences.
 "Save for every user (administrator)" changes the defaults for everyone.
