@@ -57,9 +57,31 @@ pub fn wide_eq(units: &[u16], s: &str) -> bool {
     units.iter().copied().eq(s.encode_utf16())
 }
 
+/// The USB monitor defaults to USB only when the base name is missing.
+#[cfg(any(windows, test))]
+pub(crate) fn is_usb_base_name(value: Option<&[u16]>) -> bool {
+    value.is_none_or(|units| {
+        wide_eq(
+            units.strip_suffix(&[0]).unwrap_or(units),
+            rongta_usb::USB_PORT_BASE,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_base_name_accepts_the_default_and_one_optional_terminator() {
+        assert!(is_usb_base_name(None));
+        assert!(is_usb_base_name(Some(&to_wide("USB"))));
+        let bare: Vec<u16> = "USB".encode_utf16().collect();
+        assert!(is_usb_base_name(Some(&bare)));
+        for invalid in ["", "usb", "DOT", "USBX", "USB\0X", "USB\0"] {
+            assert!(!is_usb_base_name(Some(&to_wide(invalid))));
+        }
+    }
 
     fn bytes_of(units: &[u16]) -> Vec<u8> {
         units.iter().flat_map(|u| u.to_ne_bytes()).collect()

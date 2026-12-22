@@ -15,6 +15,7 @@ pub mod driver_files;
 pub mod gpd;
 pub mod models;
 pub mod queues;
+pub mod spooler;
 pub mod wide;
 
 pub mod serials;
@@ -23,6 +24,8 @@ pub mod serials;
 pub mod install;
 #[cfg(windows)]
 pub mod usb_opt_in;
+#[cfg(windows)]
+mod usb_ports;
 #[cfg(windows)]
 pub mod usbflags;
 #[cfg(windows)]

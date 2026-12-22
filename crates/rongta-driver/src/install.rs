@@ -76,14 +76,15 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_PRINT_MONITOR_IN_USE, ERROR_UNKNOWN_PORT,
+    ERROR_PRINT_MONITOR_IN_USE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT,
     ERROR_UNKNOWN_PRINT_MONITOR, HANDLE,
 };
 use windows_sys::Win32::Graphics::Printing::{
     AddPrinterDriverW, AddPrinterW, ClosePrinter, DeleteMonitorW,
     DeletePrinter, DeletePrinterDriverExW, EnumMonitorsW, EnumPortsW, EnumPrinterDriversW, EnumPrintersW,
     GetPrinterDriverDirectoryW, GetPrinterW, OpenPrinterW, SetPrinterW,
-    DPD_DELETE_SPECIFIC_VERSION, DPD_DELETE_UNUSED_FILES, DRIVER_INFO_3W, MONITOR_INFO_2W, PORT_INFO_1W, PRINTER_ALL_ACCESS, PRINTER_DEFAULTSW,
+    DPD_DELETE_SPECIFIC_VERSION, DPD_DELETE_UNUSED_FILES, DRIVER_INFO_3W, MONITOR_INFO_2W, PORT_INFO_1W,
+    PRINTER_ALL_ACCESS, PRINTER_DEFAULTSW,
     PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W, PRINTER_INFO_5W,
 };
 use windows_sys::Win32::Security::Cryptography::Catalog::{
@@ -134,7 +135,8 @@ use crate::gpd::{generate_gpd, generate_ini, GpdConfig, OEM_UI_DLL};
 use crate::models::{
     model_for_printer, queue_name, unique_queue_name, DriverVariant, DRIVER_VARIANTS,
 };
-use crate::queues::{plan_usb_queue, QueueInfo, QueuePlan};
+use crate::queues::{check_queue_move, plan_usb_queue, unmatched_usb_queues, QueueInfo, QueuePlan};
+use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
     check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload,
     open_dir_no_follow, path_wide, spooler_sids,
@@ -297,7 +299,11 @@ impl EnumBuffer {
     fn fill(mut call: impl FnMut(*mut u8, u32, &mut u32, &mut u32) -> i32) -> io::Result<Self> {
         let mut size = 0u32;
         for _ in 0..8 {
-            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            let words = (size as usize).div_ceil(8);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(words)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            buf.resize(words, 0u64);
             let ptr = if size == 0 {
                 null_mut()
             } else {
@@ -305,11 +311,13 @@ impl EnumBuffer {
             };
             let (mut needed, mut returned) = (0u32, 0u32);
             if call(ptr, size, &mut needed, &mut returned) != 0 {
-                let count = if size == 0 { 0 } else { returned as usize };
+                // The spooler packs strings at the end of the supplied buffer,
+                // so they can lie beyond `needed` when the list shrinks.
+                // A size query holds no entries even if the caller sets `returned`.
                 return Ok(EnumBuffer {
                     buf,
                     len: size as usize,
-                    count,
+                    count: if size == 0 { 0 } else { returned as usize },
                 });
             }
             let code = last_error();
@@ -1589,20 +1597,48 @@ impl Drop for ServiceHandle {
     }
 }
 
-fn wait_for_service(service: &ServiceHandle, state: u32) -> Result<(), String> {
-    for _ in 0..120 {
-        // SAFETY: plain-data struct for which all-zero is valid.
+impl Service for ServiceHandle {
+    fn stop(&mut self) -> Result<(), String> {
+        // SAFETY: SERVICE_STATUS accepts zero initialization.
         let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-        // SAFETY: valid service handle and out pointer.
-        if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
-            return Err(error_text("QueryServiceStatus(Spooler)", last_error()));
+        // SAFETY: The service handle is open and the status buffer is writable.
+        if unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            let code = last_error();
+            if !matches!(code, ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_REQUEST_TIMEOUT) {
+                return Err(format!("{}.", error_text("Stopping the Print Spooler", code)));
+            }
         }
-        if status.dwCurrentState == state {
-            return Ok(());
+        Ok(())
+    }
+
+    fn status(&mut self) -> Result<State, String> {
+        // SAFETY: SERVICE_STATUS accepts zero initialization.
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: The service handle is open and the status buffer is writable.
+        if unsafe { QueryServiceStatus(self.0, &mut status) } == 0 {
+            return Err(format!("{}.", error_text("QueryServiceStatus(Spooler)", last_error())));
         }
+        Ok(match status.dwCurrentState {
+            SERVICE_STOPPED => State::Stopped,
+            SERVICE_RUNNING => State::Running,
+            _ => State::Pending,
+        })
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        // SAFETY: The service handle is open and no arguments are supplied.
+        if unsafe { StartServiceW(self.0, 0, null()) } == 0 {
+            let code = last_error();
+            if code != windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING {
+                return Err(format!("{}.", error_text("Restarting the Print Spooler", code)));
+            }
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    Err("the Print Spooler service did not reach the expected state within 60 s".into())
 }
 
 /// Stop the Print Spooler, run `work`, start the spooler again.
@@ -1621,32 +1657,7 @@ fn with_spooler_stopped<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     if service.is_null() {
         return Err(error_text("OpenService(Spooler)", last_error()));
     }
-    let service = ServiceHandle(service);
-    // SAFETY: plain-data struct for which all-zero is valid.
-    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    // SAFETY: valid service handle and out pointer.
-    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
-        let code = last_error();
-        // ERROR_SERVICE_NOT_ACTIVE: already stopped.
-        if code != 1062 {
-            return Err(error_text("stopping the Print Spooler", code));
-        }
-    }
-    wait_for_service(&service, SERVICE_STOPPED)?;
-    let result = work();
-    // SAFETY: valid service handle, no arguments.
-    if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
-        let code = last_error();
-        // ERROR_SERVICE_ALREADY_RUNNING
-        if code != 1056 {
-            return Err(format!(
-                "{}; start it with `net start spooler`",
-                error_text("starting the Print Spooler again", code)
-            ));
-        }
-    }
-    wait_for_service(&service, SERVICE_RUNNING)?;
-    Ok(result)
+    spooler::with_stopped(&mut ServiceHandle(service), work)
 }
 
 /// Restore `names` in the version-3 folder from `saved`. Files in use
@@ -2186,8 +2197,10 @@ fn plan_drivers(
             lines.push(CheckLine::fail(
                 variant.name,
                 &format!(
-                    "{} Remove the driver in Print Management or run `printui /s /t2`. \
-                     Windows may require you to remove the queues that use it first.",
+                    "{} Windows requires removal of all queues that use this driver before the driver \
+                     can be removed. Note their names, sharing options and settings before removing \
+                     the queues. Then remove the driver in Print Management or run `printui /s /t2`. \
+                     The next installation creates new queues for connected printers.",
                     problems.join(" ")
                 ),
             ));
@@ -2436,16 +2449,12 @@ pub struct QueueResult {
 
 /// Make sure a Windows print queue prints to the printer's USB port.
 ///
-/// Idempotent: when a queue with one of our drivers already prints to the
-/// port, it is kept and no second queue is created. A queue that prints to
-/// the port an earlier version gave this printer is moved to the USB port.
+/// Keep an existing Rongta queue on this port to avoid creating a duplicate.
+/// Installation leaves the ports of all existing queues unchanged.
 ///
 /// Windows' USB port monitor supplies the port. The app stores settings in
 /// the user's INI files. [`install_all_with`] handles any leftover registry
 /// entries from earlier versions before it calls this function.
-///
-/// If the spooler cannot use the Windows USB port yet, the queue stays
-/// on its previous port until a later installation can move it.
 pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     check_architecture()?;
     // `port` is the printer's name in this project (the `--port` selector).
@@ -2468,55 +2477,12 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     let mut result = QueueResult::default();
     let existing = enum_local_printers()?;
     let infos: Vec<QueueInfo> = existing.iter().map(LocalPrinter::info).collect();
-    let mut plan = plan_usb_queue(&infos, printer, usb_port);
-    if matches!(plan, QueuePlan::Migrate { .. }) {
-        let usable = spooler_lists_port(usb_port).unwrap_or_else(|e| {
-            result
-                .warnings
-                .push(format!("cannot list the spooler's ports: {e}"));
-            false
-        });
-        plan = plan.migrate_when(usable);
-    }
-    match plan {
-        QueuePlan::Keep { queue } => {
-            result
-                .warnings
-                .push(format!("queue {queue} already prints to {usb_port}; kept it"));
-            result.name = queue;
-            return Ok(result);
-        }
-        QueuePlan::Migrate {
-            queue,
-            old_port,
-            ports,
-        } => {
-            match set_queue_ports(&queue, &ports) {
-                Ok(()) => {}
-                Err(SetPortsError::UnknownPort) => {
-                    // The spooler stopped listing the port since we looked.
-                    result
-                        .warnings
-                        .push(migrate_later_message(&queue, &old_port, usb_port));
-                    result.name = queue;
-                    return Ok(result);
-                }
-                Err(SetPortsError::Other(e)) => return Err(e),
-            }
-            result.warnings.push(format!(
-                "moved queue {queue} from {old_port} (named by an earlier version) to {usb_port}"
-            ));
-            result.name = queue;
-            return Ok(result);
-        }
-        QueuePlan::MigrateLater { queue, old_port } => {
-            result
-                .warnings
-                .push(migrate_later_message(&queue, &old_port, usb_port));
-            result.name = queue;
-            return Ok(result);
-        }
-        QueuePlan::Create => {}
+    if let QueuePlan::Keep { queue } = plan_usb_queue(&infos, usb_port) {
+        result.warnings.push(format!(
+            "The installer kept queue {queue:?} because it already prints to {usb_port}."
+        ));
+        result.name = queue;
+        return Ok(result);
     }
 
     let names: Vec<String> = existing.into_iter().map(|q| q.name).collect();
@@ -2617,7 +2583,7 @@ pub fn print_raw(queue: &str, document: &str, data: &[u8]) -> Result<(), String>
     }
 }
 
-/// Open a local queue with full access, closed on drop.
+/// This handle grants full access to the queue and closes on drop.
 struct QueueHandle(PRINTER_HANDLE);
 
 impl QueueHandle {
@@ -2626,12 +2592,15 @@ impl QueueHandle {
         let defaults = PRINTER_DEFAULTSW {
             pDatatype: null_mut(),
             pDevMode: null_mut(),
+            // PRINTER_ALL_ACCESS includes the administrative rights for SetPrinterW
+            // and the DELETE right required by DeletePrinter.
             DesiredAccess: PRINTER_ALL_ACCESS,
         };
         let mut handle = PRINTER_HANDLE::default();
         // SAFETY: NUL-terminated name and valid out/in pointers.
         if unsafe { OpenPrinterW(name_w.as_ptr(), &mut handle, &defaults) } == 0 {
-            return Err(error_text(&format!("OpenPrinter({name})"), last_error()));
+            let code = last_error();
+            return Err(error_text(&format!("OpenPrinter({name})"), code));
         }
         Ok(QueueHandle(handle))
     }
@@ -2644,56 +2613,103 @@ impl Drop for QueueHandle {
     }
 }
 
-fn migrate_later_message(queue: &str, old_port: &str, port: &str) -> String {
-    format!(
-        "Queue {queue} remains on {old_port} because the Print Spooler could not use the \
-         Windows USB port {port}. Run the installation again when the port is available."
-    )
+/// Check whether the spooler lists a valid USB port.
+pub fn spooler_lists_usb_port(port: &str) -> Result<bool, String> {
+    if !rongta_monreg::is_valid_usb_port(port) {
+        return Ok(false);
+    }
+    spooler_lists_port(port)
+        .map_err(|e| format!("The Print Spooler could not list its ports ({e})."))
 }
 
-/// Why [`set_queue_ports`] failed.
-enum SetPortsError {
-    /// The spooler does not know one of the ports.
-    UnknownPort,
-    Other(String),
+/// Move a local queue only if its driver and current port still match the request.
+pub fn move_queue_to_usb_port(
+    name: &str,
+    expected_port: &str,
+    printer: &UsbPrinter,
+) -> Result<(), String> {
+    check_architecture()?;
+    // Restrict OpenPrinterW to a name returned by local enumeration because it
+    // also accepts remote printer paths and special server names.
+    if !enum_local_printers()?.iter().any(|q| q.name == name) {
+        return Err(format!("The local queue {name:?} was not found."));
+    }
+    let listed = match printer.usb_port.as_deref() {
+        Some(port) => spooler_lists_usb_port(port)?,
+        None => false,
+    };
+    let queue = QueueHandle::open(name)?;
+    let current = EnumBuffer::fill(|buf, size, needed, returned| {
+        *returned = 1;
+        // SAFETY: The buffer is null for a size query or writable for size bytes.
+        unsafe { GetPrinterW(queue.0, 2, buf, size, needed) }
+    })
+    .map_err(|e| format!("Windows could not read queue {name:?} ({e})."))?;
+    // SAFETY: GetPrinterW at level 2 returns one PRINTER_INFO_2W.
+    let info = unsafe { current.entries::<PRINTER_INFO_2W>() }
+        .first()
+        .ok_or_else(|| format!("Windows returned no details for queue {name:?}."))?;
+    let bytes = current.bytes();
+    if string_in_buffer(bytes, info.pPrinterName).as_deref() != Some(name) {
+        return Err("The queue name changed before the move.".into());
+    }
+    let local = LocalPrinter {
+        name: name.to_string(),
+        ports: string_in_buffer(bytes, info.pPortName).unwrap_or_default(),
+        driver: string_in_buffer(bytes, info.pDriverName).unwrap_or_default(),
+    };
+    let port = check_queue_move(&local.info(), &local.driver, expected_port, printer, listed)?;
+    set_queue_ports(&queue, name, expected_port, port)
 }
 
-/// Set the port list of a queue (`SetPrinter` level 5), keeping its
-/// attributes and timeouts.
-fn set_queue_ports(name: &str, ports: &str) -> Result<(), SetPortsError> {
-    let queue = QueueHandle::open(name).map_err(SetPortsError::Other)?;
+/// Recheck the port on the same handle and preserve the attributes and timeouts.
+fn set_queue_ports(
+    queue: &QueueHandle,
+    name: &str,
+    expected_port: &str,
+    ports: &str,
+) -> Result<(), String> {
     let current = EnumBuffer::fill(|buf, size, needed, returned| {
         *returned = 1;
         // SAFETY: `buf` is null with size 0 or writable for `size` bytes.
         unsafe { GetPrinterW(queue.0, 5, buf, size, needed) }
     })
-    .map_err(|e| SetPortsError::Other(format!("cannot read queue {name}: {e}")))?;
+    .map_err(|e| format!("Windows could not read queue {name:?} ({e})."))?;
     // SAFETY: level 5 fills one PRINTER_INFO_5W.
     let Some(info) = (unsafe { current.entries::<PRINTER_INFO_5W>() })
         .first()
         .copied()
     else {
-        return Err(SetPortsError::Other(format!("cannot read queue {name}")));
+        return Err(format!("Windows returned no details for queue {name:?}."));
     };
+    if string_in_buffer(current.bytes(), info.pPortName).as_deref() != Some(expected_port)
+        || string_in_buffer(current.bytes(), info.pPrinterName).as_deref() != Some(name)
+    {
+        return Err("The queue name or port changed before the move.".into());
+    }
+    let mut name_w = to_wide(name);
     let mut ports_w = to_wide(ports);
     let updated = PRINTER_INFO_5W {
+        pPrinterName: name_w.as_mut_ptr(),
         pPortName: ports_w.as_mut_ptr(),
         ..info
     };
-    // SAFETY: open handle with PRINTER_ALL_ACCESS; `updated` points into
-    // `current` (printer name) and `ports_w`, both alive for the call.
+    // SAFETY: The handle has administrative access and both terminated strings
+    // remain alive for the call.
     let ok = unsafe { SetPrinterW(queue.0, 5, (&updated as *const PRINTER_INFO_5W).cast(), 0) };
     if ok == 0 {
         let code = last_error();
-        if code == ERROR_UNKNOWN_PORT {
-            return Err(SetPortsError::UnknownPort);
-        }
-        return Err(SetPortsError::Other(error_text(
-            &format!("SetPrinter({name})"),
-            code,
-        )));
+        return Err(format!("{}.", error_text(&format!("SetPrinter({name:?})"), code)));
     }
     Ok(())
+}
+
+/// Include every local driver because any queue can occupy a destination port.
+pub fn list_local_queues_with_drivers() -> Result<Vec<(QueueInfo, String)>, String> {
+    Ok(enum_local_printers()?
+        .into_iter()
+        .map(|q| (q.info(), q.driver))
+        .collect())
 }
 
 /// Names of queues that use one of our drivers.
@@ -2715,6 +2731,13 @@ pub fn list_queue_infos() -> Result<Vec<QueueInfo>, String> {
         .map(LocalPrinter::info)
         .filter(|q| q.rongta)
         .collect())
+}
+
+/// List queues whose USB port could not be matched to a connected printer.
+pub fn list_unmatched_usb_queues() -> Result<Vec<QueueInfo>, String> {
+    let ports = crate::usb_ports::connected_ports()
+        .map_err(|e| format!("Windows could not list the connected USB printers ({e})."))?;
+    Ok(unmatched_usb_queues(&list_queue_infos()?, &ports))
 }
 
 /// Delete one queue.
@@ -2818,6 +2841,18 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
              Once no queue prints to a \"RongtaUSB PORT:\" port, remove it with the vendor's \
              uninstaller or `wrongta-tool monitor uninstall` and restart the Print Spooler."
         ));
+    }
+    match list_unmatched_usb_queues() {
+        Ok(queues) => {
+            for queue in queues {
+                report.warnings.push(format!(
+                    "Windows could not match queue {:?} on {} to a connected printer. \
+                     Its printer may be switched off or may have been given another port.",
+                    queue.name, queue.ports
+                ));
+            }
+        }
+        Err(e) => report.warnings.push(e),
     }
     // Only the driver variants of the connected printers this tool handles,
     // so a failure names the driver that matters. With none connected, all.
