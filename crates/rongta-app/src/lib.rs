@@ -708,12 +708,15 @@ impl App {
         Ok(())
     }
 
-    /// Print the stored NV logo in `logo_slot` with `FS p n 0` (verified on
-    /// an RP332), then feed and cut. `ESC @` empties the print buffer first
-    /// because `FS p` works only at the start of a line.
-    pub fn print_stored_logo(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
-        let n = self.settings.get_u32("logo_slot");
-        let n = u8::try_from(n)
+    /// Print the NV logo stored in `slot` with `FS p n 0`, then feed and cut.
+    /// The slot must be between 1 and 64 inclusive. On the RP332, `ESC @`
+    /// clears the buffer first because `FS p` requires the start of a line.
+    pub fn print_stored_logo(
+        &mut self,
+        backend: &mut dyn Backend,
+        slot: u32,
+    ) -> Result<(), String> {
+        let n = u8::try_from(slot)
             .ok()
             .filter(|n| (1..=64).contains(n))
             .ok_or_else(|| "choose a logo slot from 1 to 64 first".to_string())?;
@@ -1806,9 +1809,9 @@ mod tests {
             .unwrap();
         assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
 
-        app.set_setting("logo_slot", SettingValue::Number(3))
-            .unwrap();
-        app.print_stored_logo(&mut backend).unwrap();
+        assert!(app.print_stored_logo(&mut backend, 257).is_err());
+        assert!(backend.calls.is_empty());
+        app.print_stored_logo(&mut backend, 3).unwrap();
         assert_eq!(std::mem::take(&mut backend.calls), ["open_with_timeout"]);
 
         backend.mock.answer(&[1]);
@@ -1934,10 +1937,9 @@ mod tests {
     #[test]
     fn print_stored_logo_sends_fs_p() {
         let (mut app, mut backend) = app_with_one("logo");
-        assert!(app.print_stored_logo(&mut backend).is_err());
+        assert!(app.print_stored_logo(&mut backend, 0).is_err());
         assert!(backend.written().is_empty());
-        app.set_setting("logo_slot", SettingValue::Number(3)).unwrap();
-        app.print_stored_logo(&mut backend).unwrap();
+        app.print_stored_logo(&mut backend, 3).unwrap();
         let w = backend.written();
         assert_eq!(&w[..6], &[0x1B, 0x40, 0x1C, 0x70, 0x03, 0x00]);
         assert!(app.set_setting("logo_slot", SettingValue::Number(65)).is_err());

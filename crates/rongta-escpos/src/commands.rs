@@ -685,8 +685,8 @@ impl EscPos {
     /// not defined, and in standard mode only acts with an empty print
     /// buffer. RP332 support is not documented by Rongta (RP80 document).
     ///
-    /// Mode 0 is confirmed on the RP332, where the app uses it to print a
-    /// stored logo. The other modes have not been confirmed on that model.
+    /// A test of the "Print stored logo" button confirmed mode 0 on the
+    /// RP332. The other modes have not been confirmed on that model.
     ///
     /// Page mode (`ESC L` / `ESC S`, RP80 Command Set p54-55) is NOT
     /// supported on the RP332: in a test, the RP332 printed a line that

@@ -575,7 +575,7 @@ enum DeviceOp {
     Apply(PrinterSettings),
     ApplyGroup(PrinterSettings, rongta_settings::ConfigGroup),
     QueryCounter,
-    PrintStoredLogo,
+    PrintStoredLogo(u32),
     QueryStatus,
     Logo { path: String, paper_width_mm: u32 },
 }
@@ -1029,7 +1029,7 @@ fn run_device_op(
             result
         }
         DeviceOp::QueryCounter => app.query_cutter_counter(backend).map(|_| ()),
-        DeviceOp::PrintStoredLogo => app.print_stored_logo(backend),
+        DeviceOp::PrintStoredLogo(slot) => app.print_stored_logo(backend, slot),
         DeviceOp::QueryStatus => {
             status_query = true;
             app.query_status(backend).map(|_| ())
@@ -2489,15 +2489,16 @@ impl RongtaGui {
         }
         if self.settings_section == Section::Logo {
             ui.separator();
+            let slot = self.app.settings.get_u32("logo_slot");
             if ui
                 .add_enabled(
-                    self.device_ready() && self.app.settings.get_u32("logo_slot") > 0,
+                    self.device_ready() && slot > 0,
                     egui::Button::new("Print stored logo"),
                 )
                 .on_hover_text("Prints the logo slot above (FS p n 0), then feeds and cuts")
                 .clicked()
             {
-                self.start_device_op("Print stored logo", DeviceOp::PrintStoredLogo);
+                self.start_device_op("Print stored logo", DeviceOp::PrintStoredLogo(slot));
             }
         }
     }
@@ -5929,6 +5930,39 @@ mod tests {
         gui.report_success("The printer received the profile's mode settings.");
         assert!(gui.toast.as_ref().is_some_and(|t| t.ok));
         assert_eq!(gui.app.last_error.as_deref(), Some("Send now failed: timeout"));
+    }
+
+    #[test]
+    fn print_stored_logo_sends_only_valid_slots() {
+        let mut gui = demo_gui("stored_logo");
+        gui.select_printer(0);
+        let print = |slot| {
+            run_device_op(
+                BackendKind::Demo,
+                gui.app.printers[0].clone(),
+                gui.app.timeout,
+                DeviceOp::PrintStoredLogo(slot),
+            )
+        };
+        for slot in [1, 64] {
+            let outcome = print(slot);
+            assert_eq!(outcome.result, Ok(()));
+            let sent = outcome
+                .log
+                .iter()
+                .find(|entry| entry.kind == LogKind::Sent)
+                .unwrap();
+            let prefix = format!("TX 1B 40 1C 70 {slot:02X} 00");
+            assert!(sent.message.starts_with(&prefix));
+        }
+        for slot in [0, 65] {
+            let outcome = print(slot);
+            assert_eq!(
+                outcome.result,
+                Err("choose a logo slot from 1 to 64 first".into())
+            );
+            assert!(outcome.log.iter().all(|entry| entry.kind != LogKind::Sent));
+        }
     }
 
     #[test]

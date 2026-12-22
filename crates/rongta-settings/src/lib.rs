@@ -1250,7 +1250,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "logo_slot",
         Logo,
         "Logo slot",
-        "The Print stored logo button prints the logo in this slot using FS p n 0, verified on the RP332. Select 0 for no logo. Upload logos from the Logo tab in Rongta's PrinterTool because wrongta does not upload or clear logos.",
+        "The Print stored logo button prints the logo in this slot with FS p n 0, which was tested on an RP332. Select 0 for no logo. Upload logos from the Logo tab in Rongta's PrinterTool because wrongta does not upload or clear logos.",
         Kind::Number {
             min: 0,
             max: 64,
