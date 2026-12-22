@@ -11,6 +11,7 @@ pub use commands::{
     Align, BarcodeKind, CutMode, EscPos, EscPosError, QrErrorCorrection, COLUMN_BITMAP_MAX_DOTS,
     QR_MAX_DATA, RASTER_BAND_ROWS, RASTER_MAX_ROWS, RASTER_MAX_WIDTH_BYTES,
 };
+pub use rp332::{nv_logo_define, NvLogo};
 pub use status::{
     is_status_byte, ErrorStatus, OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
 };

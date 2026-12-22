@@ -426,12 +426,142 @@ pub fn ethernet_duplex(d: Duplex) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// NV logo (Download dialog). The clear command below is unverified on the
-// RP332.
+// An RP332 printed two images of different sizes stored together with FS q.
 // ---------------------------------------------------------------------------
 
-/// `1C 71 01 01 00 01 00 00 00 00 00 00 00 00 00`: the tool's "Clear", which
-/// stores one blank 8x8 image in place of all NV images. Writes NV memory.
+/// Rongta's tool accepts up to 64 logos.
+pub const NV_LOGO_MAX_COUNT: usize = 64;
+/// Rongta's manual allows 576 dots on 80 mm paper.
+pub const NV_LOGO_MAX_WIDTH_UNITS: u16 = 72;
+/// Rongta's RP80 command set allows 288 units of eight dots each.
+pub const NV_LOGO_MAX_HEIGHT_UNITS: u16 = 288;
+/// The RP33X manual specifies a BMP file under 64 KB for a single logo.
+/// Since the RP332's storage capacity is unknown, Wrongta limits the combined
+/// image data to 65,536 bytes, below the RP80 command set's 192 KB limit.
+pub const NV_LOGO_MAX_DATA: usize = 65_536;
+
+/// An NV image stores columns in order from left to right.
+#[derive(Clone, Debug)]
+pub struct NvLogo {
+    x: u16,
+    y: u16,
+    data: Vec<u8>,
+}
+
+fn logo_size_error() -> EscPosError {
+    EscPosError::Forbidden {
+        what: "The logo command size exceeds the supported range.",
+    }
+}
+
+fn check_logo_data(len: usize) -> Result<(), EscPosError> {
+    if len > NV_LOGO_MAX_DATA {
+        return Err(EscPosError::TooLong {
+            what: "NV logo data",
+            len,
+            max: NV_LOGO_MAX_DATA,
+        });
+    }
+    Ok(())
+}
+
+impl NvLogo {
+    /// Convert raster rows with the leftmost dot in the high bit and pad the bottom with white.
+    pub fn from_raster(width_bytes: u16, rows: &[u8]) -> Result<Self, EscPosError> {
+        range(
+            "NV logo width in bytes",
+            width_bytes.into(),
+            1,
+            NV_LOGO_MAX_WIDTH_UNITS.into(),
+        )?;
+        let stride = usize::from(width_bytes);
+        let height = rows.len().div_ceil(stride);
+        let units = height.div_ceil(8);
+        if !(1..=usize::from(NV_LOGO_MAX_HEIGHT_UNITS)).contains(&units) {
+            return Err(EscPosError::OutOfRange {
+                what: "NV logo height in units of eight dots",
+                value: units,
+                min: 1,
+                max: NV_LOGO_MAX_HEIGHT_UNITS.into(),
+            });
+        }
+        let expected = height.checked_mul(stride).ok_or_else(logo_size_error)?;
+        if expected != rows.len() {
+            return Err(EscPosError::LengthMismatch {
+                what: "NV logo raster",
+                expected,
+                actual: rows.len(),
+            });
+        }
+        let len = stride
+            .checked_mul(8)
+            .and_then(|dots| dots.checked_mul(units))
+            .ok_or_else(logo_size_error)?;
+        check_logo_data(len)?;
+        let mut data = vec![0; len];
+        for (row, pixels) in rows.chunks_exact(stride).enumerate() {
+            for (column, bytes) in data.chunks_exact_mut(units).enumerate() {
+                if pixels[column / 8] & (0x80 >> (column % 8)) != 0 {
+                    bytes[row / 8] |= 0x80 >> (row % 8);
+                }
+            }
+        }
+        Ok(Self {
+            x: width_bytes,
+            y: u16::try_from(units).map_err(|_| logo_size_error())?,
+            data,
+        })
+    }
+
+    pub fn width_dots(&self) -> u16 {
+        self.x * 8
+    }
+    /// The height includes any white padding.
+    pub fn height_dots(&self) -> u16 {
+        self.y * 8
+    }
+    pub fn data_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// Build one complete FS q command that replaces every stored logo.
+pub fn nv_logo_define(logos: &[NvLogo]) -> Result<Vec<u8>, EscPosError> {
+    if !(1..=NV_LOGO_MAX_COUNT).contains(&logos.len()) {
+        return Err(EscPosError::OutOfRange {
+            what: "NV logo count",
+            value: logos.len(),
+            min: 1,
+            max: NV_LOGO_MAX_COUNT,
+        });
+    }
+    let count = u8::try_from(logos.len()).map_err(|_| logo_size_error())?;
+    // The raster constructor establishes the dimensions and data length of each image.
+    let mut total = 0usize;
+    for logo in logos {
+        total = total
+            .checked_add(logo.data_len())
+            .ok_or_else(logo_size_error)?;
+        check_logo_data(total)?;
+    }
+    let size = logos
+        .len()
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(3))
+        .and_then(|n| n.checked_add(total))
+        .ok_or_else(logo_size_error)?;
+    let mut command = Vec::with_capacity(size);
+    command.extend_from_slice(&[crate::FS, b'q', count]);
+    for logo in logos {
+        command.extend_from_slice(&logo.x.to_le_bytes());
+        command.extend_from_slice(&logo.y.to_le_bytes());
+        command.extend_from_slice(&logo.data);
+    }
+    Ok(command)
+}
+
+/// The clear command replaces all images in NV memory with one blank 8x8 image.
+/// After this command, "Print stored logo" printed no logo on an RP332.
 pub fn nv_logo_clear() -> Vec<u8> {
     vec![
         0x1C, 0x71, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -621,6 +751,62 @@ mod tests {
         assert_eq!(ethernet_duplex(Duplex::Half100), [0x1F, 0x70, 1, 1, 0]);
         assert_eq!(ethernet_duplex(Duplex::Full10), [0x1F, 0x70, 1, 0, 1]);
         assert_eq!(ethernet_duplex(Duplex::Half10), [0x1F, 0x70, 1, 0, 0]);
+    }
+
+    #[test]
+    fn nv_logo_corners() {
+        for (index, bit, offset) in [(0, 0x80, 7), (31, 1, 38)] {
+            let mut rows = [0; 32];
+            rows[index] = bit;
+            let logo = NvLogo::from_raster(2, &rows).unwrap();
+            let mut expected = vec![0x1c, 0x71, 1, 2, 0, 2, 0];
+            expected.resize(39, 0);
+            expected[offset] = bit;
+            assert_eq!(nv_logo_define(&[logo]).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn nv_logo_mixed_sizes_and_padding() {
+        let small = NvLogo::from_raster(1, &[0x40, 0x80]).unwrap();
+        let mut rows = [0; 18];
+        rows[17] = 1;
+        let large = NvLogo::from_raster(2, &rows).unwrap();
+        assert_eq!(
+            (large.width_dots(), large.height_dots(), large.data_len()),
+            (16, 16, 32)
+        );
+        let mut expected = vec![
+            0x1c, 0x71, 2, 1, 0, 1, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+        ];
+        expected.extend([0; 31]);
+        expected.push(0x80);
+        assert_eq!(nv_logo_define(&[small, large]).unwrap(), expected);
+    }
+
+    #[test]
+    fn nv_logo_limits() {
+        assert!(NvLogo::from_raster(0, &[0]).is_err());
+        assert!(NvLogo::from_raster(1, &[]).is_err());
+        assert!(NvLogo::from_raster(2, &[0; 3]).is_err());
+        assert_eq!(NvLogo::from_raster(72, &[0; 72]).unwrap().width_dots(), 576);
+        assert!(NvLogo::from_raster(73, &[0; 73]).is_err());
+        let tall = NvLogo::from_raster(1, &[0; 2304]).unwrap();
+        assert_eq!(&nv_logo_define(&[tall]).unwrap()[3..7], &[1, 0, 32, 1]);
+        assert!(NvLogo::from_raster(1, &[0; 2305]).is_err());
+        assert!(nv_logo_define(&[]).is_err());
+        let tiny = NvLogo::from_raster(1, &[0]).unwrap();
+        let logos = vec![tiny.clone(); 65];
+        assert_eq!(nv_logo_define(&logos[..64]).unwrap()[2], 64);
+        assert!(nv_logo_define(&logos).is_err());
+        assert!(check_logo_data(65_537).is_err());
+        let full = NvLogo::from_raster(32, &vec![0; 65_536]).unwrap();
+        assert_eq!(
+            nv_logo_define(std::slice::from_ref(&full)).unwrap().len(),
+            65_543
+        );
+        assert!(nv_logo_define(&[full, tiny]).is_err());
+        assert!(NvLogo::from_raster(32, &vec![0; 65_568]).is_err());
     }
 
     #[test]
