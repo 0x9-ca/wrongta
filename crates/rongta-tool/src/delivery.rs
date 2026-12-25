@@ -100,3 +100,26 @@ pub(crate) fn report_sent(target: &Target, device: &Device, bytes: usize) -> Out
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::select::Selector;
+
+    /// The log can end up in a support report.
+    #[test]
+    fn a_password_is_sent_but_not_logged() {
+        let cli = crate::cli::parse(&["init", "--simulate", "ok"]).unwrap();
+        let target = Target::Simulated(SimState::Ok, Selector::Any);
+        for (data, logged) in [
+            (&b"Hello\n"[..], true),
+            (b"WIFI:T:WPA;S:Cafe;P:espresso;;", false),
+        ] {
+            let mut device = target.device(&cli).unwrap();
+            write(&mut device, data).unwrap();
+            let bytes = rongta_app::hex_text(data);
+            let found = device.app.log.iter().any(|e| e.message.contains(&bytes));
+            assert_eq!(found, logged, "{:?}", device.app.log);
+        }
+    }
+}
