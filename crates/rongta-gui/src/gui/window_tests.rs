@@ -83,9 +83,12 @@ impl Window {
         let mut input = super::testing::sized(1180.0, 2400.0);
         let root = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         root.events.push(egui::ViewportEvent::Close);
-        !self
-            .commands(input)
-            .contains(&egui::ViewportCommand::CancelClose)
+        let commands = self.commands(input);
+        let stays = commands.contains(&egui::ViewportCommand::CancelClose);
+        // A minimised window has to come up to show why.
+        let comes_up = commands.contains(&egui::ViewportCommand::Minimized(false));
+        assert_eq!(stays, comes_up);
+        !stays
     }
 
     /// Draw a frame and return what it asks the window system for.
