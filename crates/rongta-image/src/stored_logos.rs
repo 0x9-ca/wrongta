@@ -282,13 +282,16 @@ fn directory(path: &Path) -> io::Result<bool> {
 fn is_busy(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
-    // Renaming a folder with an open file gives "access is denied".
-    e.kind() == io::ErrorKind::PermissionDenied
-        || (cfg!(windows)
-            && matches!(
-                e.raw_os_error(),
-                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-            ))
+    // Renaming a folder with an open file gives "access is denied". On network
+    // drives a deleted file can stay in its folder until it is closed.
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::DirectoryNotEmpty
+    ) || (cfg!(windows)
+        && matches!(
+            e.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ))
 }
 
 /// Repeat `operation` until `deadline` while another program has a file open.
@@ -637,7 +640,8 @@ pub struct OtherCopies {
 /// Copies saved for `printer` under its other name, if it has none under the
 /// current one. A printer is named after its serial number, but after its USB
 /// connection while another printer with the same serial number is connected
-/// or when its serial number cannot be read.
+/// or when its serial number cannot be read. In that last case the other name
+/// is unknown, so the result is `None`.
 ///
 /// The copies can belong to that other printer, so show where they are and
 /// load them only if the user says so. The list then counts as not uploaded.
@@ -1079,6 +1083,49 @@ mod tests {
             assert_eq!(error.unwrap_err().kind(), kind);
             assert_eq!(attempts, 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_and_removing_wait_for_a_busy_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new("busy-folder");
+        save(&temp.0, "a", &sample(1)).unwrap();
+        save(&temp.0, "b", &sample(2)).unwrap();
+        let root = temp.0.join("logos");
+        // Without write access to the parent, renaming fails as it does on
+        // Windows while a file is open. An administrator is not held up.
+        let block = || {
+            let allow = |root: &Path, mode| {
+                fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let root = root.clone();
+            allow(&root, 0o555);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                allow(&root, 0o755);
+            })
+        };
+        let store = Store::open(&temp.0, "a", Leftovers::MustGo)
+            .unwrap()
+            .unwrap();
+        let mut release = None;
+        let result = store.replace(|dir| {
+            let new = root.join(printer_folder("b").unwrap());
+            fs::copy(new.join("01-of-01.png"), dir.join("01-of-01.png")).unwrap();
+            release = Some(block());
+            Ok(())
+        });
+        release.unwrap().join().unwrap();
+        result.unwrap();
+        drop(store);
+        assert_eq!(load(&temp.0, "a").unwrap().entries[0].rows, [2]);
+
+        let release = block();
+        let result = remove(&temp.0, "a");
+        release.join().unwrap();
+        result.unwrap();
+        assert!(load(&temp.0, "a").unwrap().entries().is_empty());
     }
 
     #[cfg(unix)]
