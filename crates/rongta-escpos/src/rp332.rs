@@ -5,10 +5,11 @@
 //! PrinterTool V2.63.0 sends from its POS setting dialog, read by static
 //! disassembly (no Rongta code was run), and the handlers in V2.59.0, the
 //! copy listed in `docs/reverse-engineering.md`, build the same bytes. That
-//! shows what the tool sends, not what the RP332 does with it: whether the
-//! firmware acts on a frame, and whether the change survives a power cycle,
-//! is NOT verified unless the frame's own comment names a printer test.
-//! Callers must send each group only on an explicit user action.
+//! shows what the tool sends, not what the RP332 does with it. Printer tests
+//! showed the effect of [`paper_save`] and [`print_width_mode`] on paper. The
+//! other frames of the setting dialog were not tried on an RP332, and whether
+//! any change survives a power cycle is unknown. Callers must send each group
+//! only on an explicit user action.
 //!
 //! `1F 77` is never built here and [`check_frame`] refuses it: Rongta uses
 //! it both for Wi-Fi and for the "76 mm paper mode" of other models, so it
