@@ -470,7 +470,7 @@ impl RongtaGui {
         }
         panel.drop_settled_edits();
         self.toast(
-            "The Windows queue settings are filled in on the Settings page. Save them there to \
+            "The Windows queue settings are filled in. Save them there to \
              keep them.",
             true,
         );

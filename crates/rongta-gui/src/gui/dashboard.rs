@@ -254,11 +254,11 @@ impl RongtaGui {
                 self.start_device_op("Initialize", DeviceOp::Initialize);
             }
             if ui
-                .add_enabled(ready, egui::Button::new("Feed + cut"))
+                .add_enabled(ready, egui::Button::new("Feed and cut"))
                 .clicked()
             {
                 self.start_device_op(
-                    "Feed + cut",
+                    "Feed and cut",
                     DeviceOp::FeedCut {
                         feed: 3,
                         mode: CutMode::Partial,

@@ -207,7 +207,7 @@ impl Default for Ending {
 impl Ending {
     pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            labelled(ui, "Empty lines at the end", |ui| {
+            labelled(ui, "Blank lines at the end", |ui| {
                 ui.add(egui::DragValue::new(&mut self.feed).range(0..=50))
             });
             choice(

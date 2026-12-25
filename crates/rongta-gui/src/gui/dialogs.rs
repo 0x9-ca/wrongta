@@ -89,50 +89,24 @@ impl Question {
     }
 }
 
-/// Draw `question` over the window. `opened` is true in its first frame.
-fn ask(ctx: &egui::Context, question: &Question, opened: bool) -> Option<Answer> {
-    let screen = ctx.content_rect().size();
-    let mut answer = None;
-    let response = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-        ui.set_max_width((screen.x - 80.0).clamp(160.0, 520.0));
-        ui.heading(question.title);
-        // The buttons stay in the window however long the text is.
-        egui::ScrollArea::vertical()
-            .id_salt("confirm_text")
-            .max_height((screen.y - 190.0).max(60.0))
-            .show(ui, |ui| {
-                for text in &question.text {
-                    ui.label(text);
-                }
-                for line in &question.details {
-                    ui.label(RichText::new(line).small());
-                }
-            });
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, value, enabled) in &question.buttons {
-                if ui
-                    .add_enabled(*enabled, egui::Button::new(*label))
-                    .clicked()
-                {
-                    answer = Some(*value);
-                }
+/// Draw `question` over the window.
+fn ask(ctx: &egui::Context, question: &Question) -> Option<Answer> {
+    let answer = crate::pages::question(
+        ctx,
+        "window",
+        question.title,
+        &question.buttons,
+        "Cancel",
+        |ui| {
+            for text in &question.text {
+                ui.label(text);
             }
-            let cancel = ui.button("Cancel");
-            if opened {
-                // The keyboard starts in the dialog, on the button that
-                // changes nothing.
-                cancel.request_focus();
+            for line in &question.details {
+                ui.label(RichText::new(line).small());
             }
-            if cancel.clicked() {
-                answer = Some(Answer::Cancel);
-            }
-        });
-    });
-    if answer.is_none() && response.should_close() {
-        answer = Some(Answer::Cancel);
-    }
-    answer
+        },
+    )?;
+    Some(answer.unwrap_or(Answer::Cancel))
 }
 
 impl RongtaGui {
@@ -142,6 +116,31 @@ impl RongtaGui {
             ok,
             shown: None,
         });
+    }
+
+    /// Say so when files were dropped where nothing opens them.
+    fn refuse_drop(&mut self, ctx: &egui::Context, reason: &str) {
+        if !crate::pages::files::dropped_files(ctx).is_empty() {
+            self.toast(reason, false);
+        }
+    }
+
+    /// Before the pages are drawn: nothing below a question may change.
+    pub(super) fn refuse_drop_on_question(&mut self, ctx: &egui::Context) {
+        if self.confirm.is_some() {
+            self.refuse_drop(
+                ctx,
+                "The dropped file was not opened. Answer the question first.",
+            );
+        }
+    }
+
+    /// After the page that is shown has taken what it can use.
+    pub(super) fn refuse_unused_drop(&mut self, ctx: &egui::Context) {
+        self.refuse_drop(
+            ctx,
+            "Nothing on this page opens a file. Drop it on the page that is to use it.",
+        );
     }
 
     /// Show an error in the error banner (it stays until dismissed) and keep
@@ -309,7 +308,6 @@ impl RongtaGui {
 
     pub(super) fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(confirm) = self.confirm.clone() else {
-            self.confirm_open = false;
             return;
         };
         // A running save can finish while the question is open. Nothing is
@@ -317,12 +315,10 @@ impl RongtaGui {
         let answer = if matches!(confirm, Confirm::SwitchPrinter(..)) && !self.has_unsaved_edits() {
             Some(Answer::Go)
         } else {
-            let opened = !std::mem::replace(&mut self.confirm_open, true);
-            ask(ctx, &self.question(&confirm), opened)
+            ask(ctx, &self.question(&confirm))
         };
         let Some(answer) = answer else { return };
         self.confirm = None;
-        self.confirm_open = false;
         if answer == Answer::Cancel {
             return;
         }

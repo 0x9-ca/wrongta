@@ -2,7 +2,7 @@
 //!
 //! A setup ([`Bundle`]) holds the settings profile and the settings of the
 //! printer's Windows queue. The page only takes and compares setups. What it
-//! loads goes into the Settings page as unsaved changes
+//! loads goes into the printer settings as unsaved changes
 //! ([`PageAction::LoadSettings`], [`PageAction::LoadQueueSettings`]), where
 //! the user saves it and sends it to the printer as usual.
 //!
@@ -219,7 +219,7 @@ impl CopySetup {
             return;
         };
         ui.strong(format!("Take the setup of {}", env.printer_name));
-        ui.label("This takes the values on the Settings page, also those that are not saved yet.");
+        ui.label("This takes the values that the printer settings show, also those that are not saved yet.");
         // Without its queue settings the setup would be incomplete unseen.
         let mut complete = true;
         match &self.queue {
@@ -345,7 +345,7 @@ impl CopySetup {
             return;
         }
         if let Some(loaded) = &self.loaded {
-            next_steps(ui, env, loaded);
+            next_steps(ui, env, loaded, actions);
             return;
         }
         let model = printer.model.as_deref().unwrap_or_default();
@@ -402,15 +402,15 @@ impl CopySetup {
         }
         let queue_changed = queue_changes().next().is_some();
         if changes.is_empty() && !queue_changed {
-            ui.label("Nothing. The Settings page shows these values already.");
+            ui.label("Nothing. The printer settings have these values already.");
             return;
         }
         ui.strong(
-            "Loading fills in the Settings page. Nothing is saved or sent to the printer until \
+            "Loading fills in the printer settings. Nothing is saved or sent to the printer until \
              you do that there.",
         );
         // Not while the window sends or saves the settings that are shown.
-        let button = main_button(ui, "Load into the Settings page");
+        let button = main_button(ui, "Load into the printer settings");
         if ui.add_enabled(env.ready, button).clicked() {
             self.loaded = Some(Loaded {
                 settings: !changes.is_empty(),
@@ -474,7 +474,7 @@ fn groups(changes: &[SettingChange]) -> Vec<&'static str> {
         .collect()
 }
 
-fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
+fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded, actions: &mut Vec<PageAction>) {
     ui.label(
         RichText::new(format!(
             "The setup is filled in for {}, but it is not saved and the printer does not have it \
@@ -485,7 +485,7 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
     );
     let mut steps = Vec::new();
     if loaded.settings {
-        steps.push("Open the Settings page, look at the values and press Save.".to_string());
+        steps.push("Open the printer settings, look at the values and press Save.".to_string());
     }
     if !loaded.groups.is_empty() {
         let groups = loaded.groups.join(", ");
@@ -497,7 +497,7 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
         } else {
             format!(
                 "The printer itself keeps these settings: {groups}. Send each of them with its \
-                 own button on the Settings page."
+                 own button in the printer settings."
             )
         });
     }
@@ -513,6 +513,15 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
     }
     for (number, step) in (1..).zip(steps) {
         ui.label(format!("{number}. {step}"));
+    }
+    let queue = !loaded.settings;
+    let label = if queue {
+        "Open the Windows queue settings"
+    } else {
+        "Open the printer settings"
+    };
+    if ui.button(label).clicked() {
+        actions.push(PageAction::OpenSettings { queue });
     }
 }
 
@@ -651,7 +660,7 @@ mod tests {
         let shown = bench.draw(PAGE);
         assert!(shown.has("Setup copied from Kitchen"));
         assert!(shown.has("Now select the printer that should get it"));
-        assert!(!shown.has("Load into the Settings page"));
+        assert!(!shown.has("Load into the printer settings"));
 
         bench.select_other();
         let shown = bench.draw(PAGE);
@@ -666,7 +675,7 @@ mod tests {
             assert!(shown.has(text), "{text} in {:?}", shown.texts);
         }
         assert!(!shown.has("10.0.0.7") && !shown.has("s3cret"));
-        let shown = bench.click("Load into the Settings page");
+        let shown = bench.click("Load into the printer settings");
         let (settings, queue) = loaded(&shown);
         assert!(settings.get_bool("paper_save_top"));
         assert_ne!(settings.get_str("network_ip"), "10.0.0.7");
@@ -687,7 +696,7 @@ mod tests {
         assert!(shown.has(ConfigGroup::PaperSave.label()));
         assert!(shown.has("Open the Windows queue settings"));
         assert!(shown.has("need an administrator"));
-        assert!(!shown.has("Load into the Settings page"));
+        assert!(!shown.has("Load into the printer settings"));
         bench.click("Put this setup away");
         assert!(!bench.draw(PAGE).has("Setup copied from"));
     }
@@ -707,7 +716,7 @@ mod tests {
         let shown = bench.draw(PAGE);
         assert!(shown.has("Two printers with the same address disturb each other"));
         assert!(shown.has("10.0.0.7") && !shown.has("s3cret"));
-        let (settings, queue) = loaded(&bench.click("Load into the Settings page"));
+        let (settings, queue) = loaded(&bench.click("Load into the printer settings"));
         assert_eq!(settings.get_str("network_ip"), "10.0.0.7");
         assert_eq!(settings.get_str("wifi_key"), "s3cret-pass");
         assert!(queue.is_empty());
@@ -738,13 +747,13 @@ mod tests {
         bench.click("Open setup");
         let shown = bench.draw(PAGE);
         assert!(shown.has(&format!("Setup from {}", path.display())));
-        let (settings, queue) = loaded(&bench.click("Load into the Settings page"));
+        let (settings, queue) = loaded(&bench.click("Load into the printer settings"));
         assert!(settings.get_bool("paper_save_top"));
         assert_eq!(queue.len(), 2);
 
         // A setup from a file can also go back to its own printer.
         bench.printer = Some(printer());
-        assert!(bench.draw(PAGE).has("Load into the Settings page"));
+        assert!(bench.draw(PAGE).has("Load into the printer settings"));
     }
 
     #[test]
@@ -801,7 +810,7 @@ mod tests {
             assert!(shown.has("The Windows queue settings of this setup are left out."));
             assert!(shown.has(reason), "{reason} in {:?}", shown.texts);
             // The rest can still be loaded.
-            assert!(shown.has("Load into the Settings page"));
+            assert!(shown.has("Load into the printer settings"));
         }
         // An option that this queue does not have.
         bench.page.read_queue = |printer| {
@@ -820,12 +829,12 @@ mod tests {
         bench.select_other();
         bench.ready = false;
         assert!(bench
-            .click("Load into the Settings page")
+            .click("Load into the printer settings")
             .actions
             .is_empty());
         bench.ready = true;
         bench.settings = {
-            let (settings, _) = loaded(&bench.click("Load into the Settings page"));
+            let (settings, _) = loaded(&bench.click("Load into the printer settings"));
             settings
         };
         // The same setup again, for a printer that has it.
@@ -833,8 +842,8 @@ mod tests {
         bench.page.read_queue = |_| queue_of(&printer());
         show(&bench.ctx, PAGE, Vec::new(), |_| Vec::new());
         let shown = bench.draw(PAGE);
-        assert!(shown.has("The Settings page shows these values already."));
-        assert!(!shown.has("Load into the Settings page"));
+        assert!(shown.has("The printer settings have these values already."));
+        assert!(!shown.has("Load into the printer settings"));
     }
 
     #[test]
@@ -883,7 +892,7 @@ mod tests {
             assert_eq!(shown.too_wide(size.x), Vec::<&str>::new());
             for label in [
                 "Also the network addresses",
-                "Load into the Settings page",
+                "Load into the printer settings",
                 "Put this setup away",
                 "Copy for another printer",
                 "Save setup",

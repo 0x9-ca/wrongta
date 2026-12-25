@@ -77,6 +77,7 @@ impl RongtaGui {
             self.pending_logo = None;
             self.pending_group = None;
         }
+        self.refuse_drop_on_question(root.ctx());
         if is_compact(root.ctx()) {
             egui::CentralPanel::default().show(root, |ui| self.compact_window(ui));
         } else {
@@ -102,6 +103,7 @@ impl RongtaGui {
         }
 
         let ctx = root.ctx().clone();
+        self.refuse_unused_drop(&ctx);
         self.run_hidden_pages(&ctx);
         self.confirm_dialog(&ctx);
         self.toast_area(&ctx);

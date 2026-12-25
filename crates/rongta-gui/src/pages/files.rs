@@ -39,9 +39,9 @@ pub(crate) fn full_path(text: &str, folder: Option<&Path>) -> Result<PathBuf, St
     Ok(path)
 }
 
-/// The field for the path of a file with the button that opens it. True when
-/// the user pressed the button, or Enter in the field. `busy` shows that a
-/// file is being read.
+/// The field for the path of a file with the button that opens or saves it.
+/// True when the user pressed the button, or Enter in the field. `busy` shows
+/// that a file is being read or written.
 pub(crate) fn file_field(
     ui: &mut egui::Ui,
     name: &str,
@@ -186,26 +186,21 @@ impl NewFile {
                 self.path = path.display().to_string();
             }
         }
-        let label = ui.label("File");
-        ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(600.0))
-            .labelled_by(label.id);
-        ui.horizontal_wrapped(|ui| {
-            let ready = enabled && !self.saving.is_running();
-            if ui.add_enabled(ready, egui::Button::new(button)).clicked() {
-                self.saved = None;
-                match full_path(&self.path, env.files_dir) {
-                    Ok(path) => {
-                        let text = text();
-                        self.saving
-                            .start(ui.ctx(), env.synchronous, move || save_new(path, &text));
-                    }
-                    Err(e) => actions.push(PageAction::Error(e)),
-                }
-            }
-            if self.saving.is_running() {
-                ui.spinner();
-            }
+        let busy = self.saving.is_running();
+        let field = ui.add_enabled_ui(enabled, |ui| {
+            file_field(ui, "File", &mut self.path, button, busy)
         });
+        if field.inner && !busy {
+            self.saved = None;
+            match full_path(&self.path, env.files_dir) {
+                Ok(path) => {
+                    let text = text();
+                    self.saving
+                        .start(ui.ctx(), env.synchronous, move || save_new(path, &text));
+                }
+                Err(e) => actions.push(PageAction::Error(e)),
+            }
+        }
         match self.saving.poll() {
             Some(Ok(path)) => self.saved = Some(path),
             Some(Err(e)) => actions.push(PageAction::Error(e)),

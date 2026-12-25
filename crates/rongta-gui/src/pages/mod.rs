@@ -72,7 +72,7 @@ pub(crate) enum PageAction {
     Error(String),
     /// Read the printers and queues again.
     Refresh,
-    /// Replace the settings on the Settings tab. They are not saved.
+    /// Replace the printer settings shown. They are not saved.
     LoadSettings(Box<PrinterSettings>),
     /// Put these Windows queue settings (setting id, option name) into the
     /// queue settings of the selected printer as changes that are not saved.
@@ -83,6 +83,8 @@ pub(crate) enum PageAction {
     CreateReport,
     /// Show the page that installs the driver and creates print queues.
     OpenWindowsPage,
+    /// Show the printer settings, or those of the Windows queue.
+    OpenSettings { queue: bool },
 }
 
 /// One piece of background work of a page: decoding a picture, reading the
@@ -319,8 +321,7 @@ pub(crate) fn send_button(
         .clicked()
 }
 
-/// Ask over the window before something is done. `add` draws the text. The
-/// keyboard starts on the button `no`, which changes nothing.
+/// Ask over the window before a page does something. `add` draws the text.
 pub(crate) fn ask(
     ctx: &egui::Context,
     title: &str,
@@ -328,15 +329,33 @@ pub(crate) fn ask(
     no: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> Option<bool> {
-    let id = egui::Id::unique("question of a page");
+    let answer = question(ctx, "page", title, &[(yes, (), true)], no, add)?;
+    Some(answer.is_some())
+}
+
+/// Draw a question over the window until it is answered: a button for each
+/// answer, with whether it can be given now, and `no` behind them. The
+/// keyboard starts on `no`, which changes nothing and gives `Some(None)`.
+pub(crate) fn question<T: Copy>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    answers: &[(&str, T, bool)],
+    no: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> Option<Option<T>> {
+    let id = egui::Id::unique(("question", id));
     let pass = ctx.cumulative_pass_nr();
-    let last: Option<u64> = ctx.data(|data| data.get_temp(id));
-    ctx.data_mut(|data| data.insert_temp(id, pass));
+    let last: Option<u64> = ctx.data_mut(|data| {
+        let last = data.get_temp(id);
+        data.insert_temp(id, pass);
+        last
+    });
     let opened = last.is_none_or(|last| pass > last + 1);
     let window = ctx.content_rect().size();
     let mut answer = None;
     let response = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_max_width((window.x - 80.0).clamp(160.0, 440.0));
+        ui.set_max_width((window.x - 80.0).clamp(160.0, 520.0));
         ui.heading(title);
         // The buttons stay in the window however long the text is.
         egui::ScrollArea::vertical()
@@ -345,19 +364,22 @@ pub(crate) fn ask(
             .show(ui, add);
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(yes).clicked() {
-                answer = Some(true);
+            for (label, value, enabled) in answers {
+                let button = egui::Button::new(*label);
+                if ui.add_enabled(*enabled, button).clicked() {
+                    answer = Some(Some(*value));
+                }
             }
             let no = ui.button(no);
             if opened {
                 no.request_focus();
             }
             if no.clicked() {
-                answer = Some(false);
+                answer = Some(None);
             }
         });
     });
-    answer.or_else(|| response.should_close().then_some(false))
+    answer.or_else(|| response.should_close().then_some(None))
 }
 
 /// Dots per inch of the print head. 203 for an unknown printer.
@@ -423,7 +445,7 @@ fn paper_remark(env: &PageEnv<'_>) -> Option<String> {
     (model.paper_width_mm != set).then(|| {
         format!(
             "This printer is a model for {} mm paper, but its settings say {set} mm. Check the \
-             paper width on the Settings page before you print.",
+             paper width in the printer settings before you print.",
             model.paper_width_mm
         )
     })

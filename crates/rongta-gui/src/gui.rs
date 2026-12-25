@@ -25,6 +25,8 @@ mod log_page;
 mod logos;
 mod operations;
 mod page_host;
+#[cfg(test)]
+mod picture_tests;
 mod places;
 mod printers;
 mod profile;
@@ -35,6 +37,8 @@ mod style;
 #[cfg(test)]
 mod testing;
 mod text_size;
+#[cfg(test)]
+mod window_tests;
 mod windows_page;
 
 use std::collections::HashMap;
@@ -247,8 +251,6 @@ pub struct RongtaGui {
     missing: Option<EditOwner>,
     /// The last status query of the selected printer failed.
     status_failed: bool,
-    /// The question in [`Self::confirm`] was drawn already.
-    confirm_open: bool,
     /// The user agreed to close the window and lose the unsaved changes.
     close_confirmed: bool,
     /// Whether this program has administrator rights (`None`: unknown).
@@ -356,7 +358,6 @@ impl RongtaGui {
             refresh_again: false,
             missing: None,
             status_failed: false,
-            confirm_open: false,
             close_confirmed: false,
             elevated: None,
             not_allowed: Vec::new(),
@@ -415,8 +416,7 @@ impl eframe::App for RongtaGui {
 mod tests {
     use super::*;
     use super::jobs::{JobOutput, WindowsOutcome};
-    use super::settings_page::{settings_tabs, tab_key, HELP_MAX};
-    use super::testing::{Tex, demo_gui, draw_once, frame, logo_gui, on_usb_ports, queue_read, rongta_queue, save_png, sized};
+    use super::testing::{demo_gui, draw_once, logo_gui, sized};
 
     #[test]
     fn the_logo_list_is_drawn() {
@@ -464,131 +464,6 @@ mod tests {
             assert_eq!(gui.toast.is_some(), cancelled);
             gui.jobs.finished(&JobKey::Windows);
             assert_eq!(gui.jobs.blocks_closing(), None);
-        }
-    }
-
-    /// The headless self-check at 1920x1080, 3440x1440 and 1920x1080 at 150
-    /// percent: every page renders and the settings use the width. With
-    /// WRONGTA_SHOTS set (CI), screenshots of the main pages go there.
-    #[test]
-    fn every_page_renders_at_large_sizes_and_at_150_percent() {
-        let shots = std::env::var_os("WRONGTA_SHOTS").map(std::path::PathBuf::from);
-        if let Some(dir) = &shots {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        for (name, w, h, zoom) in [
-            ("1920x1080", 1920.0, 1080.0, 1.0),
-            ("3440x1440", 3440.0, 1440.0, 1.0),
-            ("1920x1080-150pct", 1280.0, 720.0, 1.5),
-            ("1031x1365", 1031.0, 1365.0, 1.0),
-            ("1077x1340", 1077.0, 1340.0, 1.0),
-        ] {
-            let mut gui = demo_gui(&format!("shots-{name}"));
-            let printers = on_usb_ports(&mut gui);
-            let queues = vec![
-                rongta_queue("BackCounter", "USB001"),
-                rongta_queue("ReceiptPrinter_2", "USB003"),
-            ];
-            gui.finish_job("Refresh", JobOutput::Enumerated(Ok(printers), Ok(queues.clone())));
-            let printer = gui.app.printers[0].clone();
-            gui.finish_queue_job(queue_read(&printer, &queues));
-            let ctx = egui::Context::default();
-            ctx.set_zoom_factor(zoom);
-            let mut confirmation = Some(gui.prepare_logo_check().unwrap());
-            let mut textures: HashMap<egui::TextureId, Tex> = HashMap::new();
-            for tab in Tab::ALL {
-                gui.tab = tab;
-                for section in Section::ALL {
-                    gui.settings_section = section;
-                    if tab == Tab::Settings && section == Section::Logo {
-                        gui.pending_logo = confirmation.take();
-                    }
-                    gui.settings_queue_tab = false;
-                    let _ = frame(&ctx, &mut gui, w, h, &mut textures);
-                    if tab == Tab::Settings {
-                        let (left, stacked) = gui.settings_columns.unwrap();
-                        assert!(!stacked, "{name}: stacked");
-                        assert!(left >= 400.0 && left <= HELP_MAX + 0.5, "{name}: help column {left}");
-                    }
-                }
-            }
-            // The Activity log with one entry of each kind (the colours).
-            gui.app.log.push(LogEntry::error("Example error: the printer did not answer"));
-            gui.app.log.push(LogEntry::success("Example success"));
-            gui.app.log.push(LogEntry::sent("1B 40"));
-            gui.app.log.push(LogEntry::received("12"));
-            let pages = [
-                ("settings-base", Tab::Settings, false, Section::Base, 0),
-                ("settings-paper", Tab::Settings, false, Section::Paper, 0),
-                ("dashboard", Tab::Dashboard, false, Section::Base, 0),
-                ("windows-queue-settings", Tab::Settings, true, Section::Base, 0),
-                ("activity", Tab::Log, false, Section::Base, 0),
-                ("status", Tab::Status, false, Section::Base, 0),
-                ("windows-printers", Tab::Windows, false, Section::Base, 0),
-                ("settings-heat", Tab::Settings, false, Section::Heat, 0),
-                // A printer with a duplicate serial number selected: its
-                // amber warning line on the selection fill.
-                ("dashboard-duplicate-serial", Tab::Dashboard, false, Section::Base, 1),
-            ];
-            // The test checks the button bar on every Settings tab.
-            let mut pages: Vec<(String, Tab, bool, Section, usize)> = pages
-                .into_iter()
-                .map(|(page, tab, queue_tab, section, selected)| (page.to_string(), tab, queue_tab, section, selected))
-                .collect();
-            for (section, part) in settings_tabs() {
-                let page = format!("settings-{}", tab_key(section, part));
-                if !pages.iter().any(|p| p.0 == page) {
-                    pages.push((page, Tab::Settings, false, section, 0));
-                }
-            }
-            for (page, tab, queue_tab, section, selected) in pages {
-                if gui.app.selected != Some(selected) {
-                    gui.request_select(selected);
-                }
-                gui.tab = tab;
-                gui.settings_queue_tab = queue_tab;
-                gui.settings_section = section;
-                gui.settings_part = if page.ends_with("-serial") {
-                    Part::Serial
-                } else if page.ends_with("-network") {
-                    Part::Network
-                } else {
-                    Part::All
-                };
-                let _ = frame(&ctx, &mut gui, w, h, &mut textures);
-                let output = frame(&ctx, &mut gui, w, h, &mut textures);
-                if let Some(dir) = &shots {
-                    let size = [(w * zoom).round() as usize, (h * zoom).round() as usize];
-                    let ppp = output.pixels_per_point;
-                    let path = dir.join(format!("{name}-{page}.png"));
-                    save_png(&ctx, output.shapes, ppp, size, &textures, &path);
-                }
-            }
-            // The Windows queue settings tab right after a save for every
-            // user: the outcome shows once, in the status line, no toast.
-            if gui.app.selected != Some(0) {
-                gui.request_select(0);
-            }
-            gui.tab = Tab::Settings;
-            gui.settings_queue_tab = true;
-            gui.toast = None;
-            gui.finish_queue_job(queue_read(&printer, &queues));
-            let mut saved = queue_read(&printer, &queues);
-            saved.saved = Some("BackCounter".into());
-            saved.message = Some((
-                "Saved the settings of BackCounter for every user (read back from the queue's default)".into(),
-                true,
-            ));
-            gui.finish_queue_job(saved);
-            assert!(gui.toast.is_none(), "{name}: a toast repeats the save");
-            let _ = frame(&ctx, &mut gui, w, h, &mut textures);
-            let output = frame(&ctx, &mut gui, w, h, &mut textures);
-            assert!(gui.toast.is_none(), "{name}: a toast repeats the save");
-            if let Some(dir) = &shots {
-                let size = [(w * zoom).round() as usize, (h * zoom).round() as usize];
-                let path = dir.join(format!("{name}-windows-queue-settings-saved.png"));
-                save_png(&ctx, output.shapes, output.pixels_per_point, size, &textures, &path);
-            }
         }
     }
 

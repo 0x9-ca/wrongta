@@ -6,7 +6,7 @@
 use eframe::egui;
 use rongta_escpos::{CutMode, EscPos};
 
-use super::{choice, column, hint, labelled, send, send_button, untested, PageAction, PageEnv};
+use super::{choice, column, hint, labelled, send, send_button, PageAction, PageEnv};
 
 /// The page "Paper and drawer".
 pub(crate) struct HardwarePage {
@@ -45,7 +45,10 @@ impl HardwarePage {
             ui.add_space(12.0);
             self.beep_ui(ui, &mut press);
             ui.add_space(8.0);
-            untested(ui, "The cash drawer and the beep");
+            hint(
+                ui,
+                "The cash drawer and the beep have not been tested on the RP332.",
+            );
             actions
         })
     }

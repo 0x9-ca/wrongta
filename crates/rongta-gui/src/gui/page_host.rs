@@ -320,6 +320,10 @@ impl RongtaGui {
                     page.create_report(ctx, synchronous, &self.app);
                 }
                 PageAction::OpenWindowsPage => self.open_own_page(Tab::Windows),
+                PageAction::OpenSettings { queue } => {
+                    self.open_own_page(Tab::Settings);
+                    self.settings_queue_tab = queue;
+                }
             }
             // What the action changed is drawn in the next frame.
             ctx.request_repaint();
@@ -339,7 +343,7 @@ impl RongtaGui {
         }
     }
 
-    /// Put `settings` on the Settings page as changes that are not saved.
+    /// Show `settings` as changes that are not saved.
     fn load_page_settings(&mut self, settings: rongta_settings::PrinterSettings) {
         if let Err(e) = self.app.require_printer() {
             self.toast(e, false);
@@ -349,7 +353,7 @@ impl RongtaGui {
         self.app.replace_settings(settings);
         self.clear_setting_edits();
         self.toast(
-            "The settings are filled in on the Settings page. Save them there to keep them.",
+            "The printer settings are filled in. Save them there to keep them.",
             true,
         );
     }
@@ -629,6 +633,12 @@ pub(super) mod tests {
         gui.chosen_pages.insert(Tab::Windows, "Probe");
         ask(&mut gui, &record, PageAction::OpenWindowsPage);
         assert!(gui.tab == Tab::Windows && gui.listed_page().is_none());
+        for queue in [true, false] {
+            gui.open(super::super::places::Place::Listed(gui.pages.len() - 1));
+            ask(&mut gui, &record, PageAction::OpenSettings { queue });
+            assert!(gui.tab == Tab::Settings && gui.listed_page().is_none());
+            assert_eq!(gui.settings_queue_tab, queue);
+        }
         // A search that fails is reported as well.
         gui.job_failed(&JobKey::Enumerate, "Refresh failed".into());
         assert_eq!(

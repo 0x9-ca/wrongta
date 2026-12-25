@@ -120,16 +120,6 @@ pub(super) fn tab_label(section: Section, part: Part) -> &'static str {
     }
 }
 
-/// A Settings tab's short key.
-#[cfg(test)]
-pub(super) fn tab_key(section: Section, part: Part) -> &'static str {
-    match part {
-        Part::Serial => "serial",
-        Part::Network => "network",
-        Part::All => section.key(),
-    }
-}
-
 /// One save button as drawn: where it is, the buttons before it in its row,
 /// and its fill against a plain button's.
 #[derive(Debug, Clone)]
