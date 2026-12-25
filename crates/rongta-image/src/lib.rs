@@ -6,3 +6,6 @@
 
 pub mod logo;
 pub mod stored_logos;
+
+#[cfg(test)]
+mod test_dir;

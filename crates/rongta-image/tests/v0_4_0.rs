@@ -6,6 +6,9 @@ use rongta_escpos::rp332::nv_logo_define;
 use rongta_image::logo;
 use rongta_image::stored_logos::LogoList;
 
+#[path = "../src/test_dir.rs"]
+mod test_dir;
+
 /// Black strokes and dots of several widths on white.
 fn line_art(width: u32, height: u32) -> GrayImage {
     GrayImage::from_fn(width, height, |x, y| {
@@ -53,26 +56,10 @@ fn digest(bytes: &[u8]) -> u64 {
     })
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("wrongta-{tag}-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn stored_logos_keep_the_bytes_of_version_0_4_0() {
-    let dir = TempDir::new("nv-0-4-0");
-    let path = dir.0.join("logo.png");
+    let dir = test_dir::TestDir::new("v0-4-0");
+    let path = dir.file("logo.png");
     // Image size, paper width and digests of the FS q command.
     for (width, height, paper, expected) in [
         (200, 96, 80, [0x85d7_f73a_0993_a8c8; 2]),
@@ -89,7 +76,7 @@ fn stored_logos_keep_the_bytes_of_version_0_4_0() {
         for (img, expected) in cases(width, height, expected) {
             img.save(&path).unwrap();
             let mut list = LogoList::default();
-            list.add(path.to_str().unwrap(), paper).unwrap();
+            list.add(&path, paper).unwrap();
             let command = nv_logo_define(&list.to_nv_logos().unwrap()).unwrap();
             assert_eq!(
                 digest(&command),
