@@ -6,9 +6,10 @@
 //! [`emulator`](crate::emulator) gives the same answers over the network.
 //!
 //! The answers follow the bit layout in `rongta_escpos::status`, which comes
-//! from the ESC/POS specification. An RP332 was only seen reporting "online"
-//! and "offline, paper out", so the other states show what the
-//! specification describes and not what an RP332 was observed to send.
+//! from the ESC/POS specification. An RP332 was seen reporting "online",
+//! "offline, paper out" and, with the cover open, "offline" in its first
+//! answer. Everything else shows what the specification describes and not
+//! what an RP332 was observed to send.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

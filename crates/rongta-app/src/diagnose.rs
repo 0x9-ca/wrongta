@@ -11,8 +11,8 @@
 //! reported no fault, and Wrongta must not query the printer in that state.
 //! A document that takes too long is therefore reported as such, with the
 //! things to check. Causes reported by the printer follow the ESC/POS
-//! specification. On an RP332, only "online" and "offline, paper out" were
-//! compared with the real state.
+//! specification. On an RP332, only "online", "offline, paper out" and
+//! "offline" with the cover open were compared with the real state.
 //!
 //! No text contains the name of a document or a user.
 

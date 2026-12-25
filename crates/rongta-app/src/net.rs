@@ -813,6 +813,25 @@ mod tests {
     }
 
     #[test]
+    fn closing_with_unread_input_loses_no_print_data() {
+        let (target, thread) = peer(|mut stream| {
+            // An automatic status message that nobody asked for.
+            stream.write_all(&[0x14, 0, 0, 0x0F]).unwrap();
+            // The printer is busy when the connection is closed.
+            std::thread::sleep(Duration::from_millis(150));
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).unwrap();
+            assert_eq!(data.len(), 50_000);
+        });
+        let mut conn = open(target, LONG);
+        conn.write_all(&[b'x'; 50_000]).unwrap();
+        // Time for the status message to arrive.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(conn);
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn a_printer_that_stops_reading_fails_the_write() {
         let (sender, hold) = mpsc::channel::<()>();
         let (target, thread) = peer(move |stream| {

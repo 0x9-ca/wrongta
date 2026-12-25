@@ -4,7 +4,7 @@
 //! otherwise), hands every received byte to a callback and answers
 //! `DLE EOT`, `GS r` and `GS I` for a chosen [`SimState`]. The command line
 //! tool uses it to show what a program prints without paper, and tests use
-//! it as the other end of [`net`](crate::net).
+//! it as the other end of [`net`].
 //!
 //! It is a protocol stand-in, not a model of an RP332. It has no receive
 //! buffer that fills up, takes no time to print, and answers `GS r` and
