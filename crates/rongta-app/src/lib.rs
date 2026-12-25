@@ -1200,25 +1200,25 @@ impl App {
         ))
     }
 
-    /// [`App::refuse_stored_changes`] when `data` would make such a change.
-    fn check_stored_changes(&self, data: &[u8]) -> Result<(), String> {
-        let Err(refusal) = self.refuse_stored_changes() else {
-            return Ok(());
-        };
-        let report = guard::inspect(data);
+    /// Refuse data that must not reach the selected printer.
+    fn check_data(&self, data: &[u8]) -> Result<(), String> {
+        let report = check_data(data)?;
         if report.has(guard::Class::Configuration) || report.has(guard::Class::NvWrite) {
-            return Err(refusal);
+            self.refuse_stored_changes()?;
         }
         Ok(())
     }
 
     /// Send `data` to the selected printer in one write.
     ///
-    /// Refused before the printer is opened: no data at all, and data that
-    /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
-    /// searched for further on, where it can be part of an image. Data that
-    /// changes stored settings or logos is refused unless the printer is
-    /// connected by USB.
+    /// Refused before the printer is opened: no data at all, and data in
+    /// which the printer can take `1F 77` for a command (see
+    /// [`guard::Class::Forbidden`]). The pair is allowed inside an image or a
+    /// code. Data that changes stored settings or logos is refused unless the
+    /// printer is connected by USB.
+    ///
+    /// Nothing else is refused here. A front end that sends data from outside
+    /// the program must follow [`guard::Report::policy`] itself.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
         self.write_logged_as(backend, data, format_hex(data))
     }
@@ -1236,8 +1236,7 @@ impl App {
         data: &[u8],
         entry: String,
     ) -> Result<(), String> {
-        check_data(data)?;
-        self.check_stored_changes(data)?;
+        self.check_data(data)?;
         let queue = raw_queue::is_queue_printer(self.require_printer()?);
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
@@ -1277,8 +1276,7 @@ impl App {
     ) -> Result<Vec<u8>, String> {
         const MOST: usize = 4096;
         const PAUSE: Duration = Duration::from_millis(200);
-        check_data(data)?;
-        self.check_stored_changes(data)?;
+        self.check_data(data)?;
         let mut conn = self.open(backend)?;
         conn.drain_input()?;
         let mut answer = conn
@@ -1634,17 +1632,24 @@ pub enum Beep {
     Long,
 }
 
-/// Refuse data that [`App::write`] must not send.
-fn check_data(data: &[u8]) -> Result<(), String> {
+/// Refuse data that must not reach any printer. Returns what else is in it.
+fn check_data(data: &[u8]) -> Result<guard::Report, String> {
     if data.is_empty() {
         return Err("There is nothing to send.".into());
     }
-    let mut command = data;
-    while let Some(rest) = command.strip_prefix(b"\x1B@") {
-        command = rest;
+    let report = guard::inspect(data);
+    let forbidden = report
+        .findings()
+        .iter()
+        .find(|f| f.class == guard::Class::Forbidden);
+    if let Some(finding) = forbidden {
+        return Err(format!(
+            "Nothing was sent. The bytes 1F 77 at byte {} are a command of other models (Wi-Fi or \
+             76 mm paper mode) and must not reach an RP332.",
+            finding.offset
+        ));
     }
-    // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
-    rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())
+    Ok(report)
 }
 
 /// Sent bytes as hex for the log, with the prefix `TX`.
@@ -4349,14 +4354,16 @@ mod tests {
     }
 
     #[test]
-    fn writes_never_start_with_1f_77() {
+    fn writes_never_hold_1f_77_as_a_command() {
         let (mut app, mut backend) = app_with_one("guard");
         assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
         assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
         assert!(app.send_hex(&mut backend, "1B 40 1F 77 01").is_err());
         assert!(app.send_hex(&mut backend, "1B 40 1B 40 1F 77").is_err());
+        let err = app.send_text(&mut backend, "Hello\n\x1F\x77").unwrap_err();
+        assert!(err.contains("at byte 6"), "{err}");
         assert!(backend.written().is_empty());
-        // Further on the pair can be image data.
+        // The pair can be image data.
         app.send_hex(&mut backend, "1B 40 1D 76 30 00 02 00 01 00 1F 77")
             .unwrap();
     }

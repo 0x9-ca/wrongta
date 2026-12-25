@@ -46,7 +46,7 @@ const CHUNK: usize = 64 * 1024;
 /// start to print before it has the whole document, so the error does not
 /// promise that nothing came out.
 ///
-/// Data that starts with `1F 77` is refused, as in
+/// Data with `1F 77` as a command is refused, as in
 /// [`App::write`](crate::App::write).
 pub fn send(queue: &str, document: &str, data: &[u8]) -> Result<u32, String> {
     crate::check_data(data)?;

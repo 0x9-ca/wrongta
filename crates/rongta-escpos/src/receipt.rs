@@ -607,9 +607,8 @@ fn parse_style<'a>(
 
 /// The directives that print something or act on the printer.
 ///
-/// To add one, for example `@pdf417`, parse its arguments here into a new
-/// `Content`, list its pattern in `Content::patterns` and write the command
-/// in `Writer::content`.
+/// To add one, parse its arguments here into a new `Content`, list its
+/// pattern in `Content::patterns` and write the command in `Writer::content`.
 fn parse_content(name: &str, args: &str, columns: Option<&Vec<Column>>) -> Result<Content, String> {
     let required = |what: &str| {
         if args.is_empty() {
