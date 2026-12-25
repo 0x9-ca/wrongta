@@ -397,11 +397,7 @@ impl Inputs {
             .collect();
         let ours = |queue: &jobs::Queue| {
             queue.driver.to_ascii_lowercase().contains("rongta")
-                || app
-                    .printers
-                    .iter()
-                    .filter_map(|p| p.usb_port.as_deref())
-                    .any(|port| queue.uses_port(port))
+                || app.printers.iter().any(|p| diagnose::prints_to(queue, p))
         };
         Inputs {
             version: env!("CARGO_PKG_VERSION").into(),

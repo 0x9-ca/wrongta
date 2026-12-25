@@ -66,7 +66,8 @@ pub struct QueueFacts {
 /// Everything [`diagnose`] looks at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
-    /// Name of the printer, only for display ([`UsbPrinter::port_name`]).
+    /// Name of the printer ([`UsbPrinter::port_name`]). It also tells a
+    /// Windows queue ([`raw_queue`](crate::raw_queue)) from a printer.
     pub printer: String,
     pub presence: Presence,
     /// A network printer has no USB port and no queue that can be matched.
@@ -79,7 +80,7 @@ pub struct Facts {
     /// yet ([`rongta_usb::not_allowed_printers`]).
     pub blocked_usb_ids: Vec<(u16, u16)>,
     pub spooler: Spooler,
-    /// The queues on the printer's port.
+    /// The queues on the printer's port, or the queue that stands for it.
     pub queues: Result<Vec<QueueFacts>, String>,
     /// The current user's default printer.
     pub default_printer: Option<String>,
@@ -278,7 +279,25 @@ impl Rules<'_> {
         }
     }
 
+    /// The name of the queue when that is all that is known of the printer.
+    fn only_queue(&self) -> Option<&str> {
+        crate::raw_queue::queue_of_port(&self.facts.printer)
+    }
+
     fn status(&mut self) {
+        if self.only_queue().is_some() {
+            // Asking again would never help.
+            self.add(
+                Severity::Info,
+                "status-not-read",
+                "The printer itself cannot be asked",
+                "Windows only prints through a queue, so the paper, the cover and the cutter were \
+                 not checked.",
+                format!("If nothing comes out of the printer: {CHECK_PRINTER}"),
+                None,
+            );
+            return;
+        }
         let report = match &self.facts.status {
             StatusFact::NotAsked if self.facts.network => {
                 self.add(
@@ -476,7 +495,7 @@ impl Rules<'_> {
         if facts.spooler == Spooler::Stopped {
             return;
         }
-        let Some(port) = facts.usb_port.as_deref() else {
+        if self.only_queue().is_none() && facts.usb_port.is_none() {
             self.add(
                 Severity::Problem,
                 "no-usb-port",
@@ -487,7 +506,7 @@ impl Rules<'_> {
                 Some(Fix::Refresh),
             );
             return;
-        };
+        }
         let queues = match &facts.queues {
             Ok(queues) => queues,
             Err(reason) => {
@@ -503,6 +522,18 @@ impl Rules<'_> {
             }
         };
         if queues.is_empty() {
+            if let Some(name) = self.only_queue() {
+                self.add(
+                    Severity::Problem,
+                    "queue-missing",
+                    format!("Windows has no print queue named {name}"),
+                    "It was removed or has another name now.",
+                    "Choose another queue, or install the driver and create a print queue.",
+                    None,
+                );
+                return;
+            }
+            let port = facts.usb_port.as_deref().unwrap_or_default();
             self.add(
                 Severity::Problem,
                 "no-queue",
@@ -840,16 +871,11 @@ pub fn gather(printer: &UsbPrinter, status: StatusFact) -> Facts {
     } else {
         queue_facts(|queue| prints_to(queue, printer))
     };
-    // The port of a queue that stands for its printer.
-    let queue_port = match (&queues, crate::raw_queue::is_queue_printer(printer)) {
-        (Ok(queues), true) => queues.iter().flat_map(|q| &q.queue.ports).next().cloned(),
-        _ => None,
-    };
     Facts {
         printer: printer.port_name.clone(),
         presence: Presence::Found,
         network,
-        usb_port: printer.usb_port.clone().or(queue_port),
+        usb_port: printer.usb_port.clone(),
         serial_conflict: printer.serial_conflict,
         blocked_usb_ids: blocked_usb_ids(),
         spooler: spooler_state(),
@@ -882,7 +908,7 @@ pub fn gather_missing(name: &str) -> Facts {
 }
 
 /// Whether documents in `queue` come out of `printer`.
-fn prints_to(queue: &Queue, printer: &UsbPrinter) -> bool {
+pub(crate) fn prints_to(queue: &Queue, printer: &UsbPrinter) -> bool {
     match crate::raw_queue::queue_name(printer) {
         Some(name) => queue.name.eq_ignore_ascii_case(name),
         None => printer
@@ -1378,6 +1404,30 @@ mod tests {
             let printer = backend.printers().unwrap().remove(0);
             assert_eq!(prints_to(&queue, &printer), same);
         }
+    }
+
+    #[test]
+    fn a_windows_queue_gets_no_advice_about_usb_or_the_status() {
+        use crate::monitor::{evaluate, Health};
+        let mut backend = crate::raw_queue::QueueBackend::new("Till".into());
+        let printer = backend.printers().unwrap().remove(0);
+        let refused = StatusFact::Refused("nothing can be read".into());
+        let mut facts = Facts {
+            queues: healthy().queues,
+            default_printer: healthy().default_printer,
+            spooler: Spooler::Running,
+            ..gather(&printer, refused)
+        };
+        assert_eq!(codes(&facts), ["ok", "status-not-read"]);
+        assert!(diagnose(&facts).iter().all(|a| a.fix != Some(Fix::QueryStatus)));
+        let verdict = evaluate(&facts, &Limits::default());
+        assert_eq!((verdict.health, verdict.connected), (Health::Ok, None));
+        with_documents(&mut facts, &[(PAPEROUT, 900)]);
+        assert_eq!(codes(&facts)[0], "document-fault");
+        facts.queues = Ok(Vec::new());
+        let advice = diagnose(&facts);
+        assert_eq!(advice[0].code, "queue-missing");
+        assert!(advice[0].title.contains("Till"), "{}", advice[0].title);
     }
 
     #[test]
