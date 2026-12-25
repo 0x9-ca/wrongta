@@ -100,8 +100,9 @@ pub(crate) struct Cli {
     pub(crate) quiet: bool,
     /// Longest wait for the printer in milliseconds (1 to 3600000): until
     /// another program lets go of it, for one answer, and for one write.
-    /// Large data gets one second more for every 16 KiB. `status` asks up to
-    /// four questions but gives up at the first one without an answer.
+    /// Over USB, large data gets one second more for every 16 KiB. `status`
+    /// asks up to four questions but gives up at the first one without an
+    /// answer.
     #[arg(
         long,
         global = true,

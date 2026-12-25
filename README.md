@@ -423,7 +423,7 @@ with 1 for a wrong option or when its window cannot open.
 |---|---|
 | `--json` | One JSON document on stdout with `ok`, `notes`, `warnings`, `error` and the result. In an error, `kind` names the reason and `exit_status` the number above |
 | `--quiet` | Only results, warnings and errors |
-| `--timeout MS` | Longest wait for the printer, 3000 if not given. Large data gets more |
+| `--timeout MS` | Longest wait for the printer, 3000 if not given. Over USB, large data gets more |
 | `--yes` | Do what would be asked, for `print`, `send`, `query`, `identify`, `logos`, `restore` and `uninstall` |
 
 Results go to stdout, messages to stderr. In a script:
