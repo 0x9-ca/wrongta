@@ -446,8 +446,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$SIGN_PFX_B64" ]]; then
-            if [[ "$SIGNING_REQUIRED" == true ]]; then
-              echo "::error::SIGNING_REQUIRED is true, but WINDOWS_SIGNING_PFX_BASE64 is empty or missing"
+            # Any other value, such as TRUE or 1, was also meant to protect.
+            if [[ -n "$SIGNING_REQUIRED" && "$SIGNING_REQUIRED" != false ]]; then
+              echo "::error::SIGNING_REQUIRED is set, but WINDOWS_SIGNING_PFX_BASE64 is empty or missing"
               exit 1
             fi
             echo "::notice::no signing certificate configured; the release is unsigned"
