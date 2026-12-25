@@ -812,7 +812,8 @@ impl App {
             .flatten()
             .map(|id| id.port_name())
             .filter(|name| *name != printer.port_name)
-            .find_map(|name| read_profile(&self.settings_dir.join(settings_file_name(&name))))
+            .filter_map(|name| read_profile(&self.settings_dir.join(settings_file_name(&name))))
+            .find(|p| matches!(p.state, ProfileState::Complete | ProfileState::Partial))
     }
 
     /// Use the settings of `profile`, read from another file, as unsaved
@@ -843,11 +844,9 @@ impl App {
     /// successful save, or once [`App::load_warnings`] was cleared.
     ///
     /// Nothing is lost when a front end saves all the same: the file is
-    /// copied first, and a file that cannot be read is not replaced. But the
-    /// settings then hold defaults in place of the values that were not
-    /// loaded, so a front end should say so first, and a command that
-    /// changes a single value should refuse when the state is
-    /// [`ProfileState::Unreadable`].
+    /// copied first, and a save is refused while a file cannot be read. But
+    /// the settings then hold defaults in place of the values that were not
+    /// loaded, so a front end should say so first.
     pub fn profile_problem(&self) -> Option<&Profile> {
         self.loaded
             .as_ref()
@@ -947,7 +946,10 @@ impl App {
     ///   ([`SavedProfile::taken_over`]), except after an import or a reset
     ///   ([`App::replace_settings`], [`App::reset_settings`]), where the
     ///   file is copied instead;
-    /// * a file that exists but cannot be read is not replaced (an error).
+    /// * a file that exists but cannot be read is not replaced (an error);
+    /// * settings that are defaults only because the default profile, or the
+    ///   file of an earlier version, could not be read are not saved under
+    ///   the printer's name (an error, except after an import or a reset).
     pub fn save_profile(&mut self) -> Result<SavedProfile, String> {
         let port = self.require_printer()?.port_name.clone();
         let saved = self.store(self.settings_path(&port), true)?;
@@ -964,6 +966,22 @@ impl App {
         let mut settings = self.settings.clone();
         let mut taken_over = Vec::new();
         let mut text = String::new();
+        if let Some(source) = self
+            .loaded
+            .as_ref()
+            .filter(|p| own && !self.replace_all && p.path != path)
+            .filter(|p| p.state == ProfileState::Unreadable)
+        {
+            // The new file would be used from then on, so nobody would see
+            // again that the values of the other one are missing in it.
+            return Err(format!(
+                "nothing was saved, because {} would then hold default values in place of those in \
+                 {}, which could not be read. Close the program that uses that file, or move it to \
+                 another folder, then load the settings again",
+                path.display(),
+                source.path.display()
+            ));
+        }
         let loaded = self.loaded.as_ref().filter(|p| own && p.path == path);
         let copy = user_files::update(&self.settings_dir, &path, |old| {
             let keep_old = match old {
@@ -3362,6 +3380,38 @@ mod tests {
     }
 
     #[test]
+    fn a_save_does_not_hide_a_profile_that_was_not_read() {
+        // The settings of a printer without its own profile come from the
+        // default profile, or from a file with the name v0.2.0 used.
+        for source in ["default.ini", "RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"] {
+            let dir = temp_dir("hidden");
+            std::fs::create_dir_all(dir.join(source)).unwrap();
+            let p = printer_at(Some("NEW1"), "5&2a5d1e1&0&2");
+            let own = dir.join(settings_file_name(&p.port_name));
+            let mut app = App::new(&dir);
+            app.refresh(&mut MockBackend::new(vec![p])).unwrap();
+            assert_eq!(app.profile_problem().unwrap().state, ProfileState::Unreadable);
+            app.set_setting("density", SettingValue::Number(3)).unwrap();
+            let error = app.save_profile().unwrap_err();
+            assert!(error.contains(source), "{error}");
+            assert!(app.has_unsaved_changes() && !own.exists());
+            // Settings chosen as a whole hide nothing by accident.
+            app.reset_settings();
+            app.save_profile().unwrap();
+            assert!(own.exists());
+            // The file can be read again: its values are the base.
+            std::fs::remove_file(&own).unwrap();
+            std::fs::remove_dir(dir.join(source)).unwrap();
+            std::fs::write(dir.join(source), precious_profile()).unwrap();
+            app.reload_settings().unwrap();
+            app.set_setting("density", SettingValue::Number(9)).unwrap();
+            app.save_profile().unwrap();
+            assert_eq!(text_of("wifi_ssid", &read_profile(&own).unwrap().settings), "shop");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn a_change_by_another_program_is_not_undone() {
         let (mut app, _, file) = app_with_profile("merge", precious_profile().as_bytes());
         app.set_setting("density", SettingValue::Number(9)).unwrap();
@@ -3551,6 +3601,11 @@ mod tests {
                 let other = app.other_identity_profile().unwrap();
                 assert_eq!(other.path, dir.join("RongtaUSB_PORT_SN-A1.ini"));
                 assert!(app.log.iter().any(|e| e.message.contains("They were not loaded")));
+                // A file without any values is not offered.
+                let text = std::fs::read(&other.path).unwrap();
+                std::fs::write(&other.path, "").unwrap();
+                assert!(app.other_identity_profile().is_none());
+                std::fs::write(&other.path, text).unwrap();
                 app.use_profile(other);
                 assert!(app.has_unsaved_changes());
                 assert_eq!(app.settings.get_u32("density"), 3);
