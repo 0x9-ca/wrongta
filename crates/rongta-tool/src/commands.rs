@@ -3,6 +3,7 @@
 mod actions;
 mod device;
 mod driver;
+mod emulate;
 mod gui;
 mod health;
 mod identify;
@@ -65,6 +66,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Logos { action } => logos::logos(cli, target, action),
         Command::Decode(source) => inspect::decode(source),
         Command::Render(args) => inspect::render(args),
+        Command::Emulate(args) => emulate::emulate(args),
         Command::Monitor { action } => uninstall::monitor(action),
         Command::Gui { demo } => gui::launch(target, *demo),
         Command::Install(args) => install::install(args),

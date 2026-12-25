@@ -248,6 +248,15 @@ pub(crate) enum Command {
     /// The letters look different on real paper. Warnings name what a printer
     /// does that the drawing does not show.
     Render(RenderArgs),
+    /// Be a network printer: receive what other programs print, and save or
+    /// show it instead of printing.
+    ///
+    /// Every connection is one document. Programs that only ask for the status
+    /// get an answer and make no document. With --json every event is a
+    /// document on a line of its own. Stop it with Ctrl+C.
+    ///
+    /// Try it with a second terminal: `wrongta-tool test --host 127.0.0.1`.
+    Emulate(EmulateArgs),
     /// Show the printer's manufacturer, model and serial (parsed from its
     /// IEEE-1284 ID), VID/PID, device path and port.
     Id,
@@ -482,6 +491,7 @@ impl Command {
             Command::Monitor { .. }
             | Command::Decode(_)
             | Command::Render(_)
+            | Command::Emulate(_)
             | Command::Install(_)
             | Command::Identify { .. }
             | Command::SerialFlag { .. }

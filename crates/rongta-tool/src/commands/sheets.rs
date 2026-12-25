@@ -6,7 +6,7 @@ use rongta_escpos::{Align, CutMode, EscPos};
 
 use super::layout::print;
 use crate::cli::{Cli, NameSlipArgs, TestArgs};
-use crate::drawing::draw;
+use crate::drawing::draw_quietly;
 use crate::error::{Failure, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, out};
@@ -51,7 +51,7 @@ fn receipt() -> Vec<u8> {
 fn list_sheets(width_dots: u16) -> Outcome {
     let mut sheets: Vec<Json> = Vec::new();
     for sheet in Sheet::ALL {
-        let page = draw(&sheet.build(width_dots), width_dots)?;
+        let page = draw_quietly(&sheet.build(width_dots), width_dots)?;
         let length = page.paper_dots().div_ceil(DOTS_PER_CM);
         out!("{:<10} {}, {length} cm of paper", sheet.id(), sheet.title());
         out!("{:<10} {}", "", sheet.help());

@@ -7,13 +7,18 @@ use rongta_image::Raster;
 use crate::error::Outcome;
 use crate::output::warning;
 
-/// Draw `data` and mention what the drawing leaves out.
-pub(crate) fn draw(data: &[u8], width_dots: u16) -> Outcome<Page> {
+/// Draw `data` without a word.
+pub(crate) fn draw_quietly(data: &[u8], width_dots: u16) -> Result<Page, String> {
     let options = Options {
         width_dots,
         ..Options::default()
     };
-    let page = render(data, &options).map_err(|e| format!("cannot draw this: {e}"))?;
+    render(data, &options).map_err(|e| format!("cannot draw this: {e}"))
+}
+
+/// Draw `data` and mention what the drawing leaves out.
+pub(crate) fn draw(data: &[u8], width_dots: u16) -> Outcome<Page> {
+    let page = draw_quietly(data, width_dots)?;
     for note in page.notes() {
         warning!("{note}");
     }

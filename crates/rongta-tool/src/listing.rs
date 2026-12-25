@@ -57,7 +57,7 @@ fn texts(command: &Command<'_>, passwords: Passwords) -> (String, String) {
 }
 
 /// What the program does with the data, as a stable name for scripts.
-fn policy_name(policy: Policy) -> &'static str {
+pub(crate) fn policy_name(policy: Policy) -> &'static str {
     match policy {
         Policy::Send => "send",
         Policy::Warn => "warn",
@@ -66,7 +66,7 @@ fn policy_name(policy: Policy) -> &'static str {
     }
 }
 
-fn findings_json(data: &[u8]) -> Vec<Json> {
+pub(crate) fn findings_json(data: &[u8]) -> Vec<Json> {
     inspect(data)
         .findings()
         .iter()
