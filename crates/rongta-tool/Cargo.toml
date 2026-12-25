@@ -23,8 +23,13 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 
 [target.'cfg(windows)'.dependencies]
-# `gui` must not hand its pipes to the program it starts.
-windows-sys = { workspace = true, features = ["Win32_Foundation"] }
+# `gui` must not hand its pipes to the program it starts, and `files`
+# looks at the access list of a file before it replaces it.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
 
 [dev-dependencies]
 # The rule for port names, to check the names that `ports` prints.

@@ -89,6 +89,33 @@ fn a_backup_brings_every_setting_back() {
         .contains("valid backup"));
 }
 
+/// The file would hold the defaults and look like a backup of the settings.
+#[test]
+fn a_backup_is_refused_when_the_settings_are_under_another_name() {
+    let tool = Tool::new();
+    let other = rongta_app::settings_file_name("RongtaUSB PORT:ID-5&2a5d1e1&0&1");
+    std::fs::create_dir_all(tool.settings()).unwrap();
+    let profile = tool.settings().join(other);
+    std::fs::write(&profile, "[base]\npaper_width=58\n").unwrap();
+    let file = tool.file("till.txt");
+    let path = file.to_str().unwrap();
+    let backup = ["--simulate", "ok", "backup", path];
+    let run = tool.fails(&backup, 1, "nothing was saved");
+    for command in ["settings import --id", "settings save --id \"serial:DEMO0001\""] {
+        assert!(run.err.contains(command), "{run:?}");
+    }
+    assert!(!file.exists());
+
+    // Either answer is enough.
+    simulated(&tool, &["settings", "import", "--file", profile.to_str().unwrap()]);
+    simulated(&tool, &["backup", path]);
+    assert!(text(&file).contains("paper_width=58"));
+    std::fs::remove_file(tool.settings().join("RongtaUSB_PORT_SN-DEMO0001.ini")).unwrap();
+    simulated(&tool, &["settings", "save", "--id", "serial:DEMO0001"]);
+    simulated(&tool, &["backup", path]);
+    assert!(text(&file).contains("paper_width=80"));
+}
+
 #[test]
 fn a_replacement_printer_keeps_its_addresses_unless_told() {
     let tool = tool_with_settings();

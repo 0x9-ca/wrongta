@@ -650,7 +650,10 @@ tested on an RP332 with narrow paper.
 * A printer can get another port name while it stays connected, for example
   when a second one with the same serial number is connected. It stays
   selected and keeps unsaved edits. Settings saved under its other name are
-  mentioned and not loaded, because they can belong to the second printer.
+  mentioned and not loaded, because they can belong to the second printer. The
+  window offers to load them, the settings commands and the printer property
+  page show a warning, and `backup` stops, because its file would hold defaults
+  and look complete.
 * A status query drains pending input before each `DLE EOT n` request.
   Each register requires exactly one valid byte. An invalid answer gets
   one retry, and the next register is read in any case. A timeout or another
@@ -1202,6 +1205,10 @@ of the program:
   line.
 * **Secrets** need an option (`--with-secrets`), and a password can come from
   stdin.
+* **Files** (`files::replace`) are replaced in one step by a new file and keep
+  their access rights. On Windows a file with an access list of its own is
+  written in place instead, because a new file would get the list of the folder.
+  A read-only file is refused. A device such as `NUL` is written directly.
 * `gui` starts `wrongta-gui` from the tool's own folder or from
   `%ProgramFiles%\Wrongta`, on Windows never through `PATH`.
 * `emulate` is a network printer for trials. It listens on this PC only by default,

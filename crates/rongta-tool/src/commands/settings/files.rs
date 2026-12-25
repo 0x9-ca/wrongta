@@ -6,7 +6,7 @@ use rongta_app::backup::{self, Addresses, Bundle};
 use rongta_app::App;
 use rongta_settings::{ini, ConfigGroup, PrinterSettings};
 
-use super::{changes_json, other_printer, print_changes, report_saved, Profile};
+use super::{changes_json, other_printer, print_changes, report_saved, OtherName, Profile};
 use crate::error::Outcome;
 use crate::json::object;
 use crate::output::{self, detail, note, out, warning};
@@ -248,6 +248,9 @@ fn other_app(source: &App, target: &Target, wanted: &str) -> Outcome<App> {
     app.select(0);
     for warning in &app.load_warnings {
         warning!("{warning}");
+    }
+    if let Some(found) = OtherName::find(&app) {
+        warning!("{}", found.notice);
     }
     let unreadable = app
         .profile_problem()
