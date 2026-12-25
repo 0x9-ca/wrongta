@@ -84,6 +84,24 @@ pub(crate) fn consent(question: &str, yes: bool) -> Outcome {
     }
 }
 
+/// Ask before something that changes the printer itself. A plain yes is
+/// typed too easily, so the user has to type `name`. With `--json` there is
+/// no question, because the text that belongs to it is not shown.
+pub(crate) fn consent_by_name(name: &str) -> Outcome {
+    if output::json() || !interactive() {
+        return Err(Failure::usage(format!(
+            "nothing was sent: this needs a confirmation. Add --confirm {name} to confirm it on the \
+             command line, or run the command without --json in a terminal"
+        )));
+    }
+    let typed = answer_to(&format!("Type {name} to send this, or anything else to cancel: "));
+    if typed.is_some_and(|line| line.trim() == name) {
+        Ok(())
+    } else {
+        Err("cancelled, nothing was sent".into())
+    }
+}
+
 /// One line without its end. An incomplete line is no answer, and the rest of
 /// an oversized one is discarded so that it cannot answer the next question.
 fn read_line(mut input: impl BufRead) -> Option<String> {

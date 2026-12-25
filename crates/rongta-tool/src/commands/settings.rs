@@ -1,315 +1,337 @@
 //! `settings`: the saved settings of a printer.
+//!
+//! The settings are the INI profile of the user who runs the program. The
+//! legacy store `HKLM\SOFTWARE\wrongta\Ports` is neither read nor written.
 
-use rongta_app::{default_settings_dir, App, Backend};
-use rongta_settings::Section;
+mod change;
+mod files;
+mod group;
+mod show;
 
-use crate::cli::{Cli, SettingsAction};
-use crate::error::Outcome;
-use crate::output::{out, warning};
-use crate::target::Target;
+use rongta_app::backup::SettingChange;
+use rongta_app::{default_settings_dir, App, ProfileState, SavedProfile};
+use rongta_usb::{DeviceId, UsbPrinter, PORT_PREFIX};
 
-/// Build an [`App`] for the settings commands.
-///
-/// Load the user's INI profile for the selected printer or the default
-/// profile when no printer is connected. With several printers connected,
-/// the caller must select one with `--port` or `--id`.
-pub(crate) fn settings_app(cli: &Cli, target: &Target) -> Outcome<(App, Box<dyn Backend>)> {
-    let selector = target.selector();
-    let mut app = App::new(default_settings_dir());
-    app.timeout = cli.timeout();
-    let mut backend = target.backend()?;
-    if let Err(e) = app.refresh(backend.as_mut()) {
-        if selector.is_explicit() {
-            return Err(e.into());
-        }
-        warning!("{e}; using the default profile");
-    }
-    if selector.is_explicit() || !app.printers.is_empty() {
-        let index = target.choose(&app.printers)?;
-        app.select(index);
-    }
-    for warning in &app.load_warnings {
-        warning!("{warning}");
-    }
-    // The settings are this user's profile only: the legacy store
-    // HKLM\SOFTWARE\wrongta\Ports is neither read nor written.
-    Ok((app, backend))
-}
+use crate::cli::{Cli, SettingsAction, SettingsArgs};
+use crate::error::{Failure, Kind, Outcome};
+use crate::json::{object, Json};
+use crate::output::{self, note, out, warning};
+use crate::select::{select_index, Selector};
+use crate::target::{Device, Target};
 
-/// Store the current settings in the user's profile: the selected port's
-/// INI file, or the default profile without a printer. Returns the port.
-pub(crate) fn save_local(app: &mut App) -> Result<Option<String>, String> {
-    match app.selected_printer().map(|p| p.port_name.clone()) {
-        Some(port) => {
-            app.save_settings()?;
-            out!("saved settings to {}", app.settings_path(&port).display());
-            Ok(Some(port))
+pub(crate) fn settings(cli: &Cli, target: &Target, args: &SettingsArgs) -> Outcome {
+    // Everything that can be wrong on the command line is checked before
+    // the printers are listed.
+    let whose = Whose::new(target, args)?;
+    match &args.action {
+        SettingsAction::Describe { setting } => show::describe(setting.as_deref()),
+        SettingsAction::Validate { file } => files::validate(file),
+        SettingsAction::List | SettingsAction::Load => {
+            show::list(&Profile::open(cli, target, whose)?)
         }
-        None => {
-            app.save_default_settings()?;
-            out!(
-                "saved the default profile to {}",
-                app.default_profile_path().display()
-            );
-            Ok(None)
+        SettingsAction::Get {
+            setting,
+            with_secrets,
+        } => {
+            let def = show::readable(setting, *with_secrets)?;
+            show::get(&Profile::open(cli, target, whose)?, def)
         }
-    }
-}
-
-/// Store the settings in the user's profile (see [`save_local`]).
-pub(crate) fn persist(app: &mut App) -> Result<(), String> {
-    save_local(app).map(|_| ())
-}
-
-pub(crate) fn print_settings(app: &App) {
-    for section in Section::ALL {
-        out!("[{}]", section.key());
-        for def in rongta_settings::defs_in(section) {
-            out!("  {:<28} {}", def.id, app.settings.display(def.id));
+        SettingsAction::Diff { file, printer } => {
+            let other = file.as_deref().map(files::SettingsFile::read).transpose()?;
+            let profile = Profile::open(cli, target, whose)?;
+            files::diff(&profile, target, other.as_ref(), printer.as_deref())
         }
-    }
-}
-
-pub(crate) fn set_one(
-    app: &mut App,
-    id: &str,
-    value: &str,
-    apply: bool,
-    send: impl FnOnce(&mut App, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    use rongta_settings::{Apply, ConfigGroup};
-
-    let parsed = rongta_settings::parse_value(id, value)?;
-    let def = rongta_settings::def(id).ok_or_else(|| format!("unknown setting {id}"))?;
-    let queue = def.in_queue();
-    if queue && (!apply || def.action) {
-        let scope = match def.queue_store() {
-            Some(rongta_settings::QueueStore::PrinterProperty) => " --all-users",
-            _ => "",
-        };
-        return Err(format!(
-            "The Windows queue keeps this setting. To change it, run \
-             `wrongta-tool queue-settings <queue> --set {id}=OPTION{scope}`. \
-             The command without --set lists the options."
-        ));
-    }
-    if apply {
-        match def.apply {
-            Apply::Config => {
-                let group = ConfigGroup::ALL
-                    .into_iter()
-                    .find(|group| group.ids().contains(&id))
-                    .ok_or_else(|| format!("No configuration group is defined for {id}."))?;
-                let label = group.label();
-                return Err(format!(
-                    "Only the GUI sends settings for the {label} group because it shows the exact \
-                     bytes and a warning before sending anything. Check all values in the group \
-                     first, then use the GUI's \"Apply {label}\" button."
-                ));
-            }
-            Apply::Unsupported => return Err(format!("The RP332 does not support {id}.")),
-            Apply::Stored => {
-                return Err(format!("The profile stores {id} without a printer command."));
-            }
-            Apply::Composite => {
-                return Err(format!("The mode settings contain no command for {id}."));
-            }
-            Apply::EscPos if def.action => {
-                return Err(format!("{id} triggers a physical action that --apply cannot send."));
-            }
-            Apply::EscPos => {}
+        SettingsAction::Set { pairs, apply } => {
+            let changes = change::Changes::parse(pairs, *apply)?;
+            change::set(&mut Profile::open(cli, target, whose)?, &changes)
         }
-        app.require_printer()?;
-    }
-    app.set_setting(id, parsed)?;
-    let mut data = Vec::new();
-    if apply {
-        let command = rongta_settings::escpos_command(id, app.settings.get_u32(id), &app.settings)
-            .filter(|bytes| !bytes.is_empty())
-            .ok_or_else(|| format!("No printer command is available for this value of {id}."))?;
-        data = app.settings.to_escpos();
-        if queue {
-            data.extend_from_slice(&command);
+        SettingsAction::Apply => change::apply(&mut Profile::open(cli, target, whose)?),
+        SettingsAction::SendGroup { group, confirm } => {
+            group::check_confirmation(*group, *confirm)?;
+            group::send(
+                &mut Profile::open(cli, target, whose)?,
+                *group,
+                confirm.is_some(),
+            )
         }
-    }
-    if !queue {
-        save_local(app)?;
-    }
-    out!("{}", app.setting_label(id));
-    if apply {
-        send(app, &data)?;
-        if queue {
-            out!(
-                "The tool sent the profile's mode settings and {id} to the printer. \
-                 The Windows queue stores {id}, so this command did not save it."
-            );
-        } else {
-            out!("The tool sent the profile's mode settings, including {id}, to the printer.");
+        SettingsAction::Save => {
+            let mut profile = Profile::open(cli, target, whose)?;
+            profile.save()
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn settings_command(cli: &Cli, target: &Target, action: &SettingsAction) -> Outcome {
-    let (mut app, mut backend) = settings_app(cli, target)?;
-    match action {
-        SettingsAction::List => {
-            print_settings(&app);
-            Ok(())
-        }
-        SettingsAction::Apply => {
-            let port = app.require_printer()?.port_name.clone();
-            app.apply_settings(backend.as_mut())?;
-            out!("The tool sent the profile's mode settings to {port}.");
-            Ok(())
-        }
-        SettingsAction::Save => Ok(persist(&mut app)?),
-        SettingsAction::Load => {
-            let port = app.require_printer()?.port_name.clone();
-            if let Some(profile) = app.load_profile(&port) {
-                out!("profile: {}", profile.path.display());
-            } else {
-                out!(
-                    "profile: none saved for {port} (using {})",
-                    app.default_profile_path().display()
-                );
-            }
-            print_settings(&app);
-            Ok(())
-        }
-        SettingsAction::Export { file } => {
-            std::fs::write(file, app.settings.to_ini())
-                .map_err(|e| format!("cannot write {file}: {e}"))?;
-            out!("wrote {file}");
+        SettingsAction::Reset => {
+            let mut profile = Profile::open(cli, target, whose)?;
+            profile.app().reset_settings();
+            profile.save()?;
+            note!("settings reset to defaults");
             Ok(())
         }
         SettingsAction::Import { file } => {
-            let text =
-                std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
-            let (settings, notes) = rongta_settings::PrinterSettings::from_ini_with_notes(&text)
-                .map_err(|e| format!("cannot import {file}: {e}"))?;
-            for note in notes {
-                warning!("{note}");
+            let new = files::SettingsFile::read(file)?;
+            files::import(&mut Profile::open(cli, target, whose)?, &new)
+        }
+        SettingsAction::Export { file, with_secrets } => {
+            if file == "-" && output::json() {
+                return Err(Failure::usage(
+                    "--json cannot be used with `--file -`: both write to stdout",
+                ));
             }
-            app.settings = settings;
-            app.dirty = true;
-            out!("imported {file}");
-            Ok(persist(&mut app)?)
+            files::export(&Profile::open(cli, target, whose)?, file, *with_secrets)
         }
-        SettingsAction::Set {
-            setting: id,
-            value,
-            apply,
-        } => Ok(set_one(&mut app, id, value, *apply, |app, data| {
-            app.write(backend.as_mut(), data)
-        })?),
-        SettingsAction::Reset => {
-            app.reset_settings();
-            out!("settings reset to defaults");
-            Ok(persist(&mut app)?)
-        }
+        SettingsAction::Copy { to } => files::copy(&Profile::open(cli, target, whose)?, target, to),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rongta_usb::UsbPrinter;
+/// Whose settings a command uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// `--default`: the default profile, whatever is connected.
+    Default,
+    /// The profile of the chosen or only printer. Without a printer the
+    /// default profile.
+    PrinterOrDefault,
+    /// The profile of the chosen or only printer, which has to be connected.
+    Printer,
+}
 
-    #[test]
-    fn queue_settings_require_apply_and_never_write_a_profile() {
-        let dir = std::env::temp_dir().join(format!("wrongta-tool-queue-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(&dir);
-        let err = set_one(&mut app, "code_page", "16", false, |_, _| unreachable!()).unwrap_err();
-        assert!(err.contains("Windows queue"));
-        assert!(err.contains("wrongta-tool queue-settings <queue> --set code_page=OPTION"));
-        assert!(err.contains("without --set lists the options"));
-        assert!(!app.default_profile_path().exists());
-        for apply in [false, true] {
-            let err = set_one(&mut app, "code_page", "invalid", apply, |_, _| unreachable!()).unwrap_err();
-            assert_eq!(err, rongta_settings::parse_value("code_page", "invalid").unwrap_err());
+impl Whose {
+    fn new(target: &Target, args: &SettingsArgs) -> Outcome<Self> {
+        let printer = match args.action {
+            SettingsAction::Apply
+            | SettingsAction::Load
+            | SettingsAction::SendGroup { .. }
+            | SettingsAction::Set { apply: true, .. } => true,
+            SettingsAction::Describe { .. }
+            | SettingsAction::Validate { .. }
+            | SettingsAction::List
+            | SettingsAction::Get { .. }
+            | SettingsAction::Diff { .. }
+            | SettingsAction::Set { apply: false, .. }
+            | SettingsAction::Save
+            | SettingsAction::Reset
+            | SettingsAction::Import { .. }
+            | SettingsAction::Export { .. }
+            | SettingsAction::Copy { .. } => false,
+        };
+        if !args.default_profile {
+            return Ok(if printer {
+                Whose::Printer
+            } else {
+                Whose::PrinterOrDefault
+            });
         }
-        assert_eq!(
-            set_one(&mut app, "code_page", "16", true, |_, _| unreachable!()).unwrap_err(),
-            "no printer connected"
-        );
-        // Actions are never part of what --apply sends.
-        for id in ["feed_mm", "cut_mode", "buzzer", "drawer_kick"] {
-            assert!(rongta_settings::in_queue(id) && rongta_settings::is_action(id), "{id}");
-            let err = set_one(&mut app, id, "1", true, |_, _| unreachable!()).unwrap_err();
-            assert!(err.contains("Windows queue"), "{id}: {err}");
+        if printer {
+            return Err(Failure::usage(
+                "--default cannot be used here: this command needs a printer. Nothing was done",
+            ));
         }
-        // The two printer properties belong to every user of the queue.
-        let err = set_one(&mut app, "panel_buttons", "on", false, |_, _| unreachable!()).unwrap_err();
-        assert!(err.contains("--set panel_buttons=OPTION --all-users"), "{err}");
-        app.printers.push(UsbPrinter::new(
-            "test".into(), "GD100000000000001".into(), 0x0fe6, 0x811e, None,
-        ));
-        app.selected = Some(0);
-        let mut sent = false;
-        set_one(&mut app, "code_page", "16", true, |app, data| {
-            sent = true;
-            let mut expected = app.settings.to_escpos();
-            expected.extend_from_slice(&[0x1b, 0x74, 16]);
-            assert_eq!(data, expected);
-            Ok(())
-        }).unwrap();
-        assert!(sent);
-        assert!(!dir.exists());
+        if *target != Target::Usb(Selector::Any) {
+            return Err(Failure::usage(
+                "--default cannot be used together with an option that chooses a printer. Nothing \
+                 was done",
+            ));
+        }
+        Ok(Whose::Default)
+    }
+}
+
+/// The settings a command works on, and the way to their printer.
+struct Profile {
+    device: Device,
+    whose: Whose,
+}
+
+impl Profile {
+    /// Load the settings. Fails when their file exists but cannot be read,
+    /// because the command would then pass on defaults as the saved values.
+    fn open(cli: &Cli, target: &Target, whose: Whose) -> Outcome<Self> {
+        let mut app = App::new(default_settings_dir());
+        app.timeout = cli.timeout();
+        let mut backend = target.backend()?;
+        if whose == Whose::Default {
+            if let Some(profile) = app.load_default_profile() {
+                app.settings = app.take_profile(profile);
+            }
+        } else {
+            if let Err(e) = app.refresh(backend.as_mut()) {
+                if whose == Whose::Printer || target.selector().is_explicit() {
+                    return Err(e.into());
+                }
+                warning!("{e}; using the default profile");
+            }
+            if whose == Whose::Printer
+                || target.selector().is_explicit()
+                || !app.printers.is_empty()
+            {
+                let index = target.choose(&app.printers)?;
+                app.select(index);
+            }
+        }
+        if let Some(notice) = app.old_profiles_notice() {
+            warning!("{notice}");
+        }
+        for warning in &app.load_warnings {
+            warning!("{warning}");
+        }
+        if let Some(problem) = app
+            .profile_problem()
+            .filter(|profile| profile.state == ProfileState::Unreadable)
+            .and_then(rongta_app::Profile::problem)
+        {
+            return Err(problem.into());
+        }
+        Ok(Profile {
+            device: Device { app, backend },
+            whose,
+        })
     }
 
-    #[test]
-    fn local_settings_still_save_and_apply_requires_a_printer_before_saving() {
-        let dir = std::env::temp_dir().join(format!("wrongta-tool-local-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(&dir);
-        for (id, value, reason) in [
-            ("density", "3", "does not support"),
-            ("auto_cut", "on", "without a printer command"),
-            ("paper_width", "58", "no printer connected"),
-        ] {
-            let err = set_one(&mut app, id, value, true, |_, _| unreachable!()).unwrap_err();
-            assert!(err.contains(reason), "{err}");
-            assert!(!app.dirty);
+    fn app(&mut self) -> &mut App {
+        &mut self.device.app
+    }
+
+    /// The port name of the printer the settings are for. `None` for the
+    /// default profile.
+    fn port(&self) -> Option<&str> {
+        self.device
+            .app
+            .selected_printer()
+            .map(|p| p.port_name.as_str())
+    }
+
+    /// Where the values come from, for the user.
+    fn source(&self) -> String {
+        let app = &self.device.app;
+        let file = app.settings_source();
+        let default = app.default_profile_path();
+        match (self.port(), file) {
+            (Some(port), Some(file)) if file == default => {
+                format!("none saved for {port} (using {})", default.display())
+            }
+            (Some(port), None) => format!("none saved for {port} (using the built-in defaults)"),
+            (_, Some(file)) => file.display().to_string(),
+            (None, None) => "no default profile saved (using the built-in defaults)".into(),
         }
-        for (id, value, label) in [
-            ("black_mark", "on", "black mark"),
-            ("paper_save_top", "on", "paper save"),
-            ("print_width_mode", "80", "print width mode"),
-            ("network_dhcp", "on", "Ethernet address"),
-            ("network_mac", "02-11-22-33-44-55", "Ethernet MAC address"),
-            ("alarm_beep", "on", "sound and light alarm"),
-        ] {
-            let err = set_one(&mut app, id, value, true, |_, _| unreachable!()).unwrap_err();
-            assert_eq!(
-                err,
-                format!(
-                    "Only the GUI sends settings for the {label} group because it shows the exact \
-                     bytes and a warning before sending anything. Check all values in the group \
-                     first, then use the GUI's \"Apply {label}\" button."
-                )
+    }
+
+    /// The JSON fields that say whose settings these are.
+    fn document(&self) {
+        output::document(object! {
+            "printer" => self.port(),
+            "profile" => self.device.app.settings_source().map(|p| p.display().to_string()),
+        });
+    }
+
+    /// Store the settings: in the printer's file, or in the default profile.
+    fn save(&mut self) -> Outcome {
+        if let Some(notice) = rongta_app::elevate::run_account()
+            .ok()
+            .and_then(|a| a.notice())
+        {
+            warning!("{notice}");
+        }
+        let default = self.port().is_none();
+        if default && self.whose != Whose::Default {
+            warning!(
+                "no printer is connected, so this changes the default profile. Use --default if \
+                 that is what you want"
             );
-            assert!(!app.dirty);
         }
-        assert!(!app.default_profile_path().exists());
-        set_one(&mut app, "density", "3", false, |_, _| unreachable!()).unwrap();
-        let text = std::fs::read_to_string(app.default_profile_path()).unwrap();
-        assert!(text.contains("density=3"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let app = self.app();
+        let saved = if default {
+            app.save_default_profile()?
+        } else {
+            app.save_profile()?
+        };
+        report_saved(&saved, default);
+        self.document();
+        Ok(())
     }
+}
 
-    #[test]
-    fn persist_writes_only_the_users_profile() {
-        let dir = std::env::temp_dir().join(format!("wrongta-tool-persist-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(&dir);
-        persist(&mut app).unwrap();
-        // Without a printer the default profile is saved, and nothing else
-        // is written (the legacy Ports store is not used at all).
-        assert!(app.default_profile_path().is_file());
-        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+/// Say where the settings went, and what else happened to the file.
+fn report_saved(saved: &SavedProfile, default: bool) {
+    let path = saved.path.display();
+    if default {
+        note!("saved the default profile to {path}");
+    } else {
+        note!("saved settings to {path}");
     }
+    if let Some(copy) = &saved.copy {
+        out!(
+            "kept the earlier file as {}, because it had lines that could not be used",
+            copy.display()
+        );
+    }
+    if !saved.taken_over.is_empty() {
+        warning!(
+            "another program had changed {} in the meantime. Its values were kept",
+            saved.taken_over.join(", ")
+        );
+    }
+    output::document(object! {
+        "saved_to" => path.to_string(),
+        "earlier_file" => saved.copy.as_ref().map(|p| p.display().to_string()),
+    });
+}
+
+/// Print a list of differences, or say that there are none.
+fn print_changes(changes: &[SettingChange]) {
+    for change in changes {
+        out!("  {:<28} {} -> {}", change.id, change.before, change.after);
+    }
+    if changes.is_empty() {
+        note!("no differences");
+    }
+}
+
+fn changes_json(changes: &[SettingChange]) -> Vec<Json> {
+    changes
+        .iter()
+        .map(|c| {
+            object! {
+                "id" => c.id, "label" => c.label, "before" => &c.before, "after" => &c.after,
+            }
+        })
+        .collect()
+}
+
+/// Another printer than the one a command works on, by its identity or port
+/// name. It has to be connected or to have saved settings: with a mistyped
+/// name nothing may be written.
+fn other_printer(app: &App, target: &Target, wanted: &str) -> Outcome<UsbPrinter> {
+    let listed;
+    let connected = if app.printers.is_empty() {
+        listed = target.printers().unwrap_or_default();
+        &listed
+    } else {
+        &app.printers
+    };
+    if let Some(printer) = connected.iter().find(|p| p.port_name == wanted) {
+        return Ok(printer.clone());
+    }
+    let failure = match select_index(connected, Selector::Id(wanted)) {
+        Ok(index) => return Ok(connected[index].clone()),
+        Err(failure) => failure,
+    };
+    let id = wanted.parse::<DeviceId>().ok();
+    // Several connected printers have this serial number. Its settings file
+    // could belong to any of them.
+    let shared = connected.iter().any(|p| {
+        p.serial_id()
+            .is_some_and(|s| Some(&s) == id.as_ref() || s.token() == wanted)
+    });
+    let name = match &id {
+        Some(id) => id.port_name(),
+        None if wanted.starts_with(PORT_PREFIX) => wanted.to_string(),
+        None => format!("{PORT_PREFIX}{wanted}"),
+    };
+    if !shared && rongta_app::load_port_profile(&app.settings_dir, &name, None).is_some() {
+        let mut printer = UsbPrinter::new(String::new(), String::new(), 0, 0, None);
+        printer.port_name = name;
+        return Ok(printer);
+    }
+    Err(Failure::new(
+        Kind::NoPrinter,
+        format!("{failure}\nNo settings are saved for {wanted:?} either"),
+    ))
 }

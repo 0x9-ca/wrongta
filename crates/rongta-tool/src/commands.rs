@@ -57,7 +57,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Uninstall { monitor } => uninstall::uninstall_command(*monitor),
         Command::Queues => queue_settings::queues(),
         Command::QueueSettings(args) => queue_settings::queue_settings(args),
-        Command::Settings { action } => settings::settings_command(cli, target, action),
+        Command::Settings(args) => settings::settings(cli, target, args),
         Command::Driver { action } => driver::driver_command(action),
     }
 }

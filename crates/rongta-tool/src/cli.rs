@@ -8,6 +8,7 @@ use rongta_app::net::NetAddress;
 use rongta_app::sim::SimState;
 use rongta_driver::queues::QueueInfo;
 use rongta_escpos::CutMode;
+use rongta_settings::ConfigGroup;
 
 use crate::error::{Outcome, EXIT_STATUS_HELP};
 use crate::queues::{find_queue, find_queue_on};
@@ -256,11 +257,16 @@ pub(crate) enum Command {
     /// With several queues, every one is tried. The exit status is 0 only if
     /// all of them took all settings.
     QueueSettings(QueueSettingsArgs),
-    /// Read, apply or persist printer settings.
-    Settings {
-        #[command(subcommand)]
-        action: SettingsAction,
-    },
+    /// Show, change and send the saved settings of a printer.
+    ///
+    /// Every printer has its own settings file. Without a printer the default
+    /// profile is used, which also serves printers without a file of their
+    /// own. The settings that the Windows queue keeps are not in it: see
+    /// `queue-settings`.
+    ///
+    /// Run commands that save settings of the same printer one after the
+    /// other, not at the same moment.
+    Settings(SettingsArgs),
     /// Inspect the generated Windows driver data.
     Driver {
         #[command(subcommand)]
@@ -322,7 +328,8 @@ impl Command {
     pub(crate) fn accepts(&self) -> Accepts {
         match self {
             Command::List | Command::Ports { .. } => Accepts::LIST,
-            Command::Info | Command::Id | Command::Settings { .. } => Accepts::PRINTER,
+            Command::Info | Command::Id => Accepts::PRINTER,
+            Command::Settings(args) => args.action.accepts(),
             Command::Status => Accepts::ANSWERS,
             Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
                 Accepts::DATA
@@ -359,49 +366,164 @@ pub(crate) enum DriverAction {
     Models,
 }
 
+#[derive(Args)]
+pub(crate) struct SettingsArgs {
+    /// Use the default profile, also when a printer is connected.
+    #[arg(long = "default", id = "default_profile", global = true)]
+    pub(crate) default_profile: bool,
+    #[command(subcommand)]
+    pub(crate) action: SettingsAction,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum SettingsAction {
-    /// Show every setting and its current value.
+    /// Show every setting and its current value, and the file they are in.
     List,
-    /// Send the profile's mode settings to the selected printer.
-    Apply,
-    /// Store the settings for the selected port (or the default profile).
-    Save,
-    /// Show where the selected port's settings are stored, and their values.
-    Load,
-    /// Write settings to an INI file (includes the Wi-Fi key in plain
-    /// text).
-    Export {
-        /// Destination INI file (overwritten).
-        #[arg(long)]
-        file: String,
-    },
-    /// Import an INI file into the selected printer's profile or the default
-    /// profile. The import reports settings it skips because Windows keeps
-    /// them in the print queue.
-    Import {
-        /// INI file to read (as written by `settings export`).
-        #[arg(long)]
-        file: String,
-    },
-    /// Save a profile setting or use --apply to send a queue mode once.
-    Set {
-        /// Setting id, e.g. "density" (see `settings list`).
+    /// Print the value of one setting in the form that `set` takes.
+    Get {
+        /// Setting name, e.g. "paper_width" (see `settings describe`).
         #[arg(value_name = "ID")]
         setting: String,
-        /// New value: a bare integer ("12", no unit), on/off/true/false/
-        /// yes/no/1/0 for toggles, or an option label (case-insensitive) or
-        /// number for choices.
-        value: String,
-        /// Send the profile's mode settings. If the selected mode belongs
-        /// to the queue, send it too without saving it. Only modes with an
-        /// ESC/POS command support this option.
+        /// Allow a secret setting (the Wi-Fi key).
+        #[arg(long)]
+        with_secrets: bool,
+    },
+    /// Explain a setting: what it does, which values it accepts, and what
+    /// sends it to the printer. Without a name, all of them.
+    Describe {
+        /// Setting name, e.g. "paper_width".
+        #[arg(value_name = "ID")]
+        setting: Option<String>,
+    },
+    /// Save settings, or send a mode that the queue keeps once (--apply).
+    ///
+    /// Several settings are saved together: when one value is wrong, nothing
+    /// is changed.
+    Set {
+        /// Setting names, each followed by its new value: a whole number
+        /// without a unit ("12"), on/off/true/false/yes/no/1/0 for switches,
+        /// or the number or name of a choice. `settings describe ID` lists
+        /// what a setting accepts.
+        #[arg(
+            value_names = ["ID", "VALUE"],
+            num_args = 2..,
+            required = true,
+            allow_negative_numbers = true
+        )]
+        pairs: Vec<String>,
+        /// Also send the profile's mode settings to the printer. A mode that
+        /// belongs to the queue is sent too, without saving it. Only modes
+        /// with an ESC/POS command support this option.
         #[arg(long)]
         apply: bool,
     },
-    /// Restore and store the defaults for the selected port (or the default
-    /// profile).
+    /// Send the profile's mode settings to the printer. They last until the
+    /// next job or until the printer is switched off.
+    Apply,
+    /// Send one group of values into the printer's own configuration.
+    ///
+    /// Shows the values, the exact bytes and a warning first, and then asks
+    /// for the name of the group. The printer keeps the values and cannot
+    /// report them back. Not available for network printers.
+    SendGroup {
+        /// black-mark, paper-save, print-width-mode, ethernet-address,
+        /// ethernet-mac-address or sound-and-light-alarm.
+        #[arg(value_parser = parse_group)]
+        group: ConfigGroup,
+        /// Confirm without a question, for scripts: repeat the name of the
+        /// group.
+        #[arg(long, value_name = "GROUP", value_parser = parse_group)]
+        confirm: Option<ConfigGroup>,
+    },
+    /// Show what differs from the built-in defaults, from a file, or from
+    /// the settings of another printer.
+    Diff {
+        /// Settings file or backup to compare with. Settings it does not
+        /// have are not compared.
+        #[arg(long, conflicts_with = "printer")]
+        file: Option<String>,
+        /// Identity of the other printer, as `list` shows it. It has to be
+        /// connected or to have saved settings.
+        #[arg(long, value_name = "IDENTITY")]
+        printer: Option<String>,
+    },
+    /// Check a settings file or a backup without using it. The exit status
+    /// is 1 when a line cannot be used.
+    Validate {
+        /// File to check.
+        file: String,
+    },
+    /// Take the values of a settings file into the profile.
+    ///
+    /// Settings that the file does not have keep their value. A file with a
+    /// line that cannot be used changes nothing. Settings that Windows keeps
+    /// in the print queue are skipped and reported.
+    Import {
+        /// File to read (as written by `settings export`).
+        #[arg(long)]
+        file: String,
+    },
+    /// Write the settings to a file, without the Wi-Fi key unless
+    /// --with-secrets is given.
+    Export {
+        /// File to write (overwritten), or "-" for stdout.
+        #[arg(long)]
+        file: String,
+        /// Include the Wi-Fi key in plain text.
+        #[arg(long)]
+        with_secrets: bool,
+    },
+    /// Copy the settings to another printer's file on this PC. That printer
+    /// keeps its own network addresses, and nothing is sent to it.
+    Copy {
+        /// Identity of the other printer, as `list` shows it. It has to be
+        /// connected or to have saved settings.
+        #[arg(long, value_name = "IDENTITY")]
+        to: String,
+    },
+    /// Store the settings for the selected printer (or the default profile),
+    /// so that it has a file of its own.
+    Save,
+    /// Like `list`, but only for a connected printer.
+    Load,
+    /// Restore and store the defaults for the selected printer (or the
+    /// default profile).
     Reset,
+}
+
+impl SettingsAction {
+    fn accepts(&self) -> Accepts {
+        match self {
+            // They only read a table or a file.
+            SettingsAction::Describe { .. } | SettingsAction::Validate { .. } => Accepts::NONE,
+            // The printer's own configuration is never written over the
+            // network, where a wrong address could not be repaired.
+            SettingsAction::SendGroup { .. } => Accepts::PRINTER,
+            SettingsAction::List
+            | SettingsAction::Get { .. }
+            | SettingsAction::Set { .. }
+            | SettingsAction::Apply
+            | SettingsAction::Diff { .. }
+            | SettingsAction::Import { .. }
+            | SettingsAction::Export { .. }
+            | SettingsAction::Copy { .. }
+            | SettingsAction::Save
+            | SettingsAction::Load
+            | SettingsAction::Reset => Accepts::ANSWERS,
+        }
+    }
+}
+
+/// The name of a configuration group on the command line, e.g. `black-mark`.
+pub(crate) fn group_name(group: ConfigGroup) -> String {
+    group.label().to_lowercase().replace(' ', "-")
+}
+
+fn parse_group(name: &str) -> Result<ConfigGroup, String> {
+    ConfigGroup::ALL
+        .into_iter()
+        .find(|group| group_name(*group) == name)
+        .ok_or_else(|| format!("choose one of {}", ConfigGroup::ALL.map(group_name).join(", ")))
 }
 
 #[derive(Subcommand)]
@@ -560,9 +682,10 @@ mod tests {
         let cli = parse(&["settings", "set", "density", "3", "--id", "SN-1"]).unwrap();
         assert_eq!(cli.id.as_deref(), Some("SN-1"));
         match cli.command {
-            Command::Settings {
-                action: SettingsAction::Set { setting, value, .. },
-            } => assert_eq!((setting.as_str(), value.as_str()), ("density", "3")),
+            Command::Settings(SettingsArgs {
+                action: SettingsAction::Set { pairs, .. },
+                ..
+            }) => assert_eq!(pairs, &["density", "3"]),
             _ => panic!("wrong command"),
         }
         let cli = parse(&[
@@ -676,5 +799,69 @@ mod tests {
         assert!(names(&[]).is_empty());
         assert!(names(&["Till", "--all-queues"]).is_empty());
         assert!(names(&["Till", "--usb-port", "USB007"]).is_empty());
+    }
+
+    #[test]
+    fn a_group_is_sent_and_confirmed_by_name() {
+        let group = |args: &[&str]| match parse(&[&["settings", "send-group"], args].concat()) {
+            Ok(Cli {
+                command:
+                    Command::Settings(SettingsArgs {
+                        action: SettingsAction::SendGroup { group, confirm },
+                        ..
+                    }),
+                ..
+            }) => Some((group, confirm)),
+            _ => None,
+        };
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("settings")
+            .and_then(|c| c.find_subcommand_mut("send-group"))
+            .map(|c| c.render_long_help().to_string())
+            .unwrap();
+        for wanted in ConfigGroup::ALL {
+            let name = group_name(wanted);
+            assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "{name}");
+            assert!(help.contains(&name), "{name}");
+            assert_eq!(group(&[&name]), Some((wanted, None)));
+            assert_eq!(group(&[&name, "--confirm", &name]), Some((wanted, Some(wanted))));
+        }
+        assert_eq!(group(&["black mark"]), None);
+        assert_eq!(group(&["black-mark", "--confirm", "yes"]), None);
+        assert_eq!(group(&["black-mark", "--confirm", ""]), None);
+    }
+
+    #[test]
+    fn negative_values_are_values_and_known_options_are_options() {
+        let args = ["settings", "set", "black_mark_print_position", "-20", "density", "3", "--apply"];
+        let Command::Settings(SettingsArgs {
+            action: SettingsAction::Set { pairs, apply },
+            ..
+        }) = parse(&args).unwrap().command
+        else {
+            panic!("expected settings set");
+        };
+        assert_eq!(pairs, ["black_mark_print_position", "-20", "density", "3"]);
+        assert!(apply);
+        assert!(parse(&["settings", "set", "density"]).is_err());
+        assert!(parse(&["settings", "set", "density", "3", "--aply"]).is_err());
+    }
+
+    /// clap gives a command's own argument and a global option of the same
+    /// name one value: `settings get density` would choose the printer
+    /// "density".
+    #[test]
+    fn no_argument_takes_the_name_of_a_global_option() {
+        fn check(command: &clap::Command, global: &[clap::Id]) {
+            for arg in command.get_arguments().filter(|arg| !arg.is_global_set()) {
+                assert!(!global.contains(arg.get_id()), "{} {arg}", command.get_name());
+            }
+            let own = command.get_arguments().filter(|arg| arg.is_global_set());
+            let global = [global, &own.map(|arg| arg.get_id().clone()).collect::<Vec<_>>()].concat();
+            for sub in command.get_subcommands() {
+                check(sub, &global);
+            }
+        }
+        check(&<Cli as clap::CommandFactory>::command(), &[]);
     }
 }

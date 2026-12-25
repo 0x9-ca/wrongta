@@ -124,7 +124,7 @@ pub enum Value {
 impl Value {
     pub fn parse(text: &str) -> Value {
         let mut rest = text.trim_end();
-        let value = Self::value(&mut rest);
+        let value = Self::next(&mut rest);
         assert!(rest.is_empty(), "text after the document: {rest:?}");
         value
     }
@@ -139,7 +139,7 @@ impl Value {
         }
     }
 
-    fn value(rest: &mut &str) -> Value {
+    fn next(rest: &mut &str) -> Value {
         if Self::eat(rest, "null") {
             Value::Null
         } else if Self::eat(rest, "true") {
@@ -152,7 +152,7 @@ impl Value {
             let mut list = Vec::new();
             while !Self::eat(rest, "]") {
                 assert!(list.is_empty() || Self::eat(rest, ","), "{rest:?}");
-                list.push(Self::value(rest));
+                list.push(Self::next(rest));
             }
             Value::List(list)
         } else if Self::eat(rest, "{") {
@@ -162,7 +162,7 @@ impl Value {
                 let name = Self::string(rest);
                 assert!(fields.iter().all(|(n, _)| *n != name), "{name} twice");
                 assert!(Self::eat(rest, ":"), "{rest:?}");
-                fields.push((name, Self::value(rest)));
+                fields.push((name, Self::next(rest)));
             }
             Value::Object(fields)
         } else {
