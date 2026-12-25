@@ -10,8 +10,9 @@
 //! and successes appear in a toast.
 //!
 //! This file has the window itself: its state, the frame around the pages and
-//! the start. Every page and every other responsibility has a module of its
-//! own below `gui/`, which adds methods to [`RongtaGui`].
+//! the start. Every other responsibility has a module of its own below `gui/`,
+//! which adds methods to [`RongtaGui`]. The pages that do not need the window
+//! itself are in [`crate::pages`]; `gui/page_host.rs` lists them.
 
 mod dashboard;
 mod demo;

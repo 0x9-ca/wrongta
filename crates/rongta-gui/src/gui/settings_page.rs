@@ -544,6 +544,10 @@ impl RongtaGui {
                 self.text_edits.is_empty() && self.has_ini_path(),
                 egui::Button::new("Export"),
             )
+            .on_hover_text(
+                "For a copy of these settings and for wrongta-tool. The page \"Copy a setup\" \
+                 gives them to another printer.",
+            )
             .clicked()
         {
             self.export_ini();

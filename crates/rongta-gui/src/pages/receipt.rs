@@ -26,7 +26,7 @@ use super::codes::holds_wifi_password;
 use super::files::{dropped_file, file_field, full_path, user_files_blocked};
 use super::preview::Preview;
 use super::{
-    ask, check_print, choice, dpi, fail, hint, labelled, main_button, print_head, send_button,
+    ask, check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send_button,
     split, untested, warn, PageAction, PageEnv, Worker,
 };
 
@@ -832,7 +832,7 @@ impl ReceiptPage {
             "receipt",
             self,
             |ui, page| {
-                print_head(ui, env, "Receipts");
+                page_head(ui, env, "Receipts");
                 // The run goes on with what it was started with.
                 ui.add_enabled_ui(!page.is_busy(), |ui| {
                     page.design_ui(ui, env, &mut actions);

@@ -8,7 +8,7 @@ use rongta_escpos::{Align, CutMode, EscPos, EscPosError, GS};
 
 use super::preview::Preview;
 use super::{
-    choice, hint, labelled, main_button, print_head, send, send_button, split, untested, warn,
+    choice, hint, labelled, main_button, page_head, send, send_button, split, untested, warn,
     PageAction, PageEnv,
 };
 
@@ -69,7 +69,7 @@ impl TextPage {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
-        print_head(ui, env, "Text");
+        page_head(ui, env, "Text");
         let label = ui.label("Text to print").id;
         ui.add(
             egui::TextEdit::multiline(&mut self.text)

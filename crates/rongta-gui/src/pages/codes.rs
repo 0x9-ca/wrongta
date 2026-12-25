@@ -15,8 +15,8 @@ use rongta_escpos::{
 use super::preview::Preview;
 use super::text::{align_choice, begin, push_text, Ending};
 use super::{
-    choice, hint, labelled, main_button, print_head, send_button, split, untested, warn,
-    PageAction, PageEnv,
+    choice, hint, labelled, main_button, page_head, send_button, split, untested, warn, PageAction,
+    PageEnv,
 };
 
 /// Phones have trouble with a QR code whose modules are smaller than this.
@@ -79,7 +79,7 @@ impl CodesPage {
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
         let paper = env.width_dots;
-        print_head(ui, env, "Codes");
+        page_head(ui, env, "Codes");
         ui.horizontal_wrapped(|ui| {
             for (symbol, name) in [
                 (Symbol::Barcode, "Barcode"),

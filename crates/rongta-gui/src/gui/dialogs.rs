@@ -232,8 +232,9 @@ impl RongtaGui {
                 question.button("Remove", Answer::Go)
             }
             Confirm::Close => {
-                let mut question = Question::new("Close without saving?")
-                    .text("These changes are not saved and would be lost:");
+                let mut question = Question::new("Close Wrongta?").text(
+                    "This is not finished or not saved, and it is lost when the window closes:",
+                );
                 question.details = self.unsaved_work();
                 // Queue settings and logos are saved by jobs with questions of
                 // their own, so only plain settings can be saved on the way out.

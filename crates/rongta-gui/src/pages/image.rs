@@ -16,7 +16,7 @@ use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
 use super::text::align_choice;
 use super::{
-    check_print, choice, dpi, fail, hint, labelled, main_button, print_head, send, send_button,
+    check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send, send_button,
     split, untested, warn, PageAction, PageEnv, Worker,
 };
 
@@ -159,7 +159,7 @@ impl ImagePage {
             "picture",
             self,
             |ui, page| {
-                print_head(ui, env, "Pictures");
+                page_head(ui, env, "Pictures");
                 page.file_ui(ui, env);
                 if page.picture.is_some() {
                     ui.add_space(8.0);

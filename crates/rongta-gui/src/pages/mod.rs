@@ -77,7 +77,7 @@ pub(crate) enum PageAction {
     /// Put these Windows queue settings (setting id, option name) into the
     /// queue settings of the selected printer as changes that are not saved.
     LoadQueueSettings(Vec<(&'static str, String)>),
-    /// Ask the selected printer for its status, as the Status tab does.
+    /// Ask the selected printer for its status, as the page "Printer status" does.
     QueryStatus,
     /// Collect the facts for the support report.
     CreateReport,
@@ -406,7 +406,7 @@ pub(crate) fn send(label: &str, data: Vec<u8>) -> PageAction {
 
 /// The top of a page that prints: its name and, when the settings do not fit
 /// the printer, what to check first.
-pub(crate) fn print_head(ui: &mut egui::Ui, env: &PageEnv<'_>, name: &str) {
+pub(crate) fn page_head(ui: &mut egui::Ui, env: &PageEnv<'_>, name: &str) {
     ui.heading(name);
     if let Some(remark) = paper_remark(env) {
         warn(ui, remark);

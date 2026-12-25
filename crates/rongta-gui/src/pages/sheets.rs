@@ -9,7 +9,7 @@ use rongta_usb::{usb_serial_from_instance, UsbPrinter};
 
 use super::preview::Preview;
 use super::{
-    check_print, dpi, hint, labelled, main_button, print_head, send, send_button, split, untested,
+    check_print, dpi, hint, labelled, main_button, page_head, send, send_button, split, untested,
     warn, PageAction, PageEnv, Worker,
 };
 
@@ -140,7 +140,7 @@ impl SheetsPage {
             "test pages",
             self,
             |ui, page| {
-                print_head(ui, env, "Test pages");
+                page_head(ui, env, "Test pages");
                 hint(ui, "None of them changes a setting of the printer.");
                 ui.add_space(8.0);
                 page.list_ui(ui, env);

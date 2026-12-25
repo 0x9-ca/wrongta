@@ -21,7 +21,7 @@ use super::codes::holds_wifi_password;
 use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
 use super::text::push_text;
-use super::{fail, hint, main_button, print_head, send_button, split, warn};
+use super::{fail, hint, main_button, page_head, send_button, split, warn};
 use super::{PageAction, PageEnv, Worker};
 
 /// Largest file that can be sent.
@@ -142,7 +142,7 @@ impl RawPage {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
-        print_head(ui, env, "Raw data");
+        page_head(ui, env, "Raw data");
         hint(
             ui,
             "For printer commands from a manual or from another program. The data is sent \
