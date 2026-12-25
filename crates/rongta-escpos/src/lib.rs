@@ -16,6 +16,7 @@ pub mod qr_content;
 pub mod receipt;
 pub mod render;
 pub mod rp332;
+pub mod sheets;
 mod status;
 pub mod symbols;
 

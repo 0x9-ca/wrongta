@@ -13,6 +13,8 @@
 //! letters, `f` the top of small letters, `q` the base line and `u` the end
 //! of descenders. A stroke of one point is a dot. `L` is `0a0q8q`.
 
+use crate::bitmap::Bitmap;
+
 /// The two character sizes of the printer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Font {
@@ -106,6 +108,19 @@ pub(crate) fn missing_glyph(font: Font) -> Glyph {
     let mut out = Glyph::BLANK;
     strokes(&mut out, "0a8a8q0q0a", font, Fit::Whole);
     out
+}
+
+/// Write `text` into a picture, the first cell at (`x`, `y`). Whatever is
+/// outside the picture is left out.
+pub(crate) fn draw_text(picture: &mut Bitmap, text: &str, font: Font, x: usize, y: usize) {
+    for (i, c) in text.chars().enumerate() {
+        let shape = glyph(c, font).unwrap_or_else(|| missing_glyph(font));
+        for (row, bits) in shape.rows.iter().enumerate() {
+            for dot in (0..16).filter(|d| bits & (0x8000 >> d) != 0) {
+                picture.set(x + i * font.cell().0 + dot, y + row);
+            }
+        }
+    }
 }
 
 fn strokes(out: &mut Glyph, text: &str, font: Font, fit: Fit) {

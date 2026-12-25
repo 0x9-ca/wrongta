@@ -25,7 +25,7 @@ use std::fmt;
 use crate::bitmap::Bitmap;
 use crate::codepage::CodePage;
 use crate::decode::{decode, symbology_name, Command, Kind, RealTime};
-use crate::font::{glyph, missing_glyph, Font, Glyph};
+use crate::font::{draw_text, glyph, missing_glyph, Font, Glyph};
 use crate::qr::{self, QrCode};
 use crate::symbols::Barcode;
 use crate::QrErrorCorrection;
@@ -987,21 +987,9 @@ impl<'a> Renderer<'a> {
         let (w, h) = Font::A.cell();
         if label.len() * w + 8 <= width && h + 8 <= height {
             let at = left + (width - label.len() * w) / 2;
-            self.write_at(label, Font::A, at, top + (height - h) / 2);
+            draw_text(&mut self.page, label, Font::A, at, top + (height - h) / 2);
         }
         Ok(())
-    }
-
-    /// Plain text at a fixed place of the page.
-    fn write_at(&mut self, text: &str, font: Font, x: usize, y: usize) {
-        for (i, c) in text.chars().enumerate() {
-            let g = glyph(c, font).unwrap_or(missing_glyph(font));
-            for (row, bits) in g.rows.iter().enumerate() {
-                for dot in (0..16).filter(|d| bits & (0x8000 >> d) != 0) {
-                    self.page.set(x + i * font.cell().0 + dot, y + row);
-                }
-            }
-        }
     }
 
     // -- Codes --------------------------------------------------------------
@@ -1058,10 +1046,16 @@ impl<'a> Renderer<'a> {
         let text_width = code.text().chars().count() * font.cell().0;
         let text_left = (left + width / 2).saturating_sub(text_width / 2);
         if above {
-            self.write_at(code.text(), font, text_left, top - text_rows);
+            draw_text(
+                &mut self.page,
+                code.text(),
+                font,
+                text_left,
+                top - text_rows,
+            );
         }
         if below {
-            self.write_at(code.text(), font, text_left, top + bars + 2);
+            draw_text(&mut self.page, code.text(), font, text_left, top + bars + 2);
         }
         Ok(())
     }
