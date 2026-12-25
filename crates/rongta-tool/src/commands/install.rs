@@ -65,7 +65,8 @@ pub(crate) fn install(args: &InstallArgs) -> Outcome {
     let options = args.options();
     let may_ask = options.may_ask(interactive());
     let mut printers = usb_printers()?;
-    for printer in rongta_usb::not_allowed_printers().unwrap_or_default() {
+    let not_allowed = rongta_usb::not_allowed_printers().unwrap_or_default();
+    for printer in &not_allowed {
         warning!("{}", printer.hint());
     }
     // Skip every printer in a group whose port names collide when case is ignored.
@@ -90,9 +91,14 @@ pub(crate) fn install(args: &InstallArgs) -> Outcome {
     let report = rongta_driver::install::install_all_with_options(&printers, &options);
     print_report(&report);
     if printers.is_empty() && colliding.is_empty() && report.ok() {
+        // The hint about a connected printer already says what to do.
         warning!(
-            "No supported printer is connected, so no print queue was created. Connect the printer, \
-             switch it on, then run install again."
+            "No supported printer is connected, so no print queue was created. {}",
+            if not_allowed.is_empty() {
+                "Connect the printer, switch it on, then run install again."
+            } else {
+                "Allow the USB device named above if it is the printer, then run install again."
+            }
         );
     }
     // With socket-bound queues, let the user check which printer each
