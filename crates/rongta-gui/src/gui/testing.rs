@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use egui::Color32;
@@ -10,8 +11,8 @@ use rongta_driver::queues::QueueInfo;
 use rongta_settings::{defs_in, Section};
 use rongta_usb::UsbPrinter;
 
-use super::jobs::BackendKind;
-use super::queue_panel::{queue_of_printer, QueueOutcome, QueueView};
+use super::jobs::{BackendKind, JobOutput};
+use super::queue_panel::{queue_of_printer, QueueAccess, QueueOutcome, QueueView};
 use super::{RongtaGui, Tab};
 
 /// Headless demo GUI with its settings in a private folder.
@@ -91,6 +92,93 @@ pub(super) fn usb001_queue_view(
     }
 }
 
+/// Windows print queues in memory. Every queue starts with the values of
+/// [`usb001_queue_view`].
+#[derive(Default)]
+pub(super) struct FakeQueues {
+    pub(super) queues: Mutex<Vec<QueueInfo>>,
+    /// What this user's own settings and the default for everybody hold after
+    /// writes: queue, for every user, setting id, option.
+    pub(super) written: Mutex<Vec<(String, bool, &'static str, String)>>,
+    /// The next list fails with this reason, until it is cleared.
+    pub(super) list_error: Mutex<Option<String>>,
+    /// Reading the settings of a queue fails with this reason.
+    pub(super) read_error: Mutex<Option<String>>,
+    pub(super) reads: Mutex<usize>,
+}
+
+impl QueueAccess for FakeQueues {
+    fn list(&self) -> Result<Vec<QueueInfo>, String> {
+        match &*self.list_error.lock().unwrap() {
+            Some(e) => Err(e.clone()),
+            None => Ok(self.queues.lock().unwrap().clone()),
+        }
+    }
+
+    fn read(&self, queue: &str) -> Result<QueueView, String> {
+        *self.reads.lock().unwrap() += 1;
+        if let Some(e) = &*self.read_error.lock().unwrap() {
+            return Err(e.clone());
+        }
+        let mut view = usb001_queue_view(Ok(settings("V0", 8)));
+        view.queue = queue.to_string();
+        for (name, every_user, id, option) in &*self.written.lock().unwrap() {
+            if name != queue {
+                continue;
+            }
+            let values = if rongta_app::printer_props::is_printer_property(id) {
+                &mut view.props.as_mut().unwrap().values
+            } else if *every_user {
+                &mut view.default.as_mut().unwrap().selected
+            } else {
+                &mut view.ticket.selected
+            };
+            values.retain(|(i, _)| i != id);
+            values.push((id, option.clone()));
+        }
+        Ok(view)
+    }
+
+    fn write(
+        &self,
+        queue: &str,
+        edits: &[(&'static str, String)],
+        every_user: bool,
+    ) -> Result<(), String> {
+        let mut written = self.written.lock().unwrap();
+        written.extend(
+            edits
+                .iter()
+                .map(|(id, option)| (queue.to_string(), every_user, *id, option.clone())),
+        );
+        Ok(())
+    }
+}
+
+/// A window with the demo printers on USB ports and `queues` as the Windows
+/// print queues. The first printer is selected and its queue was read.
+pub(super) fn queue_gui(tag: &str, queues: &[(&str, &str)]) -> (RongtaGui, Arc<FakeQueues>) {
+    let mut gui = demo_gui(tag);
+    let printers = on_usb_ports(&mut gui);
+    let access = Arc::new(FakeQueues::default());
+    *access.queues.lock().unwrap() = queues
+        .iter()
+        .map(|(name, port)| rongta_queue(name, port))
+        .collect();
+    gui.queue_access = Some(access.clone());
+    relist(&mut gui, printers);
+    gui.queue_refresh();
+    gui.poll_jobs();
+    (gui, access)
+}
+
+/// A Refresh that finds `printers` and the queues Windows has now.
+pub(super) fn relist(gui: &mut RongtaGui, printers: Vec<UsbPrinter>) {
+    let queues = gui.queue_access.as_ref().unwrap().list();
+    gui.finish_job("Refresh", JobOutput::Enumerated(Ok(printers), queues));
+    gui.poll_jobs();
+}
+
 /// What the queue tab's read of `printer`'s queue gives with `queues`
 /// as Windows lists them (the job's own steps, without Windows).
 pub(super) fn queue_read(printer: &UsbPrinter, queues: &[QueueInfo]) -> QueueOutcome {
@@ -101,6 +189,8 @@ pub(super) fn queue_read(printer: &UsbPrinter, queues: &[QueueInfo]) -> QueueOut
         Ok(view)
     });
     QueueOutcome {
+        // Newer than every Refresh.
+        generation: u64::MAX,
         port: printer.port_name.clone(),
         queue: Some(Ok(first)),
         others,

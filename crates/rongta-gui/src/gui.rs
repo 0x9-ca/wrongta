@@ -34,21 +34,22 @@ mod windows_page;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 use egui::RichText;
 
 use rongta_app::sim::Sim;
-use rongta_app::{default_settings_dir, App};
+use rongta_app::{default_settings_dir, App, LogEntry};
 use rongta_driver::queues::QueueInfo;
 use rongta_settings::Section;
 
 use dialogs::{Confirm, Toast};
 use jobs::{BackendKind, JobKey, Jobs, RemovalRefresh};
 use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
-use printers::{port_line, printer_label, HEADING_LINE_SPACE};
-use queue_panel::QueuePanel;
+use printers::{port_line, printer_label, EditOwner, HEADING_LINE_SPACE};
+use queue_panel::{QueueAccess, QueuePanel, WindowsQueues};
 use settings_page::{Part, SaveButtonLayout, SettingsLayout};
 use style::{apply_style, error_ui, TEXT_BODY};
 use tools_page::ToolState;
@@ -101,8 +102,16 @@ pub fn self_check(demo: bool) -> Result<(), String> {
         draw_frame(&mut gui);
         gui.settings_queue_tab = false;
     }
-    // The dialogs.
-    for confirm in [Confirm::SwitchPrinter(String::new(), String::new()), Confirm::RemoveQueues] {
+    // The dialogs. The question about another printer goes away by itself
+    // when nothing is unsaved.
+    gui.app.dirty = true;
+    for confirm in [
+        Confirm::SwitchPrinter(String::new(), String::new()),
+        Confirm::LoadSettings,
+        Confirm::ReplaceExport(PathBuf::new()),
+        Confirm::RemoveQueues,
+        Confirm::Close,
+    ] {
         gui.confirm = Some(confirm);
         draw_frame(&mut gui);
     }
@@ -176,7 +185,6 @@ pub struct RongtaGui {
     tools: ToolState,
     toast: Option<Toast>,
     confirm: Option<Confirm>,
-    demo: bool,
     windows_output: String,
     ini_path: String,
     /// Include secret settings (Wi-Fi key) in INI exports.
@@ -239,6 +247,26 @@ pub struct RongtaGui {
     /// the last frame (for the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     settings_gap: Option<f32>,
+    /// How the settings of Windows print queues are read and written. The
+    /// demo has no queues.
+    queue_access: Option<Arc<dyn QueueAccess>>,
+    /// Counts the printer lists applied. A queue job that started before the
+    /// last one has an older list of the queues.
+    queues_generation: u64,
+    /// The first search for printers has ended.
+    searched: bool,
+    /// Windows' queues changed while a Refresh was running.
+    refresh_again: bool,
+    /// The printer that unsaved changes belong to, while it is not connected.
+    missing: Option<EditOwner>,
+    /// The last status query of the selected printer failed.
+    status_failed: bool,
+    /// The question in [`Self::confirm`] was drawn already.
+    confirm_open: bool,
+    /// The user agreed to close the window and lose the unsaved changes.
+    close_confirmed: bool,
+    /// Whether this program has administrator rights (`None`: unknown).
+    elevated: Option<bool>,
     /// Follow Windows' Text size (off in the headless self-check and tests).
     follow_text_scale: bool,
     /// The text size in whole percent (None until the first frame reads
@@ -293,7 +321,6 @@ impl RongtaGui {
             tools: ToolState::default(),
             toast: None,
             confirm: None,
-            demo,
             windows_output: String::new(),
             ini_path: "rongta-settings.ini".into(),
             export_secrets: false,
@@ -314,6 +341,15 @@ impl RongtaGui {
             printer_rows: Vec::new(),
             measuring: false,
             settings_gap: None,
+            queue_access: (!demo).then(|| Arc::new(WindowsQueues) as Arc<dyn QueueAccess>),
+            queues_generation: 0,
+            searched: false,
+            refresh_again: false,
+            missing: None,
+            status_failed: false,
+            confirm_open: false,
+            close_confirmed: false,
+            elevated: None,
             follow_text_scale: false,
             text_size: None,
             text_size_applied: None,
@@ -406,7 +442,12 @@ impl RongtaGui {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         if self.app.printers.is_empty() {
-                            ui.label(RichText::new("No USB printer found").weak());
+                            let text = if self.searching() {
+                                "Looking for printers..."
+                            } else {
+                                "No USB printer found"
+                            };
+                            ui.label(RichText::new(text).weak());
                         } else if self.app.selected.is_none() {
                             ui.label(RichText::new("Select a printer").weak());
                         }
@@ -418,7 +459,7 @@ impl RongtaGui {
                             .iter()
                             .enumerate()
                             .map(|(index, printer)| {
-                                (index, printer_label(&style, printer, &self.queues_of(printer)))
+                                (index, printer_label(&style, printer, self.known_queues_of(printer).as_deref()))
                             })
                             .collect();
                         let mut clicked = None;
@@ -451,23 +492,17 @@ impl RongtaGui {
                             error_ui(ui, &format!("Cannot read the queues: {e}"));
                         }
                         for p in &self.app.printers {
-                            ui.label(RichText::new(port_line(p, &self.queues_of(p))).monospace().small());
+                            ui.label(RichText::new(port_line(p, self.known_queues_of(p).as_deref())).monospace().small());
                         }
                     });
             });
 
         egui::CentralPanel::default().show(root, |ui| {
-            if let Some(error) = self.app.last_error.clone() {
-                ui.horizontal(|ui| {
-                    error_ui(ui, &error);
-                    if ui.small_button("dismiss").clicked() {
-                        self.app.last_error = None;
-                    }
-                });
-                ui.separator();
-            }
+            self.error_banner(ui);
             if self.tab != Tab::Settings {
+                // A confirmation is for what is on screen now.
                 self.pending_logo = None;
+                self.pending_group = None;
             }
             match self.tab {
                 Tab::Dashboard => self.dashboard(ui),
@@ -491,16 +526,29 @@ impl eframe::App for RongtaGui {
         if !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
-        // Ending the process now could leave the Print Spooler stopped.
-        let message = if let Some(label) = self.jobs.blocks_closing() {
-            format!("{label} is still running. Close the window when it has finished.")
-        } else if self.logo_drafts.values().any(|draft| draft.writing.is_some()) {
-            "Wrongta is still sending logos to the printer. Close the window when the operation has finished.".into()
+        // Ending the process now could leave the Print Spooler stopped or a
+        // printer waiting for the rest of an image.
+        let running = if self.logo_drafts.values().any(|draft| draft.writing.is_some()) {
+            Some("Wrongta is still sending logos to the printer. Close the window when the operation has finished.".to_string())
         } else {
-            return;
+            self.jobs
+                .blocks_closing()
+                .map(|label| format!("{label} is still running. Close the window when it has finished."))
         };
+        if let Some(message) = running {
+            self.close_confirmed = false;
+            self.app.log.push(LogEntry::info(message.clone()));
+            self.toast(message, false);
+        } else if self.close_confirmed || self.unsaved_work().is_empty() {
+            return;
+        } else {
+            self.confirm = Some(Confirm::Close);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.toast(message, false);
+        // Closing from the taskbar works on a minimised window, which would
+        // show neither the message nor the question.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -511,7 +559,6 @@ impl eframe::App for RongtaGui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rongta_app::LogEntry;
     use super::jobs::{JobOutput, WindowsOutcome};
     use super::settings_page::{settings_tabs, tab_key, HELP_MAX};
     use super::testing::{Tex, demo_gui, draw_once, frame, logo_gui, on_usb_ports, queue_read, rongta_queue, save_png, sized};

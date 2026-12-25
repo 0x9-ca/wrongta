@@ -1,9 +1,26 @@
 //! Loading, saving, importing and exporting the saved settings.
 
+use std::path::{Path, PathBuf};
+
+use rongta_app::backup::SettingChange;
 use rongta_app::LogEntry;
 use rongta_settings::{PrinterSettings, SettingValue};
 
+use super::dialogs::Confirm;
 use super::RongtaGui;
+
+/// A settings file that was read and waits for the user's agreement.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Import {
+    pub(super) path: PathBuf,
+    /// The settings shown now with the values of the file.
+    pub(super) settings: PrinterSettings,
+    pub(super) changes: Vec<SettingChange>,
+    /// Lines of the file that cannot be used.
+    pub(super) problems: Vec<String>,
+    /// Lines that were skipped on purpose.
+    pub(super) notes: Vec<String>,
+}
 
 impl RongtaGui {
     pub(super) fn clear_setting_edits(&mut self) {
@@ -11,8 +28,11 @@ impl RongtaGui {
         self.text_edits.clear();
     }
 
+    /// Set every setting to its default, for a printer model with a known
+    /// paper width including that width.
     pub(super) fn reset_settings(&mut self) {
         self.app.reset_settings();
+        self.use_model_paper_width();
         self.clear_setting_edits();
     }
 
@@ -37,43 +57,69 @@ impl RongtaGui {
             .all(|id| !self.text_edits.contains_key(*id))
     }
 
-    /// Reload the stored settings of the selected printer.
-    pub(super) fn reload_settings(&mut self) {
-        let Ok(port) = self.app.require_printer().map(|p| p.port_name.clone()) else {
-            return;
-        };
-        let (settings, source) = match self.app.load_profile(&port) {
-            Some(p) => (self.app.take_profile(p), "saved settings"),
-            None => match self.app.load_default_profile() {
-                Some(p) => (self.app.take_profile(p), "default profile"),
-                None => {
-                    self.app.load_warnings.clear();
-                    (PrinterSettings::default(), "defaults")
-                }
-            },
-        };
-        self.app.settings = settings;
-        self.app.dirty = false;
-        self.clear_setting_edits();
-        self.loaded_port = Some(port.clone());
-        if self.app.load_warnings.is_empty() {
-            self.toast(format!("Loaded the {source} for {port}"), true);
+    /// Load the saved settings again, after a question when that would
+    /// discard changes.
+    pub(super) fn request_reload(&mut self) {
+        if self.has_unsaved_settings() {
+            self.confirm = Some(Confirm::LoadSettings);
         } else {
-            self.report_load_warnings();
+            self.reload_settings();
         }
     }
 
-    /// Tell the user that some saved values could not be loaded.
-    pub(super) fn report_load_warnings(&mut self) {
-        let n = self.app.load_warnings.len();
-        if n > 0 {
-            self.toast(
-                format!(
-                    "{n} saved setting(s) could not be loaded and use their defaults; see \
-                     Activity"
-                ),
-                false,
-            );
+    /// Reload the stored settings of the selected printer.
+    pub(super) fn reload_settings(&mut self) {
+        if let Err(e) = self.app.reload_settings() {
+            self.report_error(e);
+            return;
+        }
+        self.clear_setting_edits();
+        self.settings_loaded();
+        let name = match self.app.selected_printer() {
+            Some(printer) => self.printer_name(printer),
+            None => return,
+        };
+        let source = match self.app.settings_source() {
+            Some(path) if path == self.app.default_profile_path() => "default profile",
+            Some(_) => "saved settings",
+            None => "default settings",
+        };
+        if self.app.profile_problem().is_none() {
+            self.toast(format!("Loaded the {source} for {name}"), true);
+        }
+    }
+
+    /// To do after other settings were loaded for the selected printer.
+    pub(super) fn settings_loaded(&mut self) {
+        if self.app.settings_source().is_none() {
+            self.use_model_paper_width();
+        }
+        self.report_profile_problem();
+    }
+
+    /// The built-in default is 80 mm paper. A printer model that is known to
+    /// take another width starts with its own, so that images are not made
+    /// wider than its paper. This is a default, not a change to save.
+    fn use_model_paper_width(&mut self) {
+        let width = self
+            .app
+            .selected_printer()
+            .and_then(rongta_driver::models::identify_model)
+            .map(|model| model.paper_width_mm);
+        if let Some(width) = width {
+            // A width that the setting does not offer keeps the default.
+            let _ = self
+                .app
+                .settings
+                .set("paper_width", SettingValue::Number(width));
+        }
+    }
+
+    /// Say in the banner when the saved settings could not be loaded whole.
+    pub(super) fn report_profile_problem(&mut self) {
+        let problem = self.app.profile_problem().and_then(|p| p.problem());
+        if let Some(problem) = problem {
+            self.report_error(problem);
         }
     }
 
@@ -84,16 +130,56 @@ impl RongtaGui {
             self.report_error("Correct the highlighted fields before saving.");
             return false;
         }
-        if let Err(e) = self.app.require_printer().map(|_| ()) {
-            self.report_error(e);
-            return false;
+        let name = match self.app.require_printer() {
+            Ok(printer) => self.printer_name(printer),
+            Err(e) => {
+                self.report_error(e);
+                return false;
+            }
+        };
+        let saved = match self.app.save_profile() {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.report_error(format!("Save failed: {e}"));
+                return false;
+            }
+        };
+        let mut message = format!("Settings saved for {name}.");
+        if !saved.taken_over.is_empty() {
+            let labels: Vec<&str> = saved
+                .taken_over
+                .iter()
+                .map(|id| rongta_settings::def(id).map_or(*id, |def| def.label))
+                .collect();
+            message.push_str(&format!(
+                " Another program had changed {} in the meantime, and those values were kept.",
+                labels.join(", ")
+            ));
         }
-        if let Err(e) = self.app.save_settings() {
-            self.report_error(format!("Save failed: {e}"));
-            return false;
+        if let Some(copy) = &saved.copy {
+            message.push_str(&format!(
+                " The earlier file is kept as {}.",
+                copy.display()
+            ));
         }
-        self.report_success("Settings saved");
+        self.report_success(message);
         true
+    }
+
+    /// Whether the INI file field holds a path.
+    pub(super) fn has_ini_path(&self) -> bool {
+        typed_path(&self.ini_path).is_some()
+    }
+
+    /// The full path of the INI file field, so that messages say where a
+    /// file is whatever folder the program was started in.
+    fn full_ini_path(&mut self) -> Option<PathBuf> {
+        let Some(path) = typed_path(&self.ini_path) else {
+            self.report_error("Enter the path of the INI file first.");
+            return None;
+        };
+        // This only fails for an empty path or without a working folder.
+        Some(std::path::absolute(&path).unwrap_or(path))
     }
 
     pub(super) fn export_ini(&mut self) {
@@ -101,44 +187,135 @@ impl RongtaGui {
             self.report_error("Correct the highlighted fields before exporting.");
             return;
         }
-        let path = self.ini_path.clone();
+        if let Some(path) = self.full_ini_path() {
+            self.write_export(&path, false);
+        }
+    }
+
+    /// Write the settings to `path`. A file that exists is replaced only when
+    /// the user said so.
+    pub(super) fn write_export(&mut self, path: &Path, replace: bool) {
+        use std::io::Write;
         let text = if self.export_secrets {
             self.app.settings.to_ini()
         } else {
             self.app.settings.to_ini_without_secrets()
         };
-        match std::fs::write(&path, text) {
-            Ok(()) => self.report_success(format!("Wrote {path}")),
-            Err(e) => self.report_error(format!("Cannot write {path}: {e}")),
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if replace {
+            options.create(true).truncate(true);
+        } else {
+            options.create_new(true);
+        }
+        let written = options
+            .open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()));
+        match written {
+            Ok(()) => self.report_success(format!(
+                "Exported the settings to {}.",
+                path.display()
+            )),
+            Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.confirm = Some(Confirm::ReplaceExport(path.to_path_buf()));
+            }
+            Err(e) => self.report_error(format!("Cannot write {}: {e}", path.display())),
         }
     }
 
+    /// Read the INI file and show what it would change.
     pub(super) fn import_ini(&mut self) {
-        let path = self.ini_path.clone();
-        match std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read {path}: {e}"))
-            .and_then(|text| PrinterSettings::from_ini_with_notes(&text))
-        {
-            Ok((settings, notes)) => {
-                self.app.settings = settings;
-                self.app.dirty = true;
-                self.clear_setting_edits();
-                let count = notes.len();
-                for note in notes {
-                    self.app.log.push(LogEntry::info(note));
-                }
-                let mut message = format!("Wrongta imported {path} without saving the changes.");
-                if count > 0 {
-                    let noun = if count == 1 { "setting" } else { "settings" };
-                    message.push_str(&format!(
-                        " The import skipped {count} {noun} managed by the Windows queue."
-                    ));
-                }
-                self.report_success(message);
+        let Some(path) = self.full_ini_path() else {
+            return;
+        };
+        let text = match rongta_settings::ini::read_file(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.report_error(format!("Import failed: cannot read {}: {e}", path.display()));
+                return;
             }
-            Err(e) => self.report_error(format!("Import failed: {e}")),
+        };
+        let loaded = PrinterSettings::load_ini(&text);
+        if loaded.present.is_empty() {
+            let mut reason = format!("Import failed: {} holds no usable setting.", path.display());
+            if let Some(problem) = loaded.problems.first() {
+                reason.push_str(&format!(" The first problem is in {problem}"));
+            }
+            self.report_error(reason);
+            return;
+        }
+        // A file can hold only some settings, for example an export without
+        // the Wi-Fi key. The others keep the value they have.
+        let mut settings = self.app.settings.clone();
+        for id in &loaded.present {
+            if let Some(value) = loaded.settings.get(id) {
+                // It was valid in the file, so it is valid here.
+                let _ = settings.set(id, value.clone());
+            }
+        }
+        let import = Import {
+            changes: rongta_app::backup::diff(&self.app.settings, &settings),
+            path,
+            settings,
+            problems: loaded.problems,
+            notes: loaded.notes,
+        };
+        if !import.changes.is_empty() {
+            self.confirm = Some(Confirm::Import(Box::new(import)));
+            return;
+        }
+        let unchanged = format!(
+            "{} holds no value that differs from the settings shown.",
+            import.path.display()
+        );
+        if import.problems.is_empty() {
+            self.toast(unchanged, true);
+        } else {
+            let count = import.problems.len();
+            self.log_import_messages(import);
+            self.report_error(format!(
+                "{unchanged} {count} line(s) of it could not be used. See Activity."
+            ));
         }
     }
+
+    fn log_import_messages(&mut self, import: Import) {
+        let notes = import.notes.into_iter().map(LogEntry::info);
+        let problems = import.problems.into_iter().map(LogEntry::error);
+        self.app.log.extend(notes.chain(problems));
+    }
+
+    /// Use the settings of a file the user agreed to. They are not saved.
+    pub(super) fn apply_import(&mut self, import: Import) {
+        self.app.settings = import.settings.clone();
+        self.app.dirty = true;
+        self.clear_setting_edits();
+        let count = import.notes.len();
+        let mut message = format!(
+            "Wrongta imported {} without saving the changes.",
+            import.path.display()
+        );
+        if count > 0 {
+            let noun = if count == 1 { "setting" } else { "settings" };
+            message.push_str(&format!(
+                " The import skipped {count} {noun} managed by the Windows queue."
+            ));
+        }
+        self.log_import_messages(import);
+        self.report_success(message);
+    }
+}
+
+/// A path as the user typed or pasted it, without the quotes that Explorer's
+/// "Copy as path" puts around it. `None` when nothing was entered.
+pub(super) fn typed_path(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(text)
+        .trim();
+    (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
 #[cfg(test)]
@@ -165,6 +342,14 @@ mod tests {
         let start = gui.app.log.len();
         gui.pending_group = Some(rongta_settings::ConfigGroup::Ethernet);
         gui.import_ini();
+        // Nothing changes until the user has seen what the file changes.
+        let Some(Confirm::Import(import)) = gui.confirm.take() else {
+            panic!("no question");
+        };
+        assert_eq!(gui.app.settings.get_u32("density"), 8);
+        assert_eq!(import.changes.len(), 1);
+        assert_eq!(import.changes[0].id, "density");
+        gui.apply_import(*import);
         assert_eq!(gui.pending_group, None);
         assert_eq!(gui.app.settings.get_u32("density"), 3);
         assert!(gui.app.dirty);
@@ -176,6 +361,110 @@ mod tests {
         assert!(toast
             .message
             .contains("skipped 2 settings managed by the Windows queue"));
+    }
+
+    #[test]
+    fn a_partial_file_leaves_the_other_settings_alone() {
+        let mut gui = demo_gui("partial_import");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        gui.edit_setting("network_ip", SettingValue::Text("192.0.2.7".into()))
+            .unwrap();
+        let path = gui.app.settings_dir.join("partial.ini");
+        std::fs::write(&path, "[base]\ndensity=3\nnot_a_setting=1\n").unwrap();
+        // "Copy as path" in Explorer adds quotes.
+        gui.ini_path = format!(" \"{}\" ", path.display());
+        gui.import_ini();
+        let Some(Confirm::Import(import)) = gui.confirm.take() else {
+            panic!("no question");
+        };
+        assert_eq!(import.path, path);
+        assert_eq!(import.problems.len(), 1);
+        gui.apply_import(*import);
+        assert_eq!(gui.app.settings.get_u32("density"), 3);
+        assert_eq!(
+            gui.app.settings.get("network_ip"),
+            Some(&SettingValue::Text("192.0.2.7".into()))
+        );
+        // The same file again changes nothing, and says so.
+        gui.app.dirty = false;
+        gui.import_ini();
+        assert_eq!(gui.confirm, None);
+        assert!(!gui.app.dirty);
+        assert!(gui
+            .app
+            .last_error
+            .as_ref()
+            .is_some_and(|e| e.contains("no value that differs")));
+        // A file without any setting is refused.
+        std::fs::write(&path, "hello\n").unwrap();
+        gui.import_ini();
+        assert_eq!(gui.confirm, None);
+        assert!(gui
+            .app
+            .last_error
+            .as_ref()
+            .is_some_and(|e| e.contains("holds no usable setting")));
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn an_export_replaces_a_file_only_after_a_question() {
+        let mut gui = demo_gui("export_replace");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        let path = gui.app.settings_dir.join("shop.ini");
+        gui.ini_path = path.display().to_string();
+        gui.export_ini();
+        assert_eq!(gui.confirm, None);
+        // The message names the whole path.
+        let toast = gui.toast.take().unwrap();
+        assert!(toast.message.contains(&path.display().to_string()));
+        std::fs::write(&path, "preserved").unwrap();
+        gui.export_ini();
+        assert_eq!(gui.confirm, Some(Confirm::ReplaceExport(path.clone())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserved");
+        gui.write_export(&path, true);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("density"));
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_profile_is_reported_when_it_is_loaded() {
+        let mut gui = demo_gui("damaged_profile");
+        let port = gui.app.printers[1].port_name.clone();
+        let path = gui.app.settings_path(&port);
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        std::fs::write(&path, "[base]\ndensity=99\n").unwrap();
+        gui.select_printer(1);
+        let error = gui.app.last_error.take().expect("a message");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        // Saving keeps the damaged file as a copy and says where it is.
+        gui.app.dirty = true;
+        assert!(gui.save_settings());
+        let message = &gui.toast.as_ref().unwrap().message;
+        assert!(message.contains("The earlier file is kept as"), "{message}");
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn a_58_mm_printer_starts_with_its_own_paper_width() {
+        let mut gui = demo_gui("model_width");
+        gui.app.printers[1].model = Some("RP58".into());
+        gui.select_printer(1);
+        assert_eq!(gui.app.settings.get_u32("paper_width"), 58);
+        assert!(!gui.app.has_unsaved_changes());
+        gui.reset_settings();
+        assert_eq!(gui.app.settings.get_u32("paper_width"), 58);
+        gui.select_printer(0);
+        assert_eq!(gui.app.settings.get_u32("paper_width"), 80);
+    }
+
+    #[test]
+    fn typed_paths_lose_their_quotes() {
+        assert_eq!(typed_path("  "), None);
+        assert_eq!(typed_path("\"\""), None);
+        assert_eq!(typed_path(" a b.ini "), Some("a b.ini".into()));
+        assert_eq!(typed_path("\"a b.ini\""), Some("a b.ini".into()));
+        assert_eq!(typed_path("\"a b.ini"), Some("\"a b.ini".into()));
     }
 
     #[test]
@@ -192,7 +481,7 @@ mod tests {
         assert!(gui.app.settings_path(&port).is_file());
         let toast = gui.toast.as_ref().expect("a toast");
         assert!(toast.ok);
-        assert_eq!(toast.message, "Settings saved");
+        assert_eq!(toast.message, "Settings saved for RP80 DEMO0001.");
         assert!(!gui
             .app
             .log

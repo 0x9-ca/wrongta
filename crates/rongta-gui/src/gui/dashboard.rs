@@ -163,7 +163,7 @@ impl RongtaGui {
         let port = self
             .app
             .selected_printer()
-            .map(|p| port_line(p, &self.queues_of(p)));
+            .map(|p| port_line(p, self.known_queues_of(p).as_deref()));
         self.app
             .identity_lines()
             .into_iter()
@@ -181,7 +181,9 @@ impl RongtaGui {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Dashboard");
             let Some(printer) = self.app.selected_printer() else {
-                ui.label(if self.app.printers.is_empty() {
+                ui.label(if self.searching() {
+                    "Looking for printers..."
+                } else if self.app.printers.is_empty() {
                     "Connect a Rongta USB printer and press Refresh."
                 } else {
                     "Select a printer in the list on the left."

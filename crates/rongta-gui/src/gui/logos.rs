@@ -13,6 +13,7 @@ use rongta_usb::UsbPrinter;
 
 use super::demo::FIRST_STATE;
 use super::jobs::{BackendKind, DeviceOp, JobKey, JobOutput};
+use super::profile::typed_path;
 use super::style::ERROR;
 use super::{RongtaGui, Tab};
 
@@ -30,6 +31,12 @@ pub(super) struct LogoDraft {
 }
 
 impl LogoDraft {
+    /// Whether the draft holds more than the copies saved on this PC: changes,
+    /// an unknown state of the printer, or a list that could not be saved.
+    pub(super) fn has_own_content(&self) -> bool {
+        self.dirty || self.uncertain || self.writing.is_some() || self.file_error.is_some()
+    }
+
     fn can_retry_load(&self) -> bool {
         self.load_error.is_some()
             && self.writing.is_none()
@@ -142,6 +149,15 @@ impl RongtaGui {
         Ok(confirmation)
     }
 
+    /// Forget the lists that only repeat the copies saved on this PC. Another
+    /// window can have replaced those, so they are read again when shown.
+    pub(super) fn drop_read_only_logo_drafts(&mut self) {
+        let jobs = &self.jobs;
+        self.logo_drafts.retain(|port, draft| {
+            draft.has_own_content() || jobs.is_running(&JobKey::LogoFiles(port.clone()))
+        });
+    }
+
     pub(super) fn read_logos(&mut self, port: String, paths: Vec<PathBuf>) {
         self.pending_logo = None;
         let width = self.app.settings.get_u32("paper_width");
@@ -180,7 +196,11 @@ impl RongtaGui {
             let mut errors = Vec::new();
             for path in paths.into_iter().take(DROP_LIMIT) {
                 if !path.is_file() {
-                    errors.push("Choose a readable image file.".to_owned());
+                    errors.push(format!(
+                        "{} is not a readable image file. Choose a {} file.",
+                        path.display(),
+                        rongta_image::logo::SUPPORTED_FORMATS
+                    ));
                     continue;
                 }
                 let result = path
@@ -384,12 +404,12 @@ impl RongtaGui {
             );
             if ui
                 .add_enabled(
-                    ready && !self.tools.logo_path.trim().is_empty(),
+                    ready && typed_path(&self.tools.logo_path).is_some(),
                     egui::Button::new("Add image"),
                 )
                 .clicked()
             {
-                paths.push(PathBuf::from(&self.tools.logo_path));
+                paths.extend(typed_path(&self.tools.logo_path));
             }
         });
         if !paths.is_empty() && !idle {
@@ -434,7 +454,8 @@ impl RongtaGui {
         } else if draft.uncertain {
             ui.colored_label(
                 ERROR,
-                "A previous logo operation did not finish or was not confirmed, so the printer's contents are unknown.",
+                "A previous logo operation did not finish or was not confirmed, so the printer's contents are unknown. \
+                 If it was interrupted, switch the printer off and on before anything is printed.",
             );
         }
         if draft.dirty && !draft.uncertain {
@@ -506,6 +527,7 @@ impl RongtaGui {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dialogs::Confirm;
     use super::super::jobs::run_device_op;
     use super::super::testing::{draw_once, logo_gui, sim, sized};
     use super::*;
@@ -667,7 +689,10 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose));
-            assert_eq!(cancelled, action.is_some());
+            assert!(cancelled);
+            // Without a running write only the list that was not uploaded is
+            // left to ask about.
+            assert_eq!(gui.confirm.take(), action.is_none().then_some(Confirm::Close));
             assert_eq!(gui.toast.as_ref().map(|t| t.message.as_str()), action.map(|_|
                 "Wrongta is still sending logos to the printer. Close the window when the operation has finished."
             ));

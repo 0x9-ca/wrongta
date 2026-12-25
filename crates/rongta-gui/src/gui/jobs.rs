@@ -19,7 +19,7 @@ use rongta_settings::PrinterSettings;
 use rongta_usb::{normalize_device_key, UsbPrinter};
 
 use super::logos::{LogoAttempt, LogoChange, LogoDraft};
-use super::queue_panel::{list_rongta_queue_infos, QueueOutcome};
+use super::queue_panel::QueueOutcome;
 
 /// Which backend new jobs use. Each job creates its own backend on its
 /// worker thread.
@@ -35,15 +35,6 @@ impl BackendKind {
         match self {
             BackendKind::Usb => Box::new(UsbBackend),
             BackendKind::Demo(sim) => Box::new(SimBackend::with(demo_printers(), sim.clone())),
-        }
-    }
-
-    /// The Rongta print queues as Windows has them now (current names and
-    /// ports). The demo has none.
-    pub(super) fn queues(&self) -> Result<Vec<QueueInfo>, String> {
-        match self {
-            BackendKind::Usb => list_rongta_queue_infos(),
-            BackendKind::Demo(_) => Ok(Vec::new()),
         }
     }
 }
@@ -211,7 +202,6 @@ impl Jobs {
 
     /// [`Jobs::start`] for work whose clean-up must run: the window stays
     /// open for it, and the program waits for its thread before it ends.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(super) fn start_must_finish(
         &mut self,
         key: JobKey,

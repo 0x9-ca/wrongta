@@ -11,8 +11,51 @@ use rongta_driver::queues::{queues_of_printer, QueueInfo};
 use rongta_usb::UsbPrinter;
 
 use super::jobs::{JobKey, JobOutput};
+use super::printers::EditOwner;
 use super::style::{error_ui, ERROR, SUCCESS, WARNING};
 use super::RongtaGui;
+
+/// How the window reads and writes the settings of Windows print queues. The
+/// tests replace it, because Windows' own queues exist only on Windows.
+pub(super) trait QueueAccess: Send + Sync {
+    /// The Rongta print queues as Windows has them now.
+    fn list(&self) -> Result<Vec<QueueInfo>, String>;
+    fn read(&self, queue: &str) -> Result<QueueView, String>;
+    /// Write `edits` for this user, or with administrator rights for every
+    /// user.
+    fn write(
+        &self,
+        queue: &str,
+        edits: &[(&'static str, String)],
+        every_user: bool,
+    ) -> Result<(), String>;
+}
+
+/// The print queues of this computer.
+pub(super) struct WindowsQueues;
+
+impl QueueAccess for WindowsQueues {
+    fn list(&self) -> Result<Vec<QueueInfo>, String> {
+        list_rongta_queue_infos()
+    }
+
+    fn read(&self, queue: &str) -> Result<QueueView, String> {
+        read_queue_view(queue)
+    }
+
+    fn write(
+        &self,
+        queue: &str,
+        edits: &[(&'static str, String)],
+        every_user: bool,
+    ) -> Result<(), String> {
+        if every_user {
+            write_queue_for_everyone(queue, edits)
+        } else {
+            write_queue_for_me(queue, edits)
+        }
+    }
+}
 
 /// The Windows settings of one Rongta print queue, as Windows has them.
 #[derive(Clone)]
@@ -28,6 +71,30 @@ pub(super) struct QueueView {
 }
 
 impl QueueView {
+    /// The current option of a setting in the scope shown.
+    fn current(&self, id: &str, every_user: bool) -> Option<&str> {
+        if rongta_app::printer_props::is_printer_property(id) {
+            self.props.as_ref().ok()?.value(id)
+        } else {
+            self.ticket_for(every_user).ok()?.selected(id)
+        }
+    }
+
+    /// Whether the queue has this setting with this option. True as well
+    /// when the settings could not be read, because nothing speaks against
+    /// it then.
+    fn offers(&self, id: &str, option: &str, every_user: bool) -> bool {
+        if rongta_app::printer_props::is_printer_property(id) {
+            return true;
+        }
+        self.ticket_for(every_user).map_or(true, |ticket| {
+            ticket
+                .features
+                .iter()
+                .any(|f| f.id == id && f.options.iter().any(|o| o.name == option))
+        })
+    }
+
     /// The print ticket settings of the scope shown: this user's own or the
     /// default for every user.
     fn ticket_for(&self, every_user: bool) -> Result<&rongta_app::queue::QueueSettings, &str> {
@@ -44,8 +111,6 @@ impl QueueView {
 /// The tab has no separate queue selector.
 #[derive(Default)]
 pub(super) struct QueuePanel {
-    /// Remember the port while the printer with unsaved queue edits is disconnected.
-    pub(super) missing_port: Option<String>,
     /// The selected printer's queue (`None`: not read yet, `Ok(None)`: the
     /// printer has no Windows print queue, or no printer is selected).
     pub(super) queue: Option<Result<Option<String>, String>>,
@@ -55,11 +120,11 @@ pub(super) struct QueuePanel {
     pub(super) view: Option<Result<QueueView, String>>,
     /// Show and edit the default for every user (true) or this user's own
     /// settings (false).
-    every_user: bool,
+    pub(super) every_user: bool,
     /// Changes not written yet: setting id, option name.
     pub(super) edits: Vec<(&'static str, String)>,
     /// The outcome of the last save, kept in the panel: text and success.
-    status: Option<(String, bool)>,
+    pub(super) status: Option<(String, bool)>,
 }
 
 impl QueuePanel {
@@ -79,6 +144,20 @@ impl QueuePanel {
         }
     }
 
+    /// Compare the changes with the values shown now: a change that is the
+    /// current value already is none, and one that this queue does not offer
+    /// cannot be saved.
+    fn drop_settled_edits(&mut self) {
+        let Some(Ok(view)) = &self.view else {
+            return;
+        };
+        let every_user = self.every_user;
+        self.edits.retain(|(id, option)| {
+            view.current(id, every_user) != Some(option.as_str())
+                && view.offers(id, option, every_user)
+        });
+    }
+
     fn has_property_edits(&self) -> bool {
         self.edits
             .iter()
@@ -88,6 +167,8 @@ impl QueuePanel {
 
 /// What a queue job produced.
 pub(super) struct QueueOutcome {
+    /// [`RongtaGui::queues_generation`] when the job started.
+    pub(super) generation: u64,
     /// The port name of the printer the job ran for. The panel takes the
     /// outcome only while that printer is still the one selected.
     pub(super) port: String,
@@ -242,6 +323,24 @@ fn queue_tool_error(code: u32, exe: &str, args: &[&str]) -> String {
     )
 }
 
+/// Read the queue again. Unsaved changes stay.
+fn reload_button(ui: &mut egui::Ui, busy: bool) -> bool {
+    ui.add_enabled(!busy, egui::Button::new("Reload"))
+        .on_hover_text("Reads the queue from Windows again. Your unsaved changes are kept.")
+        .clicked()
+}
+
+/// The name of a queue setting, with its explanation on hover. Returns the
+/// label's id, which names the control beside it for screen readers.
+fn setting_name(ui: &mut egui::Ui, label: &str, id: &str) -> egui::Id {
+    let response = ui.label(label);
+    let name = response.id;
+    if let Some(def) = rongta_settings::def(id) {
+        response.on_hover_text(def.help);
+    }
+    name
+}
+
 /// Open the Windows printer properties of `queue` (printui.dll).
 #[cfg(windows)]
 fn open_printer_properties(queue: &str) -> Result<(), String> {
@@ -276,14 +375,15 @@ impl RongtaGui {
             }
             return;
         };
-        if self.demo {
+        let Some(access) = self.queue_access.clone() else {
             self.queue_panel.queue = Some(Err("Demo mode: no Windows print queues.".into()));
             return;
-        }
+        };
+        let generation = self.queues_generation;
         let result = self
             .jobs
             .start(JobKey::Queue, "Reading the queue settings", move || {
-                let infos = list_rongta_queue_infos();
+                let infos = access.list();
                 let queues = infos.as_ref().ok().cloned();
                 let (queue, others) = match &infos {
                     Ok(infos) => {
@@ -293,10 +393,11 @@ impl RongtaGui {
                     Err(e) => (Err(e.clone()), Vec::new()),
                 };
                 let view = match &queue {
-                    Ok(Some(name)) => Some(read_queue_view(name)),
+                    Ok(Some(name)) => Some(access.read(name)),
                     _ => None,
                 };
                 JobOutput::Queue(QueueOutcome {
+                    generation,
                     port: printer.port_name.clone(),
                     queue: Some(queue),
                     others,
@@ -308,13 +409,24 @@ impl RongtaGui {
                 })
             });
         if let Err(e) = result {
+            if !self.jobs.is_running(&JobKey::Queue) {
+                self.queue_read_failed(&e);
+            }
             self.toast(e, false);
+        }
+    }
+
+    /// Keep the reason when the queue could not be read at all. Without it
+    /// the pages would start the same read again in every frame.
+    pub(super) fn queue_read_failed(&mut self, error: &str) {
+        if self.queue_panel.queue.is_none() {
+            self.queue_panel.queue = Some(Err(error.to_string()));
         }
     }
 
     /// Write the pending changes, for this user or (as administrator) for
     /// every user, then read the queue back.
-    fn queue_save(&mut self) {
+    pub(super) fn queue_save(&mut self) {
         let every_user = self.queue_panel.every_user;
         let Some(Ok(view)) = &self.queue_panel.view else {
             return;
@@ -325,7 +437,10 @@ impl RongtaGui {
             return;
         }
         // The queue shown is always the selected printer's.
-        let Some(port) = self.app.selected_printer().map(|p| p.port_name.clone()) else {
+        let Some(printer) = self.app.selected_printer().cloned() else {
+            return;
+        };
+        let Some(access) = self.queue_access.clone() else {
             return;
         };
         if !every_user && self.queue_panel.has_property_edits() {
@@ -335,15 +450,43 @@ impl RongtaGui {
             );
             return;
         }
-        let result = self
-            .jobs
-            .start(JobKey::Queue, "Saving the queue settings", move || {
-                let written = if every_user {
-                    write_queue_for_everyone(&queue, &edits)
-                } else {
-                    write_queue_for_me(&queue, &edits)
+        let generation = self.queues_generation;
+        // The window waits for a save: closing it in the middle would ask
+        // about changes that are being stored.
+        let result =
+            self.jobs
+                .start_must_finish(JobKey::Queue, "Saving the queue settings", move || {
+                let port = printer.port_name.clone();
+                // Queues can be renamed or moved to another port in Windows
+                // at any time. The name shown may then belong to the queue of
+                // another printer.
+                let refused = match access.list() {
+                    Err(e) => Some(format!(
+                        "Nothing was saved, because the Windows print queues could not be read: {e}"
+                    )),
+                    Ok(infos) if !own_queue_names(&infos, &printer).contains(&queue) => {
+                        Some(format!(
+                            "Nothing was saved, because the Windows queue {queue} no longer prints \
+                             to this printer. Press Reload, check your changes and save again."
+                        ))
+                    }
+                    Ok(_) => None,
                 };
-                let view = read_queue_view(&queue);
+                if let Some(message) = refused {
+                    return JobOutput::Queue(QueueOutcome {
+                        generation,
+                        port,
+                        queue: None,
+                        others: Vec::new(),
+                        queues: None,
+                        saved: Some(queue),
+                        view: None,
+                        message: Some((message, false)),
+                        written: Vec::new(),
+                    });
+                }
+                let written = access.write(&queue, &edits, every_user);
+                let view = access.read(&queue);
                 let message = match (&written, &view) {
                     (Err(e), _) => (format!("Saving the settings of {queue} failed: {e}"), false),
                     (Ok(()), Err(e)) => (
@@ -371,6 +514,7 @@ impl RongtaGui {
                     }
                 };
                 JobOutput::Queue(QueueOutcome {
+                    generation,
                     port,
                     queue: None,
                     others: Vec::new(),
@@ -387,18 +531,38 @@ impl RongtaGui {
     }
 
     pub(super) fn finish_queue_job(&mut self, outcome: QueueOutcome) {
-        if let Some(queues) = outcome.queues {
-            self.windows_queues = Ok(queues);
-        }
         let selected = self
             .app
             .selected_printer()
             .is_some_and(|p| p.port_name == outcome.port);
+        if outcome.generation < self.queues_generation {
+            // A Refresh has listed the queues since this job did, so its
+            // list is the older one.
+            let now = match (&self.windows_queues, self.app.selected_printer()) {
+                (Ok(queues), Some(printer)) if selected => {
+                    Some(queue_of_printer(queues, printer).0)
+                }
+                _ => None,
+            };
+            if let (Some(read), Some(now)) = (&outcome.queue, now) {
+                if read.as_ref().ok() != Some(&now) {
+                    // Read again when it is shown.
+                    self.queue_panel.queue = None;
+                    self.queue_panel.view = None;
+                    return;
+                }
+            }
+        } else if let Some(queues) = outcome.queues {
+            self.windows_queues = Ok(queues);
+        }
         let same_queue = matches!(
             (&outcome.saved, &self.queue_panel.queue),
             (Some(saved), Some(Ok(Some(shown)))) if saved == shown
         );
-        let disconnected = self.queue_panel.missing_port.as_ref() == Some(&outcome.port);
+        let disconnected = self
+            .missing
+            .as_ref()
+            .is_some_and(|owner| owner.port == outcome.port);
         if same_queue && (selected || disconnected) {
             self.queue_panel
                 .edits
@@ -428,6 +592,7 @@ impl RongtaGui {
         }
         if let Some(view) = outcome.view {
             self.queue_panel.view = Some(view);
+            self.queue_panel.drop_settled_edits();
         }
         if let Some((message, ok)) = outcome.message {
             // Shown once, in the status line under the tab's buttons (it
@@ -475,10 +640,24 @@ impl RongtaGui {
         // The selection on the left determines the printer, so this tab
         // needs no separate queue selector.
         let Some(printer) = self.app.selected_printer().cloned() else {
-            ui.label(
-                "No printer is selected. Select a printer in the list on the left to see the \
-                 settings of its Windows print queue.",
-            );
+            let edits = !self.queue_panel.edits.is_empty();
+            match &self.missing {
+                Some(EditOwner { name, .. }) if edits => {
+                    ui.label(format!(
+                        "You changed the Windows queue settings of {name}, which is not connected. \
+                         Connect it and press Refresh to save them."
+                    ));
+                }
+                _ => {
+                    ui.label(
+                        "No printer is selected. Select a printer in the list on the left to see \
+                         the settings of its Windows print queue.",
+                    );
+                }
+            }
+            if edits {
+                self.discard_queue_edits_button(ui, busy);
+            }
             return None;
         };
         let printer_name = self.printer_name(&printer);
@@ -489,8 +668,8 @@ impl RongtaGui {
             }
             Some(Err(e)) => {
                 error_ui(ui, &format!("Cannot read the Windows print queues: {e}"));
-                if !self.demo && ui.add_enabled(!busy, egui::Button::new("Retry")).clicked() {
-                    self.queue_refresh();
+                if self.queue_access.is_some() {
+                    self.queue_retry_ui(ui, busy);
                 }
                 return None;
             }
@@ -499,18 +678,16 @@ impl RongtaGui {
                     "The selected printer ({printer_name}) has no Windows print queue, so it has \
                      no Windows queue settings. Add a queue for it in the Windows printers tab."
                 ));
-                if ui.add_enabled(!busy, egui::Button::new("Reload")).clicked() {
-                    self.queue_refresh();
-                }
+                self.queue_retry_ui(ui, busy);
                 return None;
             }
             Some(Ok(Some(name))) => name.clone(),
         };
         let mut reload = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Queue of the selected printer:");
             ui.label(RichText::new(queue.as_str()).strong());
-            reload = ui.add_enabled(!busy, egui::Button::new("Reload")).clicked();
+            reload = reload_button(ui, busy);
             if busy {
                 ui.spinner();
             }
@@ -526,14 +703,16 @@ impl RongtaGui {
             );
         }
         if reload {
-            self.queue_panel.edits.clear();
             self.queue_refresh();
-            return None;
         }
         let view = match &self.queue_panel.view {
             None => return None,
             Some(Err(e)) => {
                 error_ui(ui, &format!("Cannot read the settings: {e}"));
+                if !self.queue_panel.edits.is_empty() {
+                    self.discard_queue_edits_button(ui, busy);
+                }
+                self.queue_status_ui(ui);
                 return None;
             }
             Some(Ok(v)) => v.clone(),
@@ -550,9 +729,13 @@ impl RongtaGui {
             });
         });
         if every_user != self.queue_panel.every_user {
-            // Edits are against the values of one scope: switching drops them.
             self.queue_panel.every_user = every_user;
-            self.queue_panel.edits.clear();
+            // The changes are kept, but now against the values of the other
+            // scope, which can have some of them already.
+            for (id, option) in std::mem::take(&mut self.queue_panel.edits) {
+                self.queue_panel
+                    .set_edit(id, option, view.current(id, every_user));
+            }
         }
         let ticket = match view.ticket_for(every_user) {
             Ok(t) => t.clone(),
@@ -602,7 +785,7 @@ impl RongtaGui {
                         .or_else(|| current.clone())
                         .unwrap_or_default();
                     let mut value = shown.clone();
-                    ui.label(feature.label.as_str()).on_hover_text(feature.id);
+                    let name = setting_name(ui, &feature.label, feature.id);
                     ui.add_enabled_ui(!busy, |ui| {
                         egui::ComboBox::from_id_salt(("queue_ticket", feature.id))
                             .selected_text(feature.option_label(&value))
@@ -615,7 +798,9 @@ impl RongtaGui {
                                         o.label.as_str(),
                                     );
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(name);
                     });
                     if value != shown {
                         self.queue_panel
@@ -656,7 +841,7 @@ impl RongtaGui {
                                 .map(str::to_string)
                                 .unwrap_or_else(|| current.clone());
                             let mut value = shown.clone();
-                            ui.label(def.label).on_hover_text(def.id);
+                            let name = setting_name(ui, def.label, def.id);
                             ui.add_enabled_ui(every_user && !busy, |ui| {
                                 egui::ComboBox::from_id_salt(("queue_prop", def.id))
                                     .selected_text(rongta_app::printer_props::value_label(&value))
@@ -668,7 +853,9 @@ impl RongtaGui {
                                                 rongta_app::printer_props::value_label(v),
                                             );
                                         }
-                                    });
+                                    })
+                                    .response
+                                    .labelled_by(name);
                             });
                             if value != shown {
                                 self.queue_panel
@@ -700,12 +887,8 @@ impl RongtaGui {
                     "Your own settings for this queue (no administrator rights needed)",
                 )
             };
-            if ui
-                .add_enabled(edited, egui::Button::new("Discard changes"))
-                .clicked()
-            {
-                self.queue_panel.edits.clear();
-            }
+            // Not while a save runs: it would go on all the same.
+            self.discard_queue_edits_button(ui, busy);
             if ui.button("Windows printer properties").clicked() {
                 self.open_queue_properties(queue);
             }
@@ -727,11 +910,50 @@ impl RongtaGui {
         self.queue_status_ui(ui);
     }
 
-    /// The outcome of the last save, until the next one.
+    fn discard_queue_edits_button(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let edited = !self.queue_panel.edits.is_empty();
+        if ui
+            .add_enabled(edited && !busy, egui::Button::new("Discard changes"))
+            .clicked()
+        {
+            self.queue_panel.edits.clear();
+            // Nothing is left to keep for the disconnected printer.
+            if self.app.selected_printer().is_none() && !self.has_unsaved_edits() {
+                self.missing = None;
+                if !self.app.printers.is_empty() {
+                    self.select_printer(0);
+                }
+            }
+        }
+    }
+
+    /// The buttons of a tab whose queue or settings could not be read. The
+    /// changes are kept until the user saves or discards them.
+    fn queue_retry_ui(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.horizontal_wrapped(|ui| {
+            if reload_button(ui, busy) {
+                self.queue_refresh();
+            }
+            if !self.queue_panel.edits.is_empty() {
+                self.discard_queue_edits_button(ui, busy);
+                ui.label(RichText::new("modified").color(WARNING));
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        self.queue_status_ui(ui);
+    }
+
+    /// The outcome of the last save, until the next one. A failure can hold
+    /// a command to run, so it can be copied.
     fn queue_status_ui(&self, ui: &mut egui::Ui) {
         if let Some((message, ok)) = &self.queue_panel.status {
             let color = if *ok { SUCCESS } else { ERROR };
             ui.colored_label(color, message.as_str());
+            if !ok && ui.small_button("Copy message").clicked() {
+                ui.ctx().copy_text(message.clone());
+            }
         }
     }
 }
@@ -740,8 +962,8 @@ impl RongtaGui {
 mod tests {
     use super::super::dialogs::Confirm;
     use super::super::testing::{
-        demo_gui, draw_once, on_usb_ports, queue_read, real_shaped_features, rongta_queue,
-        settings, usb001_queue_view,
+        demo_gui, draw_once, on_usb_ports, queue_gui, queue_read, real_shaped_features, relist,
+        rongta_queue, settings, usb001_queue_view,
     };
     use super::super::Tab;
     use super::*;
@@ -1027,7 +1249,7 @@ mod tests {
         gui.queue_panel
             .set_edit("panel_buttons", "V1".into(), Some("V0"));
         gui.printers_read("Refresh", Vec::new());
-        assert_eq!(gui.queue_panel.missing_port.as_ref(), Some(&save.port));
+        assert_eq!(gui.missing.as_ref().map(|o| &o.port), Some(&save.port));
         gui.finish_queue_job(save);
         gui.printers_read("Refresh", printers);
         assert_eq!(gui.app.selected, Some(0));
@@ -1150,6 +1372,131 @@ mod tests {
         gui.select_printer(1);
         assert!(gui.queue_panel.edits.is_empty());
         assert!(gui.queue_panel.queue.is_none());
+    }
+
+    /// Two printers with a queue each, the first one selected.
+    const TWO: &[(&str, &str)] = &[("BackCounter", "USB001"), ("Kitchen", "USB003")];
+
+    #[test]
+    fn a_save_goes_only_to_the_queue_that_still_prints_to_this_printer() {
+        let (mut gui, windows) = queue_gui("moved_queue", TWO);
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        // Somebody swaps the ports of the two queues in Windows. The panel
+        // still shows the old name.
+        for (queue, port) in windows.queues.lock().unwrap().iter_mut().zip(["USB003", "USB001"]) {
+            queue.ports = port.into();
+        }
+        gui.queue_save();
+        gui.poll_jobs();
+        assert!(windows.written.lock().unwrap().is_empty());
+        let (message, ok) = gui.queue_panel.status.clone().unwrap();
+        assert!(!ok && message.contains("no longer prints to this printer"), "{message}");
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+        // Reload shows the queue it has now, with the change still there.
+        gui.queue_refresh();
+        gui.poll_jobs();
+        assert_eq!(gui.queue_panel.queue, Some(Ok(Some("Kitchen".into()))));
+        gui.queue_save();
+        gui.poll_jobs();
+        assert_eq!(
+            *windows.written.lock().unwrap(),
+            [("Kitchen".to_string(), false, "buzzer", "V1".to_string())]
+        );
+        assert!(gui.queue_panel.edits.is_empty());
+        // Nothing is written either while Windows cannot list the queues.
+        gui.queue_panel.set_edit("buzzer", "V0".into(), Some("V1"));
+        *windows.list_error.lock().unwrap() = Some("the spooler is stopped".into());
+        gui.queue_save();
+        gui.poll_jobs();
+        assert_eq!(windows.written.lock().unwrap().len(), 1);
+        assert!(gui.queue_panel.status.as_ref().unwrap().0.contains("the spooler is stopped"));
+    }
+
+    #[test]
+    fn a_refresh_reads_the_queue_settings_again() {
+        let (mut gui, windows) = queue_gui("reread", TWO);
+        let printers = gui.app.printers.clone();
+        // Another program changes the buzzer.
+        windows
+            .written
+            .lock()
+            .unwrap()
+            .push(("BackCounter".into(), false, "buzzer", "V0".into()));
+        relist(&mut gui, printers.clone());
+        let shown = |gui: &RongtaGui| match &gui.queue_panel.view {
+            Some(Ok(view)) => view.current("buzzer", false).map(str::to_string),
+            _ => None,
+        };
+        assert_eq!(shown(&gui).as_deref(), Some("V0"));
+        // The settings on screen are not replaced below the user's changes.
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V0"));
+        let reads = *windows.reads.lock().unwrap();
+        relist(&mut gui, printers);
+        assert_eq!(*windows.reads.lock().unwrap(), reads);
+        assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
+    }
+
+    #[test]
+    fn a_queue_error_goes_away_with_the_next_refresh() {
+        let (mut gui, windows) = queue_gui("queue_error", TWO);
+        let printers = gui.app.printers.clone();
+        *windows.list_error.lock().unwrap() = Some("the spooler is stopped".into());
+        gui.queue_refresh();
+        gui.poll_jobs();
+        assert!(matches!(&gui.queue_panel.queue, Some(Err(e)) if e.contains("stopped")));
+        // While it lasts the page does not start the read in every frame.
+        relist(&mut gui, printers.clone());
+        assert!(matches!(&gui.queue_panel.queue, Some(Err(_))));
+        assert_eq!(gui.known_queues_of(&printers[0]), None);
+        *windows.list_error.lock().unwrap() = None;
+        relist(&mut gui, printers.clone());
+        assert!(gui.queue_panel.queue.is_none(), "read again when shown");
+        // The same for a queue whose settings could not be read.
+        *windows.read_error.lock().unwrap() = Some("access denied".into());
+        gui.queue_refresh();
+        gui.poll_jobs();
+        assert!(matches!(&gui.queue_panel.view, Some(Err(_))));
+        *windows.read_error.lock().unwrap() = None;
+        relist(&mut gui, printers);
+        gui.queue_refresh();
+        gui.poll_jobs();
+        assert!(matches!(&gui.queue_panel.view, Some(Ok(_))));
+    }
+
+    #[test]
+    fn an_older_list_of_the_queues_never_replaces_a_newer_one() {
+        let (mut gui, windows) = queue_gui("older_list", TWO);
+        let printers = gui.app.printers.clone();
+        let mut old = queue_read(&printers[0], &windows.queues.lock().unwrap());
+        old.generation = gui.queues_generation;
+        // The queue is renamed and a Refresh sees it before the slow read ends.
+        windows.queues.lock().unwrap()[0].name = "Front".into();
+        relist(&mut gui, printers.clone());
+        gui.finish_queue_job(old);
+        assert_eq!(gui.queues_of(&printers[0]), ["Front"]);
+        assert!(gui.queue_panel.queue.is_none(), "read again when shown");
+    }
+
+    #[test]
+    fn a_queue_job_that_stops_unexpectedly_is_not_started_again_every_frame() {
+        let (mut gui, _) = queue_gui("queue_panic", TWO);
+        gui.queue_panel = QueuePanel::default();
+        gui.job_failed(&JobKey::Queue, "Reading the queue settings failed: panic".into());
+        assert!(matches!(&gui.queue_panel.queue, Some(Err(e)) if e.contains("panic")));
+        assert!(gui.app.last_error.is_some());
+    }
+
+    #[test]
+    fn the_window_waits_for_a_queue_save() {
+        let (mut gui, _) = queue_gui("save_close", TWO);
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
+        gui.queue_save();
+        assert!(gui.jobs.blocks_closing().is_some());
+        gui.poll_jobs();
+        assert!(gui.jobs.blocks_closing().is_none());
+        gui.queue_refresh();
+        assert!(gui.jobs.blocks_closing().is_none(), "a read can be stopped");
+        gui.poll_jobs();
     }
 
     /// The fixture reproduces the settings shown for a real Windows queue

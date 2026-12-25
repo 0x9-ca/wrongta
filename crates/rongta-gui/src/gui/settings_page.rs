@@ -234,7 +234,7 @@ impl RongtaGui {
         match self.app.selected_printer() {
             Some(p) => {
                 // The same text as the printer's line in the list.
-                let text = printer_label(ui.style(), p, &self.queues_of(p));
+                let text = printer_label(ui.style(), p, self.known_queues_of(p).as_deref());
                 ui.horizontal(|ui| {
                     ui.label("Printer:");
                     ui.label(text);
@@ -420,10 +420,10 @@ impl RongtaGui {
         }
         if ui
             .add_enabled(has_printer, egui::Button::new("Load"))
-            .on_hover_text("Reload the saved settings and the Windows printer settings")
+            .on_hover_text("Loads the settings saved on this PC for this printer again")
             .clicked()
         {
-            self.reload_settings();
+            self.request_reload();
         }
         if ui.button("Defaults").clicked() {
             self.reset_settings();
@@ -451,12 +451,19 @@ impl RongtaGui {
         ui.checkbox(&mut self.export_secrets, "Export secrets")
             .on_hover_text("Include the Wi-Fi key in the exported file (stored in plain text)");
         if ui
-            .add_enabled(self.text_edits.is_empty(), egui::Button::new("Export"))
+            .add_enabled(
+                self.text_edits.is_empty() && self.has_ini_path(),
+                egui::Button::new("Export"),
+            )
             .clicked()
         {
             self.export_ini();
         }
-        if ui.button("Import").clicked() {
+        if ui
+            .add_enabled(self.has_ini_path(), egui::Button::new("Import"))
+            .on_hover_text("Shows what the file would change before anything changes")
+            .clicked()
+        {
             self.import_ini();
         }
         if !self.text_edits.is_empty() {

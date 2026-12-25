@@ -2,17 +2,29 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use std::time::SystemTime;
+
 use rongta_app::LogEntry;
 use rongta_image::stored_logos;
 use rongta_usb::{normalize_device_key, UsbPrinter};
 
 use super::jobs::{
-    run_device_op, AppliedSettings, DeviceOp, DeviceOutcome, JobKey, JobOutput, RemovalRefresh,
+    run_device_op, AppliedSettings, DeviceOp, DeviceOutcome, JobKey, JobOutput, Jobs, RemovalRefresh,
     WindowsOutcome,
 };
 use super::logos::{LogoAction, LogoChange, LogoDraft};
 use super::queue_panel::QueuePanel;
 use super::RongtaGui;
+
+/// Entries kept in the Activity log. The window can stay open for weeks.
+const LOG_LIMIT: usize = 2000;
+
+/// Whether an operation only reads. Every other one must finish before the
+/// window closes: a printer that got half an image takes the next receipt
+/// for the rest of it.
+fn only_reads(op: &DeviceOp) -> bool {
+    matches!(op, DeviceOp::QueryStatus | DeviceOp::QueryCounter)
+}
 
 impl RongtaGui {
     pub(super) fn job_failed(&mut self, key: &JobKey, error: String) {
@@ -37,18 +49,37 @@ impl RongtaGui {
                 }
             }
         }
+        match key {
+            // Pages start these reads themselves when nothing is known yet.
+            // With the failure stored they do not start again in every frame.
+            JobKey::Queue => self.queue_read_failed(&error),
+            JobKey::Windows if self.monitor_state.is_none() => {
+                self.monitor_state = Some(Err(error.clone()));
+            }
+            JobKey::Enumerate => self.searched = true,
+            _ => {}
+        }
         self.report_error(error);
     }
 
     pub(super) fn refresh(&mut self) {
         self.pending_logo = None;
         let kind = self.backend.clone();
+        let queues = self.queue_access.clone();
         if let Err(e) = self.jobs.start(JobKey::Enumerate, "Refresh", move || {
             let printers = kind.make().printers();
-            JobOutput::Enumerated(printers, kind.queues())
+            JobOutput::Enumerated(printers, queues.map_or(Ok(Vec::new()), |q| q.list()))
         }) {
+            if !self.jobs.is_running(&JobKey::Enumerate) {
+                self.searched = true;
+            }
             self.toast(e, false);
         }
+    }
+
+    /// The first search for printers has not ended yet.
+    pub(super) fn searching(&self) -> bool {
+        !self.searched
     }
 
     /// Start `op` on the selected printer.
@@ -73,7 +104,12 @@ impl RongtaGui {
         };
         let (kind, timeout) = (self.backend.clone(), self.app.timeout);
         let dir = self.app.settings_dir.clone();
-        let result = self.jobs.start(JobKey::device(&printer), label, move || {
+        let start = if only_reads(&op) {
+            Jobs::start
+        } else {
+            Jobs::start_must_finish
+        };
+        let result = start(&mut self.jobs, JobKey::device(&printer), label, move || {
             let mut outcome = run_device_op(kind, printer, timeout, op);
             if let (Ok(()), Some(attempt)) = (&outcome.result, &outcome.logos) {
                 let port = &outcome.printer.port_name;
@@ -124,13 +160,19 @@ impl RongtaGui {
             {
                 self.removal_refresh = RemovalRefresh::CheckingQueues;
                 self.refresh();
+            } else if done.key == JobKey::Enumerate && std::mem::take(&mut self.refresh_again) {
+                self.refresh();
             }
         }
+        let extra = self.app.log.len().saturating_sub(LOG_LIMIT);
+        self.app.log.drain(..extra);
     }
 
     pub(super) fn finish_job(&mut self, label: &str, output: JobOutput) {
         match output {
             JobOutput::Enumerated(printers, queues) => {
+                self.searched = true;
+                self.queues_generation += 1;
                 if let Err(e) = &queues {
                     self.app.log.push(LogEntry::error(format!(
                         "Cannot read the Windows print queues: {e}"
@@ -179,7 +221,15 @@ impl RongtaGui {
     }
 
     fn finish_device_op(&mut self, label: &str, outcome: DeviceOutcome) {
-        self.app.log.extend(outcome.log);
+        let name = self.printer_name(&outcome.printer);
+        // With several printers the bytes alone do not say where they went.
+        let several = self.app.printers.len() > 1;
+        self.app.log.extend(outcome.log.into_iter().map(|mut entry| {
+            if several {
+                entry.message = format!("{name}: {}", entry.message);
+            }
+            entry
+        }));
         if let Some(attempt) = outcome.logos {
             self.finish_logos(outcome.printer, attempt, outcome.storage_error);
             return;
@@ -188,6 +238,8 @@ impl RongtaGui {
         if outcome.status_query && current {
             self.app.status = outcome.status;
             self.app.status_raw = outcome.status_raw;
+            self.app.status_at = Some(SystemTime::now());
+            self.status_failed = outcome.result.is_err();
         }
         match outcome.result {
             Ok(()) => match outcome.applied {
@@ -204,17 +256,16 @@ impl RongtaGui {
                     self.report_success(format!("The printer received {description}{qualifier}."));
                 }
                 Some(applied) => {
-                    let message = format!(
-                        "{} received {}.",
-                        self.printer_name(&outcome.printer),
-                        applied.description
-                    );
+                    let message = format!("{name} received {}.", applied.description);
                     self.app.log.push(LogEntry::info(message.clone()));
                     self.toast(message, true);
                 }
-                None => self.toast(format!("{label}: done"), true),
+                None if current => self.toast(format!("{label}: done"), true),
+                None => self.toast(format!("{name}: {label}: done"), true),
             },
-            Err(e) => self.report_error(format!("{label} failed: {e}")),
+            Err(e) if current => self.report_error(format!("{label} failed: {e}")),
+            // Another printer is on screen by now.
+            Err(e) => self.report_error(format!("{name}: {label} failed: {e}")),
         }
     }
 
@@ -231,7 +282,12 @@ impl RongtaGui {
             if outcome.removal_finished {
                 self.removal_refresh = RemovalRefresh::CheckingQueues;
             }
-            self.refresh();
+            if self.jobs.is_running(&JobKey::Enumerate) {
+                // It may have listed the queues before they were created.
+                self.refresh_again = true;
+            } else {
+                self.refresh();
+            }
         }
         if !outcome.ok {
             self.report_error(outcome.message);
@@ -243,7 +299,7 @@ impl RongtaGui {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::demo_gui;
+    use super::super::testing::{demo_gui, draw_once, queue_gui, sim, sized};
     use super::*;
     use rongta_app::LogKind;
 
@@ -347,6 +403,111 @@ mod tests {
             0,
             "The printer received the profile's mode settings as they were when sending began.",
         );
+    }
+
+    #[test]
+    fn results_of_another_printer_name_it() {
+        let mut gui = demo_gui("other_result");
+        gui.select_printer(0);
+        let printer = gui.app.printers[0].clone();
+        let name = gui.printer_name(&printer);
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.select_printer(1);
+        gui.poll_jobs();
+        // The answer belongs to the first printer, not to the one shown.
+        assert!(gui.app.status.is_none());
+        let message = gui.toast.take().unwrap().message;
+        assert!(message.starts_with(&name), "{message}");
+
+        gui.select_printer(0);
+        sim(&gui).fail_after(Some(0));
+        gui.start_device_op("Initialize", DeviceOp::Initialize);
+        gui.select_printer(1);
+        gui.poll_jobs();
+        let error = gui.app.last_error.take().unwrap();
+        assert!(error.starts_with(&format!("{name}: Initialize failed")), "{error}");
+        // The log says for every line which printer it is about.
+        assert!(gui.app.log.last().unwrap().message.starts_with(&name));
+    }
+
+    #[test]
+    fn a_failed_status_query_shows_no_older_answer() {
+        let mut gui = demo_gui("status_failed");
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.poll_jobs();
+        assert!(gui.app.status.is_some() && !gui.status_failed);
+        sim(&gui).set_state(rongta_app::sim::SimState::Silent);
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.poll_jobs();
+        assert!(gui.app.status.is_none() && gui.status_failed);
+        gui.select_printer(1);
+        assert!(!gui.status_failed, "the failure was the other printer's");
+    }
+
+    #[test]
+    fn closing_waits_for_everything_that_writes_to_a_printer() {
+        let mut gui = demo_gui("closing_ops");
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        assert!(gui.jobs.blocks_closing().is_none());
+        gui.poll_jobs();
+        gui.start_device_op("Initialize", DeviceOp::Initialize);
+        assert!(gui.jobs.blocks_closing().is_some());
+        gui.poll_jobs();
+        assert!(gui.jobs.blocks_closing().is_none());
+    }
+
+    #[test]
+    fn queues_created_during_a_refresh_are_listed_after_it() {
+        let (mut gui, windows) = queue_gui("refresh_again", &[]);
+        let printer = gui.app.printers[0].clone();
+        gui.jobs.running.insert(JobKey::Enumerate, "Refresh".into());
+        windows
+            .queues
+            .lock()
+            .unwrap()
+            .push(super::super::testing::rongta_queue("New", "USB001"));
+        gui.finish_windows_task(WindowsOutcome {
+            message: "Installed".into(),
+            ok: true,
+            registry_changed: true,
+            ..Default::default()
+        });
+        assert!(gui.refresh_again);
+        assert!(gui.queues_of(&printer).is_empty());
+        gui.jobs.finished(&JobKey::Enumerate);
+        gui.refresh();
+        gui.poll_jobs();
+        // The demo backend has printers without a USB port, so look at the list.
+        assert!(gui.windows_queues.as_ref().unwrap().iter().any(|q| q.name == "New"));
+        assert!(!gui.refresh_again);
+    }
+
+    #[test]
+    fn the_window_searches_before_it_says_that_there_is_no_printer() {
+        let mut gui = demo_gui("searching");
+        gui.app.printers.clear();
+        gui.app.selected = None;
+        gui.searched = false;
+        assert!(gui.searching());
+        draw_once(&mut gui, &eframe::egui::Context::default(), sized(1180.0, 760.0));
+        gui.refresh();
+        gui.poll_jobs();
+        assert!(!gui.searching());
+        // A search that fails is over as well.
+        gui.searched = false;
+        gui.job_failed(&JobKey::Enumerate, "Refresh failed: panic".into());
+        assert!(!gui.searching());
+    }
+
+    #[test]
+    fn the_activity_log_has_a_limit() {
+        let mut gui = demo_gui("log_limit");
+        for i in 0..LOG_LIMIT + 5 {
+            gui.app.log.push(LogEntry::info(i.to_string()));
+        }
+        gui.poll_jobs();
+        assert_eq!(gui.app.log.len(), LOG_LIMIT);
+        assert_eq!(gui.app.log.last().unwrap().message, (LOG_LIMIT + 4).to_string());
     }
 
     #[test]
