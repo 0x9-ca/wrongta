@@ -710,11 +710,9 @@ impl RongtaGui {
                          Connect it and press Refresh to save them."
                     ));
                 }
+                // The line above the tabs says what to do.
                 _ => {
-                    ui.label(
-                        "No printer is selected. Select a printer in the list of printers to see \
-                         the settings of its Windows print queue.",
-                    );
+                    ui.label("The settings appear here when a printer is selected.");
                 }
             }
             if edits {

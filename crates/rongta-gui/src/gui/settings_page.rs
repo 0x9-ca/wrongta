@@ -386,12 +386,14 @@ impl RongtaGui {
                     owner.name
                 ),
             ),
-            (None, None) => warning_ui(
-                ui,
-                "No printer is selected",
-                "These are the default settings, not a printer's. Select a printer in the list \
-                 of printers.",
-            ),
+            (None, None) => {
+                let what_to_do = self.no_printer_text();
+                warning_ui(
+                    ui,
+                    "No printer is selected",
+                    &format!("These are the default settings, not a printer's. {what_to_do}"),
+                );
+            }
         }
         if self.settings_queue_tab {
             return;

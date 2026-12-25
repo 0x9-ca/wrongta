@@ -134,13 +134,14 @@ fn draw(
     controls(ctx, update.expect("accesskit is on"))
 }
 
-/// The controls of the page shown that cannot be reached or are cut off.
-/// `labels`: texts must fit into the width as well.
+/// The controls of the page shown that cannot be reached, are cut off or lie
+/// on top of each other. `labels`: texts must fit into the width as well.
 fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<String> {
     let ctx = egui::Context::default();
     // Name, place and whether it was seen.
     let mut found: HashMap<egui::Id, (String, bool)> = HashMap::new();
     let mut problems = Vec::new();
+    let mut overlaps = std::collections::BTreeSet::new();
     // The wheel moves what is below the pointer: the page, a part of it that
     // scrolls on its own, or the printer list. A small window has the page
     // only.
@@ -159,6 +160,14 @@ fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<Strin
                 assert!(!shown.is_empty());
             }
             let places: Vec<egui::Rect> = shown.iter().map(|c| c.rect).collect();
+            for (index, a) in shown.iter().enumerate() {
+                for b in &shown[index + 1..] {
+                    let common = a.seen.intersect(b.seen);
+                    if common.width() > 2.0 && common.height() > 2.0 {
+                        overlaps.insert(format!("{:?} lies on {:?}", b.name, a.name));
+                    }
+                }
+            }
             for c in shown {
                 let is_text = c.role == Role::Label;
                 if is_text && !labels {
@@ -188,6 +197,7 @@ fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<Strin
     }
     let never = found.into_values().filter(|(_, seen)| !seen);
     problems.extend(never.map(|(what, _)| format!("out of reach: {what}")));
+    problems.extend(overlaps);
     problems
 }
 
@@ -238,6 +248,8 @@ fn check_places(wanted: impl Fn(Place) -> bool) {
             if place == Place::Own(Tab::Status) {
                 gui.start_device_op("Query status", super::jobs::DeviceOp::QueryStatus);
                 gui.poll_jobs();
+                // It lies over the page for a moment.
+                gui.toast = None;
             }
             if gui.tab == Tab::Settings {
                 // Everything that adds a line to the button bar.

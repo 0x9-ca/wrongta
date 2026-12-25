@@ -159,6 +159,9 @@ fn entry(tab: Tab, name: &'static str, page: impl Page + 'static) -> Entry {
     }
 }
 
+/// The page that finds out why a printer does not print or is missing.
+const HELP_PAGE: &str = "Printer does not print";
+
 /// Every page, in the order in which a tab shows them.
 pub(super) fn pages() -> Vec<Entry> {
     vec![
@@ -170,11 +173,7 @@ pub(super) fn pages() -> Vec<Entry> {
         entry(Tab::Print, "Paper and drawer", HardwarePage::default()),
         entry(Tab::Print, "Raw data", RawPage::default()),
         entry(Tab::Settings, "Copy a setup", CopySetup::default()),
-        entry(
-            Tab::Status,
-            "Printer does not print",
-            Troubleshoot::default(),
-        ),
+        entry(Tab::Status, HELP_PAGE, Troubleshoot::default()),
         entry(Tab::Status, "Support report", Report::default()),
         entry(Tab::Windows, "Waiting documents", Documents::default()),
     ]
@@ -342,6 +341,12 @@ impl RongtaGui {
     pub(super) fn open_own_page(&mut self, tab: Tab) {
         self.tab = tab;
         self.chosen_pages.remove(&tab);
+    }
+
+    /// Show the page that finds out why the printer does not print.
+    pub(super) fn open_help(&mut self) {
+        self.tab = Tab::Status;
+        self.chosen_pages.insert(Tab::Status, HELP_PAGE);
     }
 
     /// Tell the page whose print has ended how it went.

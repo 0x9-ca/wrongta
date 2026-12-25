@@ -144,8 +144,10 @@ fn settings_table_ui(
 /// One cell of the settings table, exactly `width` wide, its text on one
 /// line. Returns the cell's left x.
 fn table_cell(ui: &mut egui::Ui, width: f32, text: RichText) -> f32 {
+    // As high as the text, because the grid paints its stripes by the height
+    // that a cell asks for.
     ui.allocate_ui_with_layout(
-        egui::vec2(width, 0.0),
+        egui::vec2(width, ui.text_style_height(&egui::TextStyle::Body)),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_min_width(width);
@@ -203,14 +205,12 @@ impl RongtaGui {
         }
         ui.heading("Dashboard");
         let Some(printer) = self.app.selected_printer() else {
-            ui.label(if self.searching() {
-                "Looking for printers..."
-            } else if self.app.printers.is_empty() {
-                "Connect a Rongta USB printer and press Refresh."
-            } else {
-                "Select a printer in the list of printers."
-            });
+            ui.label(self.no_printer_text());
             self.not_allowed_ui(ui);
+            let missing = self.app.printers.is_empty() && !self.searching();
+            if missing && ui.button("Why is my printer not found?").clicked() {
+                self.open_help();
+            }
             return;
         };
         if is_compact(ui.ctx()) {
@@ -243,12 +243,17 @@ impl RongtaGui {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(ready, egui::Button::new("Test page"))
+                .on_hover_text("Prints a short page, to see whether the printer prints")
                 .clicked()
             {
                 self.start_device_op("Test page", DeviceOp::PrintTest(TestPage::default()));
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Initialize"))
+                .on_hover_text(
+                    "Sets the printer back to its own settings, for example after a print that \
+                     left it with large letters",
+                )
                 .clicked()
             {
                 self.start_device_op("Initialize", DeviceOp::Initialize);
@@ -267,6 +272,7 @@ impl RongtaGui {
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Query status"))
+                .on_hover_text("Asks the printer whether it is ready and has paper")
                 .clicked()
             {
                 self.start_device_op("Query status", DeviceOp::QueryStatus);
@@ -274,6 +280,7 @@ impl RongtaGui {
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Self test"))
+                .on_hover_text("The printer prints a page with the settings stored in it")
                 .clicked()
             {
                 self.start_device_op("Self test", DeviceOp::SelfTest);
@@ -429,6 +436,58 @@ mod tests {
             long_columns[0][2] - long_columns[0][1]
                 > short_columns[0][2] - short_columns[0][1] + 100.0
         );
+    }
+
+    /// A stripe lies behind the whole text of its row and behind no other.
+    #[test]
+    fn the_stripes_of_a_table_match_its_rows() {
+        let mut gui = demo_gui("stripes");
+        gui.tab = Tab::Dashboard;
+        let ctx = egui::Context::default();
+        draw_once(&mut gui, &ctx, sized(1180.0, 2400.0));
+        let mut output = ctx.run_ui(sized(1180.0, 2400.0), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        let colour = ctx.global_style().visuals.faint_bg_color;
+        let (mut stripes, mut texts) = (Vec::new(), Vec::new());
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == colour => stripes.push(rect.rect),
+                egui::Shape::Text(text) => texts.push(text.visual_bounding_rect()),
+                _ => {}
+            }
+        }
+        assert!(stripes.len() > 10);
+        for stripe in stripes {
+            let inside: Vec<_> = texts.iter().filter(|t| t.intersects(stripe)).collect();
+            assert!(!inside.is_empty());
+            for text in inside {
+                assert!(stripe.expand(0.5).contains_rect(*text), "{text:?} {stripe:?}");
+            }
+        }
+    }
+
+    /// Without a printer the page leads on to the one that finds out why.
+    #[test]
+    fn a_missing_printer_leads_to_the_help_page() {
+        let mut gui = demo_gui("no_printer");
+        let user = crate::pages::testing::User::new(1180.0, 760.0);
+        let question = "Why is my printer not found?";
+        let shown = |gui: &mut RongtaGui, press: bool| {
+            let mut page = |ui: &mut egui::Ui| {
+                gui.draw(ui);
+                Vec::new()
+            };
+            if press {
+                user.click(question, &mut page);
+            }
+            user.find(question, &mut page).is_some()
+        };
+        assert!(!shown(&mut gui, false));
+        gui.printers_read("Refresh", Vec::new());
+        assert!(shown(&mut gui, false));
+        shown(&mut gui, true);
+        assert_eq!(gui.tab, Tab::Status);
+        assert!(gui.listed_page().is_some());
     }
 
     #[test]

@@ -263,6 +263,17 @@ impl RongtaGui {
         }
     }
 
+    /// What to do on a page that needs a printer while none is selected.
+    pub(super) fn no_printer_text(&self) -> &'static str {
+        if self.searching() {
+            "Looking for printers..."
+        } else if self.app.printers.is_empty() {
+            "Connect a Rongta USB printer, switch it on and press Refresh."
+        } else {
+            "Select a printer in the list of printers."
+        }
+    }
+
     fn refresh_button(&mut self, ui: &mut egui::Ui) {
         let enumerating = self.jobs.is_running(&JobKey::Enumerate);
         if ui
