@@ -1020,10 +1020,10 @@ mod tests {
         assert_eq!(app.printers.len(), 4);
         app.select(0);
         assert!(app.query_status(&mut backend).unwrap().printer.online);
-        app.send_text(&mut backend, "local").unwrap();
+        app.write(&mut backend, b"local").unwrap();
         app.select(3);
         assert!(!app.query_status(&mut backend).unwrap().printer.online);
-        app.send_text(&mut backend, "remote").unwrap();
+        app.write(&mut backend, b"remote").unwrap();
         wait_for(&received, b"remote");
         let usb = &app.printers[0].port_name;
         assert_eq!(backend.local.sim().written(usb), b"local");

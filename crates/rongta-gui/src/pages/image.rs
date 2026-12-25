@@ -517,7 +517,7 @@ mod tests {
         // Wider than the paper, so that it is scaled as well.
         let path = desk.file("logo.png", (700, 90), |x, y| ((x * 7 + y * 13) % 256) as u8);
         assert!(desk.drop_files(&[&path]).is_empty());
-        let expected = logo::escpos_from_file(path.to_str().unwrap(), 80).unwrap();
+        let expected = logo::escpos(&logo::load(path.to_str().unwrap()).unwrap(), 80).unwrap();
         assert_eq!(desk.print(), expected);
         let text = desk.text();
         assert!(text.contains("700 x 90 pixels"), "{text}");

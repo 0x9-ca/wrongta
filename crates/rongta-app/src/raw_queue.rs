@@ -543,7 +543,7 @@ mod tests {
         let (mut app, mut backend) = app("Receipts");
         backend.send = |_, _, _| Err("The queue is gone.".into());
         let text = "Hello\n".repeat(10_000);
-        let err = app.send_text(&mut backend, &text).unwrap_err();
+        let err = app.write(&mut backend, text.as_bytes()).unwrap_err();
         assert_eq!(err, "write failed: The queue is gone.");
     }
 

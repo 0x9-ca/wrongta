@@ -1420,16 +1420,6 @@ impl App {
         result.map_err(StoredLogoError::Unconfirmed)
     }
 
-    pub fn send_hex(&mut self, backend: &mut dyn Backend, hex: &str) -> Result<(), String> {
-        let data = parse_hex(hex)?;
-        self.write(backend, &data)
-    }
-
-    /// Send UTF-8 text unchanged, without a line feed.
-    pub fn send_text(&mut self, backend: &mut dyn Backend, text: &str) -> Result<(), String> {
-        self.write(backend, text.as_bytes())
-    }
-
     pub fn print_test(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
         self.test_page.check()?;
         let data = self.test_page.encode();
@@ -4133,10 +4123,7 @@ mod tests {
     #[test]
     fn nothing_to_send_is_an_error() {
         let (mut app, mut backend) = app_with_one("empty-send");
-        for hex in ["", " , "] {
-            assert!(app.send_hex(&mut backend, hex).is_err());
-        }
-        assert!(app.send_text(&mut backend, "").is_err());
+        assert!(app.write(&mut backend, b"").is_err());
         assert_eq!(backend.opened, 0);
     }
 
@@ -4361,15 +4348,15 @@ mod tests {
     #[test]
     fn writes_never_hold_1f_77_as_a_command() {
         let (mut app, mut backend) = app_with_one("guard");
-        assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
+        assert!(app.write(&mut backend, &[0x1F, 0x77, 0x00]).is_err());
         assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
-        assert!(app.send_hex(&mut backend, "1B 40 1F 77 01").is_err());
-        assert!(app.send_hex(&mut backend, "1B 40 1B 40 1F 77").is_err());
-        let err = app.send_text(&mut backend, "Hello\n\x1F\x77").unwrap_err();
+        assert!(app.write(&mut backend, b"\x1B@\x1F\x77\x01").is_err());
+        assert!(app.write(&mut backend, b"\x1B@\x1B@\x1F\x77").is_err());
+        let err = app.write(&mut backend, b"Hello\n\x1F\x77").unwrap_err();
         assert!(err.contains("at byte 6"), "{err}");
         assert!(backend.written().is_empty());
         // The pair can be image data.
-        app.send_hex(&mut backend, "1B 40 1D 76 30 00 02 00 01 00 1F 77")
+        app.write(&mut backend, b"\x1B@\x1Dv0\0\x02\0\x01\0\x1F\x77")
             .unwrap();
     }
 

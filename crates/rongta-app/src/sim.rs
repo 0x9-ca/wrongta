@@ -488,10 +488,10 @@ mod tests {
     #[test]
     fn writes_are_recorded_per_printer_and_apart_from_queries() {
         let (mut app, mut backend) = app(SimState::Ok);
-        app.send_text(&mut backend, "one").unwrap();
+        app.write(&mut backend, b"one").unwrap();
         app.query_status(&mut backend).unwrap();
         app.select(1);
-        app.send_text(&mut backend, "two").unwrap();
+        app.write(&mut backend, b"two").unwrap();
         let sim = backend.sim();
         assert_eq!(sim.written(&app.printers[0].port_name), b"one");
         assert_eq!(sim.written(&app.printers[1].port_name), b"two");
@@ -507,14 +507,14 @@ mod tests {
         let sim = backend.sim().clone();
         let port = app.printers[0].port_name.clone();
         sim.fail_after(Some(5));
-        app.send_text(&mut backend, "abc").unwrap();
-        let err = app.send_text(&mut backend, "defg").unwrap_err();
+        app.write(&mut backend, b"abc").unwrap();
+        let err = app.write(&mut backend, b"defg").unwrap_err();
         assert!(err.contains("after 2 of 4 bytes"), "{err}");
         assert_eq!(sim.written(&port), b"abcde");
-        assert!(app.send_text(&mut backend, "h").is_err());
+        assert!(app.write(&mut backend, b"h").is_err());
         assert!(app.query_status(&mut backend).is_err());
         sim.fail_after(None);
-        app.send_text(&mut backend, "h").unwrap();
+        app.write(&mut backend, b"h").unwrap();
         assert_eq!(sim.written(&port), b"abcdeh");
     }
 
