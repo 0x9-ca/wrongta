@@ -50,7 +50,9 @@ impl InstallReport {
         self.errors.is_empty()
     }
 
-    /// Add an error if fewer queues are ready than `options` expects.
+    /// Add an error if fewer queues are ready than `options` expects. After
+    /// another error the printers are probably not the reason, so the advice to
+    /// check them is left out.
     pub fn check_expected_printers(&mut self, options: &InstallOptions) {
         let Some(expected) = options.expected_printers else {
             return;
@@ -58,9 +60,13 @@ impl InstallReport {
         // Two printers never share a port, so each has a queue of its own.
         let ready = self.queues.len();
         if ready < expected {
+            let advice = if self.errors.is_empty() {
+                " Check that every printer is connected and switched on, then run install again."
+            } else {
+                ""
+            };
             self.errors.push(format!(
-                "{ready} of {expected} expected printers have a queue. Check that every printer \
-                 is connected and switched on, then run install again."
+                "{ready} of {expected} expected printers have a queue.{advice}"
             ));
         }
     }
@@ -129,6 +135,16 @@ mod tests {
             summary.starts_with("queue: Bar\nerror: 1 of 2 expected"),
             "{summary}"
         );
+        assert!(summary.contains("switched on"), "{summary}");
+        // A run that stopped for another reason must not blame the printers.
+        let mut stopped = InstallReport {
+            errors: vec!["Another installation is running.".into()],
+            ..InstallReport::default()
+        };
+        stopped.check_expected_printers(&options);
+        assert_eq!(stopped.errors.len(), 2);
+        assert!(stopped.errors[1].starts_with("0 of 2 expected"));
+        assert!(!stopped.errors[1].contains("switched on"));
         // More printers than expected are fine.
         report.errors.clear();
         report.queues = vec!["Bar".into(), "Kitchen".into(), "Till".into()];
