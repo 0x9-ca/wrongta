@@ -37,24 +37,13 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Send { hex, text, yes } => {
             device::send_raw(cli, target, hex.as_deref(), text.as_deref(), *yes)
         }
-        Command::Monitor { action } => uninstall::monitor_command(action),
-        Command::Gui { demo } => gui::launch_gui(*demo),
-        Command::Install {
-            include_id,
-            ui_plugin,
-            check_only,
-        } => {
-            let options = install::driver_add_options(*ui_plugin);
-            if *check_only {
-                install::check_only_command(include_id, options)
-            } else {
-                install::install_command(include_id, options)
-            }
-        }
+        Command::Monitor { action } => uninstall::monitor(action),
+        Command::Gui { demo } => gui::launch(target, *demo),
+        Command::Install(args) => install::install(args),
         Command::UsbIds { action } => usb_ids::usb_ids(action.as_ref()),
-        Command::Identify { queue } => identify::identify_command(queue),
+        Command::Identify { choice, yes } => identify::identify(choice, *yes),
         Command::SerialFlag { action } => usb_ids::serial_flag(action),
-        Command::Uninstall { monitor } => uninstall::uninstall_command(*monitor),
+        Command::Uninstall { monitor, yes } => uninstall::uninstall(*monitor, *yes),
         Command::Queues => queue_settings::queues(),
         Command::QueueSettings(args) => queue_settings::queue_settings(args),
         Command::Settings(args) => settings::settings(cli, target, args),

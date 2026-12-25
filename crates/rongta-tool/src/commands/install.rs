@@ -1,138 +1,146 @@
 //! `install`: the driver, the program files and the print queues.
 
 use rongta_driver::driver_files::{DriverAddOptions, DEFAULT_DRIVER_ADD};
+use rongta_driver::report::InstallOptions;
 #[cfg(any(windows, test))]
-use rongta_driver::queues::QueueInfo;
+use rongta_driver::{queues::QueueInfo, report::InstallReport};
 #[cfg(any(windows, test))]
 use rongta_usb::UsbPrinter;
 
-#[cfg(windows)]
-use super::identify::identify_queue;
-#[cfg(windows)]
-use crate::{
-    ask::{confirm, interactive},
-    select,
-    target::usb_printers,
-};
+use crate::cli::InstallArgs;
+use crate::error::Outcome;
 #[cfg(any(windows, test))]
 use crate::output::warning;
 #[cfg(windows)]
-use crate::output::out;
-use crate::error::Outcome;
-#[cfg(windows)]
-use crate::error::require_admin;
+use crate::{
+    ask::{confirm, interactive},
+    commands::identify::offer_receipt,
+    error::require_admin,
+    json::object,
+    output::{self, detail, out},
+    select,
+    target::usb_printers,
+};
 
-/// The driver-add choice: [`DEFAULT_DRIVER_ADD`] with the hidden option
-/// applied.
-pub(crate) fn driver_add_options(ui_plugin: bool) -> DriverAddOptions {
-    DriverAddOptions {
-        include_ui_plugin: DEFAULT_DRIVER_ADD.include_ui_plugin || ui_plugin,
+impl InstallArgs {
+    /// What the installer is asked to do: [`DEFAULT_DRIVER_ADD`] with the
+    /// hidden option applied, and the options for unattended runs.
+    pub(crate) fn options(&self) -> InstallOptions {
+        InstallOptions {
+            driver: DriverAddOptions {
+                include_ui_plugin: DEFAULT_DRIVER_ADD.include_ui_plugin || self.ui_plugin,
+            },
+            non_interactive: self.non_interactive,
+            expected_printers: self.expect_printers,
+        }
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn install(args: &InstallArgs) -> Outcome {
+    let _ = args.options();
+    Err(if args.check_only {
+        "the install checks are only possible on Windows"
+    } else {
+        "installing the Windows printer driver is only possible on Windows"
+    }
+    .into())
+}
+
 #[cfg(windows)]
-pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Outcome {
-    use rongta_driver::serials::{check_serials, explain};
-    use rongta_driver::usbflags;
+pub(crate) fn install(args: &InstallArgs) -> Outcome {
+    if args.check_only {
+        return check_only(args);
+    }
     require_admin()?;
-    if !include_ids.is_empty() {
+    if !args.include_id.is_empty() {
         let mut ids = super::usb_ids::list_to_change(rongta_usb::read_opted_in_usb_ids())?;
-        for id in include_ids {
+        for id in &args.include_id {
             if !ids.contains(id) {
                 ids.push(*id);
             }
         }
         rongta_driver::usb_opt_in::set_opted_in_ids(&ids)?;
     }
+    let options = args.options();
+    let may_ask = options.may_ask(interactive());
     let mut printers = usb_printers()?;
+    for printer in rongta_usb::not_allowed_printers().unwrap_or_default() {
+        warning!("{}", printer.hint());
+    }
     // Skip every printer in a group whose port names collide when case is ignored.
     let colliding: Vec<String> = (0..printers.len())
         .filter(|&i| select::case_collision(&printers, i).is_some())
         .map(|i| printers[i].port_name.clone())
         .collect();
     printers.retain(|p| !colliding.contains(&p.port_name));
-    // Queues only for Rongta's own model and the IDs an administrator
-    // allowed (usb-ids). The serial flag stays limited to Rongta's own.
-    let opted_in = rongta_usb::opted_in_usb_ids();
-    for p in printers
-        .iter()
-        .filter(|p| !rongta_usb::usb_ids::is_handled(p.vid, p.pid, &opted_in))
-    {
-        out!(
-            "skipped {:04X}:{:04X} at {}: not Rongta's own model, allow it with \
-             wrongta-tool usb-ids add {:04X}:{:04X} if it is a known receipt printer",
-            p.vid, p.pid, p.instance, p.vid, p.pid
-        );
-    }
-    printers.retain(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &opted_in));
 
     // Printers Windows cannot tell apart by serial number: their queues
-    // follow the USB sockets. Explain, ask, and change the Windows flag
-    // only on yes.
-    let checks = check_serials(&printers);
+    // follow the USB sockets.
+    let checks = rongta_driver::serials::check_serials(&printers);
     for check in &checks {
-        out!("{}", explain(check).trim_end());
-        let Some(revision) = check.revision else {
-            out!("The USB revision of these printers is unknown or differs, so the flag is not offered.");
-            continue;
-        };
-        let set = usbflags::ignore_serial_is_set(check.vid, check.pid, revision)
-            .map_err(|e| format!("cannot read the USB flags: {e}"))?;
-        if set {
-            out!(
-                "IgnoreHWSerNum is already set for {:04X}:{:04X}. If Windows still shows the old \
-                 instances, unplug and replug the printers.",
-                check.vid, check.pid
-            );
-        } else if confirm(&format!(
-            "Queues for these printers will belong to USB sockets. Existing queues for this model \
-             may stay on a port without a printer. The next run of `install` will offer to move \
-             them to compatible printers without queues. Set IgnoreHWSerNum for USB ID \
-             {:04X}:{:04X} only? [y/N] ",
-            check.vid, check.pid
-        )) {
-            usbflags::set_ignore_serial(check.vid, check.pid, revision)
-                .map_err(|e| format!("cannot set IgnoreHWSerNum: {e}"))?;
-            out!(
-                "IgnoreHWSerNum set for {:04X}:{:04X}. Unplug and replug these printers (or \
-                 restart Windows), then run install again. Nothing else was installed.",
-                check.vid, check.pid
-            );
-            return Ok(());
-        } else {
-            out!("Left unchanged. The queues will follow the USB sockets.");
-        }
+        offer_serial_flag(check, may_ask)?;
     }
-
-    if interactive() && !printers.is_empty() {
+    if may_ask && !printers.is_empty() {
         if let Err(e) = offer_local_queue_moves(&printers) {
             warning!("Windows could not determine which queues to offer ({e}).");
         }
     }
 
-    let report = rongta_driver::install::install_all_with(&printers, options);
-    out!("{}", report.summary().trim_end());
+    let report = rongta_driver::install::install_all_with_options(&printers, &options);
+    print_report(&report);
+    if printers.is_empty() && colliding.is_empty() && report.ok() {
+        warning!(
+            "No supported printer is connected, so no print queue was created. Connect the printer, \
+             switch it on, then run install again."
+        );
+    }
     // With socket-bound queues, let the user check which printer each
     // queue reaches. Every print is asked for first.
-    if !checks.is_empty() {
-        let queues = rongta_app::spooler::local_queues().unwrap_or_else(|e| {
-            warning!("Windows could not list the queues for identification ({e}).");
-            Vec::new()
-        });
-        for printer in printers.iter().filter(|p| {
-            checks
-                .iter()
-                .any(|c| c.vid == p.vid && c.pid == p.pid)
-        }) {
-            let Some(usb_port) = printer.usb_port.as_deref() else {
-                continue;
-            };
-            for (queue, ports, _) in &queues {
-                if ports.split(',').any(|p| p.trim().eq_ignore_ascii_case(usb_port)) {
-                    identify_queue(queue, usb_port, printer)?;
-                }
-            }
-        }
+    if may_ask && !checks.is_empty() {
+        offer_receipts(&printers, &checks);
+    }
+    if let Some(notice) = rongta_app::elevate::run_account().ok().and_then(|a| a.notice()) {
+        warning!("{notice}");
+    }
+    verdict(&report, &printers, &colliding)
+}
+
+/// Print the result: what is installed on stdout, everything that needs
+/// attention on stderr.
+#[cfg(windows)]
+fn print_report(report: &InstallReport) {
+    for driver in &report.drivers {
+        out!("driver: {driver}");
+    }
+    for driver in &report.kept_drivers {
+        out!("Driver {driver} was already installed and was kept.");
+    }
+    for queue in &report.queues {
+        out!("queue: {queue}");
+    }
+    for warning in &report.warnings {
+        warning!("{warning}");
+    }
+    for error in &report.errors {
+        detail!("error: {error}");
+    }
+    output::document(object! {
+        "drivers" => report.drivers.clone(),
+        "kept_drivers" => report.kept_drivers.clone(),
+        "queues" => report.queues.clone(),
+        "kept_queues" => report.kept_queues.clone(),
+        "driver_refused" => report.driver_refused,
+        "errors" => report.errors.clone(),
+    });
+}
+
+/// The error of a run that did not install what it should have. Without a
+/// printer the run has only added the drivers in advance, which is fine.
+#[cfg(any(windows, test))]
+fn verdict(report: &InstallReport, printers: &[UsbPrinter], colliding: &[String]) -> Outcome {
+    if !report.ok() {
+        return Err("installation finished with errors".into());
     }
     if !colliding.is_empty() {
         return Err(format!(
@@ -141,25 +149,104 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
         )
         .into());
     }
-    if report.ok() {
-        Ok(())
-    } else {
-        Err("installation finished with errors".into())
+    let supported = printers
+        .iter()
+        .filter(|p| rongta_driver::models::unsupported_model(p).is_none())
+        .count();
+    if supported > 0 && report.queues.is_empty() {
+        return Err(format!(
+            "no print queue was created, although {supported} supported printer(s) are connected"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Explain printers without a serial number of their own, and offer to tell
+/// Windows. The flag is only changed on a yes.
+#[cfg(windows)]
+fn offer_serial_flag(check: &rongta_driver::serials::SerialCheck, may_ask: bool) -> Outcome {
+    use rongta_driver::serials::{explain_with_flag, SerialFlag};
+    use rongta_driver::usbflags;
+
+    let set = match check.revision {
+        Some(revision) => usbflags::ignore_serial_is_set(check.vid, check.pid, revision)
+            .map_err(|e| format!("cannot read the USB flags: {e}"))?,
+        None => false,
+    };
+    if set {
+        out!("{}", explain_with_flag(check, SerialFlag::Set).trim_end());
+        out!("If Windows still shows the old instances, unplug and replug the printers.");
+        return Ok(());
+    }
+    out!("{}", explain_with_flag(check, SerialFlag::NotSet).trim_end());
+    if !check.flag_would_help {
+        return Ok(());
+    }
+    let Some(revision) = check.revision else {
+        out!("The USB revision of these printers is unknown or differs, so the flag is not offered.");
+        return Ok(());
+    };
+    let question = format!(
+        "Queues for these printers will belong to USB sockets. Existing queues for this model may \
+         stay on a port without a printer. The next run of `install` will offer to move them to \
+         compatible printers without queues. Set IgnoreHWSerNum for USB ID {:04X}:{:04X} only? \
+         [y/N] ",
+        check.vid, check.pid
+    );
+    if !may_ask || !confirm(&question) {
+        out!("Left unchanged. The queues will follow the USB sockets.");
+        return Ok(());
+    }
+    usbflags::set_ignore_serial(check.vid, check.pid, revision)
+        .map_err(|e| format!("cannot set IgnoreHWSerNum: {e}"))?;
+    out!("IgnoreHWSerNum set for {:04X}:{:04X}.", check.vid, check.pid);
+    // Nothing is installed yet, so this must not look like a finished run.
+    Err("the installation is not finished: unplug and replug these printers (or restart Windows), \
+         then run install again"
+        .into())
+}
+
+/// Offer a receipt for the queue of every printer that `checks` is about.
+#[cfg(windows)]
+fn offer_receipts(printers: &[UsbPrinter], checks: &[rongta_driver::serials::SerialCheck]) {
+    let queues = crate::queues::rongta_queues().unwrap_or_else(|e| {
+        warning!("Windows could not list the queues for identification ({e}).");
+        Vec::new()
+    });
+    for printer in printers
+        .iter()
+        .filter(|p| checks.iter().any(|c| c.vid == p.vid && c.pid == p.pid))
+    {
+        let Some(port) = printer.usb_port.as_deref() else {
+            continue;
+        };
+        for queue in queues.iter().filter(|q| q.uses_port(port)) {
+            // The installation itself worked, whatever happens here.
+            if let Err(e) = offer_receipt(&queue.name, port, printer) {
+                warning!("the receipt for queue {:?} was not printed: {e}", queue.name);
+            }
+        }
     }
 }
 
 /// `install --check-only`: the installer's checks, read-only.
 #[cfg(windows)]
-pub(crate) fn check_only_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Outcome {
-    if !include_ids.is_empty() {
+fn check_only(args: &InstallArgs) -> Outcome {
+    if !args.include_id.is_empty() {
         out!(
             "CHECK include-id: SKIPPED --check-only stores no USB IDs; the allowed IDs come from \
              usb-ids"
         );
     }
     let printers = usb_printers()?;
-    let (report, passed) = rongta_driver::install::check_only(&printers, options);
+    let (report, passed) =
+        rongta_driver::install::check_only(&printers, args.options().driver);
     out!("{}", report.trim_end());
+    output::document(object! {
+        "passed" => passed,
+        "checks" => report.trim_end().lines().map(String::from).collect::<Vec<_>>(),
+    });
     if passed {
         Ok(())
     } else {
@@ -167,18 +254,8 @@ pub(crate) fn check_only_command(include_ids: &[(u16, u16)], options: DriverAddO
     }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn check_only_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Outcome {
-    Err("the install checks are only possible on Windows".into())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn install_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Outcome {
-    Err("installing the Windows printer driver is only possible on Windows".into())
-}
-
 #[cfg(windows)]
-pub(crate) fn offer_local_queue_moves(printers: &[UsbPrinter]) -> Result<(), String> {
+fn offer_local_queue_moves(printers: &[UsbPrinter]) -> Result<(), String> {
     use rongta_driver::install::{
         list_local_queues_with_drivers, list_unmatched_usb_queues, spooler_lists_usb_port,
     };
@@ -198,7 +275,7 @@ pub(crate) fn offer_local_queue_moves(printers: &[UsbPrinter]) -> Result<(), Str
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn offer_queue_moves(
+fn offer_queue_moves(
     printers: &[UsbPrinter],
     unmatched: &[QueueInfo],
     queues: &mut [(QueueInfo, String)],
@@ -262,7 +339,7 @@ pub(crate) fn offer_queue_moves(
 }
 
 #[cfg(windows)]
-pub(crate) fn move_confirmed_queue(name: &str, expected: &str, printer: &UsbPrinter) -> Result<(), String> {
+fn move_confirmed_queue(name: &str, expected: &str, printer: &UsbPrinter) -> Result<(), String> {
     use rongta_driver::install::{
         list_local_queues_with_drivers, list_unmatched_usb_queues, move_queue_to_usb_port,
     };
@@ -392,12 +469,16 @@ mod tests {
     #[test]
     fn hidden_driver_add_options() {
         let options = |args: &[&str]| match parse(args).unwrap().command {
-            Command::Install { ui_plugin, .. } => driver_add_options(ui_plugin),
+            Command::Install(args) => args.options(),
             _ => panic!("not install"),
         };
-        assert_eq!(options(&["install"]), DEFAULT_DRIVER_ADD);
+        assert_eq!(options(&["install"]), InstallOptions::default());
+        assert_eq!(options(&["install"]).driver, DEFAULT_DRIVER_ADD);
+        let unattended = options(&["install", "--non-interactive", "--expect-printers", "2"]);
+        assert!(!unattended.may_ask(true));
+        assert_eq!(unattended.expected_printers, Some(2));
         assert_eq!(
-            options(&["install", "--ui-plugin"]),
+            options(&["install", "--ui-plugin"]).driver,
             DriverAddOptions {
                 include_ui_plugin: true,
             }
@@ -411,8 +492,31 @@ mod tests {
         assert!(!help.contains("ui-plugin"), "{help}");
         assert!(!help.contains("check-only"), "{help}");
         match parse(&["install", "--check-only"]).unwrap().command {
-            Command::Install { check_only, ui_plugin, .. } => assert!(check_only && !ui_plugin),
+            Command::Install(args) => assert!(args.check_only && !args.ui_plugin),
             _ => panic!("not install"),
         }
+    }
+
+    #[test]
+    fn a_run_that_installed_less_than_it_should_fails() {
+        let printer = |model: &str| {
+            let id = rongta_usb::Ieee1284Id::parse(&format!("MFG:Rongta;MDL:{model};"));
+            UsbPrinter::new(String::new(), "instance".into(), 0x0fe6, 0x811e, Some(&id))
+        };
+        let receipt = [printer("RP332")];
+        let report = |queues: &[&str], errors: &[&str]| InstallReport {
+            queues: queues.iter().map(|q| q.to_string()).collect(),
+            errors: errors.iter().map(|e| e.to_string()).collect(),
+            ..InstallReport::default()
+        };
+        assert_eq!(verdict(&report(&["Till"], &[]), &receipt, &[]), Ok(()));
+        // Drivers in advance, or a printer that no driver fits.
+        assert_eq!(verdict(&report(&[], &[]), &[], &[]), Ok(()));
+        let impact = rongta_driver::MODELS.iter().find(|m| m.impact).unwrap();
+        assert_eq!(verdict(&report(&[], &[]), &[printer(impact.name)], &[]), Ok(()));
+
+        assert!(verdict(&report(&[], &[]), &receipt, &[]).is_err());
+        assert!(verdict(&report(&["Till"], &["failed"]), &receipt, &[]).is_err());
+        assert!(verdict(&report(&["Till"], &[]), &receipt, &["Port".into()]).is_err());
     }
 }

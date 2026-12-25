@@ -53,18 +53,10 @@ fn is_yes(line: &str) -> bool {
     line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes")
 }
 
-/// Ask for a step that can be left out. Without a terminal the answer is no,
-/// and the output shows the question.
+/// Ask for a step that can be left out. Without a terminal the answer is no.
 #[cfg(windows)]
 pub(crate) fn confirm(question: &str) -> bool {
-    match ask(question) {
-        Answer::Yes => true,
-        Answer::No => false,
-        Answer::NoTerminal => {
-            output::print_note(format!("{question}no (no terminal to ask on)"));
-            false
-        }
-    }
+    ask(question) == Answer::Yes
 }
 
 /// Get the consent for a step that must not happen by accident: `yes` (the

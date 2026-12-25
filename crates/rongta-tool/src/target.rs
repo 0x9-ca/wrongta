@@ -51,6 +51,11 @@ impl Accepts {
         simulate: true,
         ..Accepts::NONE
     };
+    /// Needs a printer on USB.
+    pub(crate) const USB: Accepts = Accepts {
+        usb: true,
+        ..Accepts::NONE
+    };
     /// Works on the record or the saved settings of a printer.
     pub(crate) const PRINTER: Accepts = Accepts {
         usb: true,

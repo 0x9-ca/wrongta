@@ -183,7 +183,8 @@ pub(crate) enum Command {
     /// Launch the graphical version of the tool.
     ///
     /// This is wrongta-gui next to this program, else in
-    /// %ProgramFiles%\Wrongta. The command ends once it has started.
+    /// %ProgramFiles%\Wrongta. The command ends once it has started. With
+    /// --port or --id it starts with that printer selected.
     Gui {
         /// Use simulated printers (no hardware needed). Saved settings and
         /// the Windows page still act on the real system.
@@ -198,28 +199,20 @@ pub(crate) enum Command {
     /// monitor is installed.
     ///
     /// This asks only before it sets IgnoreHWSerNum, moves an existing queue
-    /// or prints a receipt. Everything else is done without a question.
-    Install {
-        /// Also handle printers with this USB ID (VID:PID, for example
-        /// 0FE6:8800; repeatable). Only Rongta's own ID 0FE6:811E is handled
-        /// without this. The ID must be one of the driver's known receipt
-        /// printer IDs and stays allowed for later runs (see usb-ids).
-        #[arg(long = "include-id", value_name = "VID:PID", value_parser = parse_include_id)]
-        include_id: Vec<(u16, u16)>,
-        /// Also register the OEM UI plug-in (wrongta_ui.dll) with the driver
-        /// (diagnostics; hidden; off by default).
-        #[arg(long = "ui-plugin", hide = true)]
-        ui_plugin: bool,
-        /// Run every check the install makes before it changes anything and
-        /// print one CHECK line per verdict; change nothing (hidden).
-        #[arg(long = "check-only", hide = true)]
-        check_only: bool,
-    },
+    /// or prints a receipt. Everything else is done without a question. With
+    /// no printer connected it adds the drivers and says so.
+    ///
+    /// The exit status is 0 only when every connected and supported printer
+    /// could be set up.
+    Install(InstallArgs),
     /// Print a "which printer is this?" receipt through a queue, after
     /// asking (Windows).
     Identify {
-        /// Name of the print queue.
-        queue: String,
+        #[command(flatten)]
+        choice: QueueChoice,
+        /// Print without asking first.
+        #[arg(long)]
+        yes: bool,
     },
     /// Show or remove Windows' IgnoreHWSerNum flag for the RP332 models
     /// (Windows, remove needs administrator rights).
@@ -237,12 +230,18 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: Option<UsbIdsAction>,
     },
-    /// Remove the print queues that use a Rongta driver (Windows, run
-    /// elevated; no confirmation). Drivers, program files and settings stay.
+    /// Remove all print queues that use a Rongta driver, after asking
+    /// (Windows, run as administrator).
+    ///
+    /// It always removes the queues of every Rongta printer of this PC.
+    /// Drivers, program files and saved settings stay.
     Uninstall {
         /// Also remove the port monitor registration and System32\rongta_mon.dll.
         #[arg(long)]
         monitor: bool,
+        /// Remove them without asking first.
+        #[arg(long)]
+        yes: bool,
     },
     /// List the installed Rongta print queues (Windows).
     Queues,
@@ -267,11 +266,46 @@ pub(crate) enum Command {
     /// Run commands that save settings of the same printer one after the
     /// other, not at the same moment.
     Settings(SettingsArgs),
-    /// Inspect the generated Windows driver data.
+    /// Show the installed Rongta Receipt drivers, and the driver data this
+    /// version generates.
+    #[command(alias = "drivers")]
     Driver {
         #[command(subcommand)]
         action: DriverAction,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct InstallArgs {
+    /// Also handle printers with this USB ID (VID:PID, for example
+    /// 0FE6:8800; repeatable). Only Rongta's own ID 0FE6:811E is handled
+    /// without this. The ID must be one of the driver's known receipt
+    /// printer IDs and stays allowed for later runs (see usb-ids).
+    #[arg(long = "include-id", value_name = "VID:PID", value_parser = parse_include_id)]
+    pub(crate) include_id: Vec<(u16, u16)>,
+    /// Never ask, also in a terminal. Every question counts as answered with
+    /// no.
+    #[arg(long)]
+    pub(crate) non_interactive: bool,
+    /// Fail when fewer than this many printers have a queue at the end. What
+    /// could be installed stays, so the command can be run again later.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub(crate) expect_printers: Option<usize>,
+    /// Also register the OEM UI plug-in (wrongta_ui.dll) with the driver
+    /// (diagnostics; hidden; off by default).
+    #[arg(long = "ui-plugin", hide = true)]
+    pub(crate) ui_plugin: bool,
+    /// Run every check the install makes before it changes anything and
+    /// print one CHECK line per verdict; change nothing (hidden).
+    #[arg(long = "check-only", hide = true)]
+    pub(crate) check_only: bool,
+}
+
+fn parse_count(text: &str) -> Result<usize, String> {
+    match text.parse() {
+        Ok(count @ 1..=99) => Ok(count),
+        _ => Err("expected a number from 1 to 99".into()),
+    }
 }
 
 #[derive(Args)]
@@ -329,14 +363,14 @@ impl Command {
         match self {
             Command::List | Command::Ports { .. } => Accepts::LIST,
             Command::Info | Command::Id => Accepts::PRINTER,
+            Command::Gui { .. } => Accepts::USB,
             Command::Settings(args) => args.action.accepts(),
             Command::Status => Accepts::ANSWERS,
             Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
                 Accepts::DATA
             }
             Command::Monitor { .. }
-            | Command::Gui { .. }
-            | Command::Install { .. }
+            | Command::Install(_)
             | Command::Identify { .. }
             | Command::SerialFlag { .. }
             | Command::UsbIds { .. }
@@ -350,6 +384,9 @@ impl Command {
 
 #[derive(Subcommand)]
 pub(crate) enum DriverAction {
+    /// List the installed Rongta Receipt drivers, how each compares with this
+    /// version, and the queues that use it (Windows; read-only).
+    List,
     /// Print or write the generated GPD for a paper width and resolution.
     Gpd {
         /// Paper width in mm (58, 76 or 80; see `driver models`).
@@ -610,7 +647,7 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Install { include_id, .. } => {
+            Command::Install(InstallArgs { include_id, .. }) => {
                 assert_eq!(include_id, vec![(0x04B8, 0x0202), (0x0A5F, 0x00DC)]);
             }
             _ => panic!("not install"),

@@ -96,6 +96,17 @@ pub(crate) fn require_admin() -> Outcome {
     Ok(())
 }
 
+/// Windows refuses some changes without administrator rights, but not for a
+/// user who may manage the printer. So they are tried first, and `failure`
+/// gets a hint when the program runs without these rights.
+pub(crate) fn admin_hint(failure: Failure) -> Failure {
+    if rongta_app::diagnose::elevated() == Some(false) {
+        failure.with_hint("This may need administrator rights: run it in a terminal opened with \"Run as administrator\".")
+    } else {
+        failure
+    }
+}
+
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self::new(Kind::Other, message)

@@ -4,7 +4,7 @@ use rongta_app::printer_props::{self, PrinterProps};
 use rongta_app::queue::{self, QueueSettings, Scope};
 
 use crate::cli::QueueSettingsArgs;
-use crate::error::Outcome;
+use crate::error::{admin_hint, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, detail, out, warning};
 use crate::queues::rongta_queues;
@@ -53,6 +53,8 @@ pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
     output::document(object! { "all_users" => args.all_users, "queues" => list });
     if failed.is_empty() {
         Ok(())
+    } else if args.all_users && !args.set.is_empty() {
+        Err(admin_hint(failed.join("\n").into()))
     } else {
         Err(failed.join("\n").into())
     }
