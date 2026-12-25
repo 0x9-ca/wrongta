@@ -307,12 +307,15 @@ fn every_button_of_a_dialog_can_be_reached() {
         Confirm::ReplaceExport(path),
         Confirm::RemoveQueues,
         Confirm::Close,
+        Confirm::Closing,
     ] {
         let name = format!("{confirm:?}");
         let name = name.split('(').next().unwrap().to_string();
         check(&name, true, |gui| {
             gui.tab = Tab::Status;
             gui.app.dirty = true;
+            // Closing waits for it.
+            gui.start_device_op("Print receipt 3 of 500", super::jobs::DeviceOp::Initialize);
             gui.confirm = Some(confirm.clone());
         });
     }

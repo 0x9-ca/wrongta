@@ -104,7 +104,6 @@ impl RongtaGui {
 
         let ctx = root.ctx().clone();
         self.refuse_unused_drop(&ctx);
-        self.run_hidden_pages(&ctx);
         self.confirm_dialog(&ctx);
         self.toast_area(&ctx);
     }

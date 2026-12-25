@@ -855,12 +855,14 @@ impl ReceiptPage {
                 }
             },
         );
-        actions.extend(self.continue_run(env));
+        if self.run.as_ref().is_some_and(|run| !run.waiting) {
+            ui.ctx().request_repaint();
+        }
         actions
     }
 
-    /// The next receipt of a run. The window calls this in every frame in
-    /// which it does not show the page, so that a run goes on there.
+    /// The next receipt of a run. The window calls this before every frame,
+    /// so that a run goes on when it shows something else or is minimised.
     pub(crate) fn continue_run(&mut self, env: &PageEnv<'_>) -> Option<PageAction> {
         let run = self.run.as_mut()?;
         if run.waiting {
@@ -919,21 +921,19 @@ impl ReceiptPage {
         }
     }
 
-    /// What would be lost if the program were closed now, as a sentence for
-    /// its question.
-    pub(crate) fn unfinished(&self) -> Option<String> {
-        if let Some(run) = &self.run {
+    /// What would be lost if the program were closed now, one sentence each.
+    pub(crate) fn unfinished(&self) -> Vec<String> {
+        let run = self.run.as_ref().map(|run| {
             let (done, total) = (run.done, run.receipts.len());
-            return Some(format!(
-                "Only {done} of {total} receipts were sent to the printer."
-            ));
-        }
-        self.is_changed().then(|| {
+            format!("Only {done} of {total} receipts were sent to the printer.")
+        });
+        let design = self.is_changed().then(|| {
             format!(
                 "The changes of the receipt design \"{}\" are not saved.",
                 self.name
             )
-        })
+        });
+        run.into_iter().chain(design).collect()
     }
 
     /// End a run early. The choices then stand on the next receipt, so that
@@ -1101,7 +1101,9 @@ impl ReceiptPage {
             return;
         };
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
-        let problem = if self.is_busy() {
+        let problem = if self.question.is_some() {
+            "The file was not opened. Answer the question first."
+        } else if self.is_busy() {
             "The file was not opened, because receipts are being printed."
         } else if extension == "txt" || extension == "csv" {
             self.read(ui.ctx(), env, &path, extension == "csv");
@@ -1858,7 +1860,11 @@ mod tests {
                 ..self.fixture.env()
             };
             let page = &mut self.page;
-            act(&self.user, &mut |ui| page.show(ui, &env))
+            act(&self.user, &mut |ui| {
+                let mut actions = page.show(ui, &env);
+                actions.extend(page.continue_run(&env));
+                actions
+            })
         }
 
         fn click(&mut self, name: &str) -> Vec<PageAction> {
@@ -2083,12 +2089,12 @@ mod tests {
             std::fs::read_to_string(folder.join("My slip.txt")).unwrap(),
             "one"
         );
-        assert_eq!(desk.page.unfinished(), None);
+        assert!(desk.page.unfinished().is_empty());
 
         // Another text under the same name is a question, and Cancel keeps
         // the file.
         desk.fill("Text of the design", "two");
-        assert!(desk.page.unfinished().unwrap().contains("My slip"));
+        assert!(desk.page.unfinished()[0].contains("My slip"));
         assert!(desk.click("Save design").is_empty());
         desk.click("Cancel");
         assert_eq!(
@@ -2358,7 +2364,11 @@ mod tests {
         let actions = desk.click("Print 4 receipts");
         assert!(text(sent(&actions).1).contains("A-099"));
         desk.page.sent(true);
-        assert!(desk.page.unfinished().unwrap().contains("Only 1 of 4"));
+        assert!(desk.page.unfinished()[0].contains("Only 1 of 4"));
+        // The changes of the design are not forgotten over the receipts.
+        desk.page.text.push_str("\nThank you");
+        assert_eq!(desk.page.unfinished().len(), 2);
+        desk.page.text = desk.page.original.as_ref().unwrap().text.clone();
         // The second one fails: it is the next one to print.
         let actions = desk.with(|user, page| user.frame(egui::RawInput::default(), page).0);
         assert!(text(sent(&actions).1).contains("A-100"));

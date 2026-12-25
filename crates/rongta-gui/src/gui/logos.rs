@@ -801,13 +801,22 @@ mod tests {
     #[test]
     fn closing_waits_for_logo_writes_on_any_printer() {
         let (mut gui, port, _) = logo_gui("close_logos");
-        let key = JobKey::device(&gui.app.printers[0]);
-        gui.select_printer(1);
-        gui.tab = Tab::Dashboard;
+        let list = gui.logo_drafts[&port].list.clone();
         let ctx = egui::Context::default();
-        for action in [Some(LogoAction::Upload), Some(LogoAction::Clear), None] {
-            gui.logo_drafts.get_mut(&port).unwrap().writing = action.map(|a| (key.clone(), a));
-            gui.toast = None;
+        for op in [
+            Some(DeviceOp::UploadLogos(list)),
+            Some(DeviceOp::ClearLogos),
+            None,
+        ] {
+            gui.select_printer(0);
+            let running = op.is_some();
+            if let Some(op) = op {
+                gui.start_device_op("Upload logos", op);
+                // Hold the result back, as if the thread had not finished.
+                while gui.jobs.rx.try_recv().is_ok() {}
+            }
+            gui.select_printer(1);
+            gui.tab = Tab::Dashboard;
             let mut input = sized(900., 560.);
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             viewport.minimized = Some(true);
@@ -823,13 +832,13 @@ mod tests {
             assert!(cancelled);
             // Without a running write only the list that was not uploaded is
             // left to ask about.
-            assert_eq!(
-                gui.confirm.take(),
-                action.is_none().then_some(Confirm::Close)
-            );
-            assert_eq!(gui.toast.as_ref().map(|t| t.message.as_str()), action.map(|_|
-                "Wrongta is still sending logos to the printer. Close the window when the operation has finished."
-            ));
+            let expected = if running {
+                Confirm::Closing
+            } else {
+                Confirm::Close
+            };
+            assert_eq!(gui.confirm.take(), Some(expected));
+            gui.jobs.finished(&JobKey::device(&gui.app.printers[0]));
         }
         std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }

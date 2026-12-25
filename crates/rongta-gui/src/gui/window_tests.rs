@@ -39,8 +39,9 @@ impl Window {
         act: impl FnOnce(&User, &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>) -> T,
     ) -> T {
         let gui = &mut self.gui;
+        let mut frame = eframe::Frame::_new_kittest();
         act(&self.user, &mut |ui| {
-            gui.poll_jobs();
+            eframe::App::logic(gui, ui.ctx(), &mut frame);
             gui.draw(ui);
             Vec::new()
         })
@@ -75,6 +76,29 @@ impl Window {
         self.look();
         self.act(|user, window| user.fill(name, text, window));
         self.look();
+    }
+
+    /// Press the X of the window. Returns whether the window closes.
+    fn close(&mut self) -> bool {
+        let mut input = super::testing::sized(1180.0, 2400.0);
+        let root = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        root.events.push(egui::ViewportEvent::Close);
+        !self
+            .commands(input)
+            .contains(&egui::ViewportCommand::CancelClose)
+    }
+
+    /// Draw a frame and return what it asks the window system for.
+    fn commands(&mut self, input: egui::RawInput) -> Vec<egui::ViewportCommand> {
+        let gui = &mut self.gui;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = self.user.ctx.run_ui(input, |ui| {
+            eframe::App::logic(gui, ui.ctx(), &mut frame);
+            gui.draw(ui);
+        });
+        output.textures_delta.clear();
+        let viewports = output.viewport_output.into_values();
+        viewports.flat_map(|viewport| viewport.commands).collect()
     }
 
     fn drop_files(&mut self, files: &[&Path]) {
@@ -280,6 +304,80 @@ fn receipts_go_on_while_another_page_is_shown() {
     assert!(window.gui.unsaved_work().is_empty());
     window.open("Print", "Receipts");
     assert!(window.shows("All 40 receipts were sent to the printer."));
+}
+
+/// One receipt follows the other, so the window would never find a moment in
+/// which nothing prints.
+#[test]
+fn a_run_waits_while_the_window_asks_whether_to_close() {
+    let mut window = Window::new("window_close_run");
+    window.open("Print", "Receipts");
+    window.fill("Copies", "40");
+    window.click("Print 40 receipts");
+    window.printed();
+    window.act(|user, page| user.click("Print now", page));
+    // Keep the end of the print that runs back, as if the printer were slow.
+    let running = window.gui.jobs.rx.try_recv().unwrap();
+    assert!(!window.close());
+    assert!(window.shows("is still running. The window closes when it has finished."));
+    assert_eq!(
+        window.gui.jobs.blocks_closing(),
+        Some(running.label.as_str())
+    );
+    let before = window.printed().len();
+    // It ends, and no other one starts.
+    window.gui.jobs.finished(&running.key);
+    window.gui.page_print_ended(&running.key, true);
+    let commands = window.commands(super::testing::sized(1180.0, 2400.0));
+    assert!(commands.contains(&egui::ViewportCommand::Close));
+    assert!(!window.close(), "the other receipts are asked about");
+    assert!(window.shows(&format!("Only {before} of 40 receipts were sent")));
+    assert!(window.printed().is_empty());
+    // The run goes on when the window stays open.
+    window.act(|user, page| user.click("Cancel", page));
+    for _ in 0..20 {
+        window.look();
+    }
+    assert_eq!(window.printed().len(), 40 - before);
+    assert!(window.close());
+}
+
+/// The other tests run every job at once. Here the prints overlap with the
+/// frames of the window, as they do in the program.
+#[test]
+fn a_run_on_other_threads_prints_every_receipt_once() {
+    let mut window = Window::new("window_threads");
+    window.gui.jobs = super::jobs::Jobs::new(None, false);
+    window.open("Print", "Receipts");
+    window.fill("Copies", "30");
+    window.printed();
+    window.click("Print 30 receipts");
+    window.act(|user, page| user.click("Print now", page));
+    window.gui.tab = Tab::Dashboard;
+    let start = std::time::Instant::now();
+    while !window.gui.unsaved_work().is_empty() {
+        window.commands(super::testing::sized(1180.0, 2400.0));
+        assert!(start.elapsed().as_secs() < 60, "the run stands still");
+    }
+    assert_eq!(window.printed().len(), 30);
+    assert!(window.gui.app.last_error.is_none());
+}
+
+#[test]
+fn an_error_keeps_the_window_open() {
+    let mut window = Window::new("window_close_error");
+    window
+        .gui
+        .start_device_op("Print picture", super::jobs::DeviceOp::Initialize);
+    let running = window.gui.jobs.rx.try_recv().unwrap();
+    assert!(!window.close());
+    window.gui.report_error("Print picture failed: no answer");
+    window.gui.jobs.finished(&running.key);
+    assert!(window
+        .commands(super::testing::sized(1180.0, 2400.0))
+        .is_empty());
+    assert!(window.shows("Print picture failed:"));
+    assert!(window.close());
 }
 
 #[test]

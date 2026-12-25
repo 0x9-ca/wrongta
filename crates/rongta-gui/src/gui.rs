@@ -51,7 +51,7 @@ use std::time::Instant;
 use eframe::egui;
 
 use rongta_app::sim::Sim;
-use rongta_app::{default_settings_dir, App, LogEntry, Profile};
+use rongta_app::{default_settings_dir, App, Profile};
 use rongta_driver::queues::QueueInfo;
 use rongta_settings::Section;
 use rongta_usb::NotAllowedPrinter;
@@ -380,29 +380,24 @@ impl eframe::App for RongtaGui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs();
         if !ctx.input(|input| input.viewport().close_requested()) {
+            // A series of receipts waits while the window is about to close.
+            // Otherwise one of them would always be printing.
+            if !matches!(self.confirm, Some(Confirm::Closing | Confirm::Close)) {
+                self.run_pages(ctx);
+            }
             return;
         }
         // Ending the process now could leave the Print Spooler stopped or a
         // printer waiting for the rest of an image.
-        let running = if self.logo_drafts.values().any(|draft| draft.writing.is_some()) {
-            Some("Wrongta is still sending logos to the printer. Close the window when the operation has finished.".to_string())
-        } else {
-            self.jobs
-                .blocks_closing()
-                .map(|label| format!("{label} is still running. Close the window when it has finished."))
-        };
-        if let Some(message) = running {
-            self.close_confirmed = false;
-            self.app.log.push(LogEntry::info(message.clone()));
-            self.toast(message, false);
-        } else if self.close_confirmed || self.unsaved_work().is_empty() {
+        let busy = self.jobs.blocks_closing().is_some();
+        if !busy && (self.close_confirmed || self.unsaved_work().is_empty()) {
             return;
-        } else {
-            self.confirm = Some(Confirm::Close);
         }
+        self.close_confirmed = false;
+        self.confirm = Some(if busy { Confirm::Closing } else { Confirm::Close });
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         // Closing from the taskbar works on a minimised window, which would
-        // show neither the message nor the question.
+        // not show the question.
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -449,7 +444,6 @@ mod tests {
                 // Hold the result back, as if the thread had not finished.
                 while gui.jobs.rx.try_recv().is_ok() {}
             }
-            gui.toast = None;
             let mut input = sized(900., 560.);
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             viewport.events.push(egui::ViewportEvent::Close);
@@ -462,7 +456,7 @@ mod tests {
                 .flatten()
                 .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose));
             assert_eq!(cancelled, must_finish && running);
-            assert_eq!(gui.toast.is_some(), cancelled);
+            assert_eq!(gui.confirm.take(), cancelled.then_some(Confirm::Closing));
             gui.jobs.finished(&JobKey::Windows);
             assert_eq!(gui.jobs.blocks_closing(), None);
         }

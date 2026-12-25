@@ -41,6 +41,8 @@ pub(super) enum Confirm {
     RemoveQueues,
     /// Close the window although something would be lost.
     Close,
+    /// Close the window as soon as the work that must not be cut off is done.
+    Closing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +149,10 @@ impl RongtaGui {
     /// it in the Activity log. No toast repeats it.
     pub(super) fn report_error(&mut self, message: impl Into<String>) {
         let message = message.into();
+        if self.confirm == Some(Confirm::Closing) {
+            // The window must not close before somebody has read this.
+            self.confirm = None;
+        }
         self.app.log.push(LogEntry::error(message.clone()));
         self.app.last_error = Some(message);
     }
@@ -190,7 +196,7 @@ impl RongtaGui {
                 work.push(format!("The list of logos for {name}, not uploaded yet."));
             }
         }
-        work.extend(self.unfinished_pages());
+        work.extend(self.pages.iter().flat_map(|entry| entry.page.unfinished()));
         work.sort();
         work
     }
@@ -248,6 +254,10 @@ impl RongtaGui {
                 }
                 question.button("Discard and close", Answer::Go)
             }
+            Confirm::Closing => Question::new("Close Wrongta?").text(format!(
+                "{} is still running. The window closes when it has finished.",
+                self.jobs.blocks_closing().unwrap_or("An operation")
+            )),
         }
     }
 
@@ -311,9 +321,14 @@ impl RongtaGui {
         let Some(confirm) = self.confirm.clone() else {
             return;
         };
-        // A running save can finish while the question is open. Nothing is
+        // A running job can finish while the question is open. Nothing is
         // left to ask about then.
-        let answer = if matches!(confirm, Confirm::SwitchPrinter(..)) && !self.has_unsaved_edits() {
+        let settled = match confirm {
+            Confirm::SwitchPrinter(..) => !self.has_unsaved_edits(),
+            Confirm::Closing => self.jobs.blocks_closing().is_none(),
+            _ => false,
+        };
+        let answer = if settled {
             Some(Answer::Go)
         } else {
             ask(ctx, &self.question(&confirm))
@@ -348,6 +363,8 @@ impl RongtaGui {
                 self.close_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            // What is still unsaved is asked about then.
+            Confirm::Closing => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 

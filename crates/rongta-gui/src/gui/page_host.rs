@@ -31,9 +31,9 @@ use crate::pages::{PageAction, PageEnv};
 pub(super) trait Page {
     fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction>;
 
-    /// Called in every frame that does not show the page, for work that goes
-    /// on meanwhile, such as a series of receipts.
-    fn hidden(&mut self, _env: &PageEnv<'_>) -> Option<PageAction> {
+    /// Called before every frame, also when another page is shown or the window
+    /// is minimised, for work that goes on, such as a series of receipts.
+    fn go_on(&mut self, _env: &PageEnv<'_>) -> Option<PageAction> {
         None
     }
 
@@ -41,9 +41,9 @@ pub(super) trait Page {
     /// start. The window shows the error.
     fn sent(&mut self, _ok: bool) {}
 
-    /// What closing the window would lose, as a sentence.
-    fn unfinished(&self) -> Option<String> {
-        None
+    /// What closing the window would lose, one sentence each.
+    fn unfinished(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The printers were looked for again. `error` says why that failed.
@@ -91,7 +91,7 @@ impl Page for ReceiptPage {
         ReceiptPage::show(self, ui, env)
     }
 
-    fn hidden(&mut self, env: &PageEnv<'_>) -> Option<PageAction> {
+    fn go_on(&mut self, env: &PageEnv<'_>) -> Option<PageAction> {
         self.continue_run(env)
     }
 
@@ -99,7 +99,7 @@ impl Page for ReceiptPage {
         ReceiptPage::sent(self, ok);
     }
 
-    fn unfinished(&self) -> Option<String> {
+    fn unfinished(&self) -> Vec<String> {
         ReceiptPage::unfinished(self)
     }
 }
@@ -278,11 +278,10 @@ impl RongtaGui {
         self.do_page_actions(&ctx, index, actions);
     }
 
-    /// Let the pages that are not shown go on with their work.
-    pub(super) fn run_hidden_pages(&mut self, ctx: &egui::Context) {
-        let shown = self.listed_page();
-        for index in (0..self.pages.len()).filter(|index| Some(*index) != shown) {
-            let actions = self.with_page(index, |page, env| Vec::from_iter(page.hidden(env)));
+    /// Let the pages go on with their work.
+    pub(super) fn run_pages(&mut self, ctx: &egui::Context) {
+        for index in 0..self.pages.len() {
+            let actions = self.with_page(index, |page, env| Vec::from_iter(page.go_on(env)));
             self.do_page_actions(ctx, index, actions);
         }
     }
@@ -357,13 +356,6 @@ impl RongtaGui {
             true,
         );
     }
-
-    /// What the listed pages would lose if the window closed now.
-    pub(super) fn unfinished_pages(&self) -> impl Iterator<Item = String> + '_ {
-        self.pages
-            .iter()
-            .filter_map(|entry| entry.page.unfinished())
-    }
 }
 
 #[cfg(test)]
@@ -382,14 +374,14 @@ pub(super) mod tests {
     pub(in super::super) struct Record {
         /// Asked for when the page is drawn next.
         pub(in super::super) ask: Vec<PageAction>,
-        /// Asked for in the next frame that does not show the page.
-        ask_hidden: Option<PageAction>,
+        /// Asked for before the next frame.
+        ask_first: Option<PageAction>,
         shown: usize,
         /// The room of the page in the last frame.
         room: egui::Vec2,
         env: Option<(String, bool, u16, bool)>,
         sent: Vec<bool>,
-        unfinished: Option<String>,
+        unfinished: Vec<String>,
         refreshed: Vec<Option<String>>,
         statuses: Vec<Option<StatusReport>>,
         reports: usize,
@@ -421,15 +413,15 @@ pub(super) mod tests {
             std::mem::take(&mut record.ask)
         }
 
-        fn hidden(&mut self, _env: &PageEnv<'_>) -> Option<PageAction> {
-            self.0.borrow_mut().ask_hidden.take()
+        fn go_on(&mut self, _env: &PageEnv<'_>) -> Option<PageAction> {
+            self.0.borrow_mut().ask_first.take()
         }
 
         fn sent(&mut self, ok: bool) {
             self.0.borrow_mut().sent.push(ok);
         }
 
-        fn unfinished(&self) -> Option<String> {
+        fn unfinished(&self) -> Vec<String> {
             self.0.borrow().unfinished.clone()
         }
 
@@ -580,15 +572,20 @@ pub(super) mod tests {
         let mut gui = demo_gui("page_hidden");
         let record = add_probe(&mut gui);
         gui.tab = Tab::Dashboard;
-        record.borrow_mut().ask_hidden = Some(send(b"2 of 3\n", false));
-        draw_once(&mut gui, &egui::Context::default(), sized(1180.0, 760.0));
+        record.borrow_mut().ask_first = Some(send(b"2 of 3\n", false));
+        // A minimised window runs this alone and draws nothing.
+        let mut frame = eframe::Frame::_new_kittest();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&sized(1180.0, 760.0), |ctx| {
+            eframe::App::logic(&mut gui, ctx, &mut frame);
+        });
         gui.poll_jobs();
         assert_eq!(record.borrow().shown, 0);
         assert_eq!(record.borrow().sent, [true]);
         assert_eq!(written(&gui), [b"2 of 3\n".to_vec()]);
         // Closing the window names the work of every page.
         assert!(gui.unsaved_work().is_empty());
-        record.borrow_mut().unfinished = Some("Only 2 of 3 receipts were sent.".into());
+        record.borrow_mut().unfinished = vec!["Only 2 of 3 receipts were sent.".into()];
         assert_eq!(gui.unsaved_work(), ["Only 2 of 3 receipts were sent."]);
     }
 
