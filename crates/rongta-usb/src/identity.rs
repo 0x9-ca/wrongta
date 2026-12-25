@@ -162,7 +162,7 @@ impl Ieee1284Id {
 
 /// The length a response declares in its 2-byte prefix, when one of the
 /// two byte orders gives a length that fits the response.
-fn declared_len(buf: &[u8]) -> Option<usize> {
+pub(crate) fn declared_len(buf: &[u8]) -> Option<usize> {
     /// Shortest plausible ID string, the bound CUPS uses.
     const MIN_ID_LEN: usize = 14;
     let [b0, b1, ..] = buf else {
@@ -197,7 +197,7 @@ fn decode_text(body: &[u8]) -> String {
 
 /// True when `buf` starts with a 1284 key and its colon (`MFG:`,
 /// `COMMAND SET:`), i.e. it is an ID string without a length prefix.
-fn starts_with_key(buf: &[u8]) -> bool {
+pub(crate) fn starts_with_key(buf: &[u8]) -> bool {
     const MAX_KEY_LEN: usize = 32;
     buf.iter()
         .take(MAX_KEY_LEN + 1)
@@ -230,7 +230,7 @@ pub fn is_hidden_char(c: char) -> bool {
 /// Remove control characters, make other hidden characters visible as
 /// U+FFFD, trim and bound one key or value. U+FFFD keeps two serial numbers
 /// that differ only in a hidden character different, also on the screen.
-fn clean_field(value: &str) -> String {
+pub(crate) fn clean_field(value: &str) -> String {
     let cleaned: String = value
         .chars()
         .filter(|c| !c.is_control())
