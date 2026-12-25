@@ -347,6 +347,12 @@ impl RongtaGui {
         }
         self.pending_group = None;
         self.status_failed = false;
+        if let Some(Confirm::Import(_) | Confirm::ReplaceExport(_) | Confirm::LoadSettings) =
+            self.confirm
+        {
+            // It was asked about the settings of the printer before.
+            self.confirm = None;
+        }
         match &self.missing {
             // The printer went away: its changes stay until it returns.
             Some(_) if port.is_none() => {

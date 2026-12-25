@@ -333,7 +333,7 @@ impl RongtaGui {
 mod tests {
     use super::super::jobs::DeviceOp;
     use super::super::settings_page::Part;
-    use super::super::testing::{demo_gui, draw_once, sized};
+    use super::super::testing::{demo_gui, draw_once, queue_gui, relist, sized};
     use super::super::Tab;
     use super::*;
     use eframe::egui;
@@ -444,6 +444,26 @@ mod tests {
         gui.export_ini();
         assert!(!gui.app.settings_dir.join("no-such-folder").exists());
         assert!(gui.app.last_error.is_some());
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    /// A Refresh that was running can take the printer away below a question
+    /// about its settings.
+    #[test]
+    fn a_question_about_the_settings_ends_when_another_printer_is_selected() {
+        let (mut gui, _) = queue_gui("question_moves", &[]);
+        let printers = gui.app.printers.clone();
+        let path = gui.app.settings_dir.join("shop.ini");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        std::fs::write(&path, "[base]\npaper_width=58\n").unwrap();
+        gui.ini_path = path.display().to_string();
+        gui.import_ini();
+        assert!(matches!(gui.confirm, Some(Confirm::Import(_))));
+        relist(&mut gui, printers.clone());
+        assert!(gui.confirm.is_some(), "the same printer is still selected");
+        relist(&mut gui, printers[1..].to_vec());
+        assert_eq!(gui.confirm, None);
+        assert_eq!(gui.app.settings.get_u32("paper_width"), 80);
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
