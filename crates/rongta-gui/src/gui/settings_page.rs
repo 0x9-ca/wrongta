@@ -713,6 +713,9 @@ impl RongtaGui {
                             error_ui(ui, &e.to_string());
                         }
                         Ok(frames) => {
+                            for hint in self.app.settings.group_hints(group) {
+                                warning_ui(ui, "Check this", &hint);
+                            }
                             for f in &frames {
                                 ui.label(RichText::new(rongta_app::format_hex(f)).monospace().small());
                             }
@@ -1146,6 +1149,51 @@ mod tests {
             draw_once(&mut gui, &ctx, sized(1920.0, 1080.0));
         }
         assert_eq!(frames(&gui), before);
+    }
+
+    /// A gateway that cannot work is named beside the button that sends it.
+    #[test]
+    fn a_wrong_gateway_is_named_before_it_is_sent() {
+        use crate::pages::testing::{click, show};
+        let mut gui = demo_gui("gateway");
+        gui.settings_section = Section::Communication;
+        gui.settings_part = Part::Network;
+        gui.app.settings.set_bool("network_dhcp", false).unwrap();
+        for (id, value) in [
+            ("network_ip", "192.168.1.50"),
+            ("network_mask", "255.255.255.0"),
+            ("network_gateway", "10.0.0.1"),
+        ] {
+            gui.app.settings.set_text(id, value).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let size = egui::vec2(800.0, 900.0);
+        let header = format!("Rongta {}", rongta_settings::ConfigGroup::Ethernet.label());
+        click(&ctx, size, &header, |ui| {
+            gui.config_groups(ui);
+            Vec::new()
+        });
+        let mut hints = |gateway: &str| {
+            gui.app
+                .settings
+                .set_text("network_gateway", gateway)
+                .unwrap();
+            // The section opens over several frames.
+            for _ in 0..30 {
+                show(&ctx, size, Vec::new(), |ui| {
+                    gui.config_groups(ui);
+                    Vec::new()
+                });
+            }
+            let shown = show(&ctx, size, Vec::new(), |ui| {
+                gui.config_groups(ui);
+                Vec::new()
+            });
+            assert!(shown.has("Sent only when you press Apply"));
+            shown.has("outside the printer's subnet")
+        };
+        assert!(hints("10.0.0.1"));
+        assert!(!hints("192.168.1.1"));
     }
 
     /// A single Network tab shows only Ethernet settings on printers without
