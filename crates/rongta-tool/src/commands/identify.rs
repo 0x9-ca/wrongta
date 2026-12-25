@@ -7,7 +7,7 @@ use rongta_usb::UsbPrinter;
 
 #[cfg(windows)]
 use crate::{
-    ask::{ask, confirm, Answer},
+    ask::{confirm, interactive},
     error::Failure,
     json::{object, Json},
     output::{self, note, out},
@@ -24,6 +24,12 @@ pub(crate) fn identify(_choice: &QueueChoice, _yes: bool) -> Outcome {
 pub(crate) fn identify(choice: &QueueChoice, yes: bool) -> Outcome {
     let queues = rongta_queues()?;
     let names = choice.names(&queues)?;
+    if !yes && !interactive() {
+        return Err(Failure::usage(
+            "nothing was printed: this needs a confirmation, and there is no terminal to ask on. \
+             Add --yes to print without a question",
+        ));
+    }
     let printers = usb_printers()?;
     let mut list = Vec::new();
     let mut failed = Vec::new();
@@ -34,11 +40,8 @@ pub(crate) fn identify(choice: &QueueChoice, yes: bool) -> Outcome {
             "sent" => result.as_ref().is_ok_and(|sent| *sent),
             "error" => result.as_ref().err().map(|f| f.message.clone()),
         });
-        match result {
-            Ok(_) => {}
-            // Nobody can be asked about the next queue either.
-            Err(failure) if failure.kind == crate::error::Kind::Usage => return Err(failure),
-            Err(failure) => failed.push(failure.message),
+        if let Err(failure) = result {
+            failed.push(failure.message);
         }
     }
     output::document(object! { "queues" => list.into_iter().collect::<Vec<Json>>() });
@@ -78,20 +81,9 @@ fn identify_one(
         }
         return Err(message.into());
     };
-    if !yes {
-        match ask(&question(name, port)) {
-            Answer::Yes => {}
-            Answer::No => {
-                out!("Not printed.");
-                return Ok(false);
-            }
-            Answer::NoTerminal => {
-                return Err(Failure::usage(
-                    "nothing was printed: this needs a confirmation, and there is no terminal to \
-                     ask on. Add --yes to print without a question",
-                ))
-            }
-        }
+    if !yes && !confirm(&question(name, port)) {
+        out!("Not printed.");
+        return Ok(false);
     }
     print_receipt(name, port, printer)?;
     Ok(true)
