@@ -2,8 +2,9 @@
 
 use crate::cli::DriverAction;
 use crate::error::{Failure, Outcome};
+use crate::files;
 use crate::json::{object, Json};
-use crate::output::{self, note, out};
+use crate::output::{self, out};
 
 #[cfg(not(windows))]
 fn installed() -> Outcome {
@@ -55,8 +56,8 @@ pub(crate) fn driver_command(action: &DriverAction) -> Outcome {
             let gpd = rongta_driver::generate_gpd(&rongta_driver::GpdConfig::for_variant(variant));
             match file {
                 Some(path) => {
-                    std::fs::write(path, gpd).map_err(|e| format!("cannot write {path}: {e}"))?;
-                    note!("wrote {path}");
+                    files::check(path)?;
+                    files::write(path, gpd)?;
                     output::document(object! { "file" => path });
                 }
                 None if output::json() => {

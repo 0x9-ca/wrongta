@@ -583,7 +583,7 @@ pub(crate) enum DriverAction {
         /// Resolution in dpi (203, or 180 for 80 mm).
         #[arg(long, default_value_t = 203)]
         dpi: u32,
-        /// Destination file; stdout when omitted.
+        /// Destination file; stdout when omitted or `-`.
         #[arg(long)]
         file: Option<String>,
     },

@@ -51,6 +51,7 @@ fn generated_driver_data_goes_to_one_place() {
     let printed = tool.ok(&["driver", "gpd"]);
     tool.ok(&["driver", "gpd", "--file", path]);
     assert_eq!(common::text(&file), printed);
+    assert_eq!(tool.ok(&["driver", "gpd", "--file", "-"]), printed);
     assert_eq!(tool.run(&["driver", "gpd", "--json"]).code, 2);
     let (code, document) = tool.json(&["driver", "models"]);
     assert_eq!(code, 0);
