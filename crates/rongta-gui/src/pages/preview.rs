@@ -27,7 +27,7 @@ impl Preview {
         }
         ui.label(egui::RichText::new("Layout preview. The printer's own letters look different.").small());
         if let Some(picture) = &self.picture {
-            let size = picture.size_vec2();
+            let size = picture.resolution_vec2();
             let scale = (ui.available_width() / size.x).min(1.0);
             egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(4.0).show(ui, |ui| {
                 ui.add(egui::Image::new((picture.id(), size * scale)).alt_text("Preview of the printout"));
@@ -85,7 +85,7 @@ mod tests {
                 preview.show(ui, data, 576);
                 Vec::new()
             });
-            (preview.picture.as_ref().map(egui::TextureHandle::size), preview.notes.len())
+            (preview.picture.as_ref().map(egui::TextureHandle::resolution), preview.notes.len())
         };
         let (size, notes) = show(b"Hello\n");
         assert_eq!(size.unwrap()[0], 576);
