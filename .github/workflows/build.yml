@@ -45,6 +45,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # The packages are named after the tag, but the programs report the
+      # version in Cargo.toml. A pre-release v0.5.0-rc.1 needs the version
+      # 0.5.0-rc.1 there.
+      - name: Compare the tag with the Cargo version
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          version=$(tools/cargo_version.sh)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml has version $version (tag v$version)"
+            exit 1
+          fi
+
       - name: Test the Python tools
         run: python3 -m unittest discover -s tools
 
@@ -234,6 +247,20 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+      # To read a crash dump of these exact binaries. They cannot be rebuilt
+      # later, because the CRT and SDK versions are not pinned. GitHub deletes
+      # the artifact after the retention time of the repository; save the
+      # symbols of a release if you need them for longer. The name must not
+      # start with "rongta-", which the sign job downloads.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: symbols-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/wrongta_tool.pdb
+            target/${{ matrix.target }}/release/wrongta_gui.pdb
+            target/${{ matrix.target }}/release/wrongta_ui.pdb
+          if-no-files-found: error
+
   # Start the programs as they are shipped, on the Windows they are for: a
   # missing import or a crash at the start shows only there. The x86 package
   # is for 32-bit Windows, which GitHub does not offer, so for it only the
@@ -297,10 +324,13 @@ jobs:
   # WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 - and, if the key is
   # protected, WINDOWS_SIGNING_PFX_PASSWORD as environment secrets, not
   # repository secrets). Without the secret the packages are passed on
-  # unsigned, but this job still runs in the environment, so its protection
-  # rules (required reviewers) gate every tagged release. A PFX can only hold
-  # a self-signed, enterprise-CA or legacy key: publicly trusted code-signing
-  # keys must live on an HSM since June 2023, which needs a different signer.
+  # unsigned, unless the variable SIGNING_REQUIRED is `true`: set it once
+  # signing works, so that a lost or renamed secret stops the release instead
+  # of leaving it unsigned. The job always runs in the environment, so its
+  # protection rules (required reviewers) gate every tagged release. A PFX can
+  # only hold a self-signed, enterprise-CA or legacy key: publicly trusted
+  # code-signing keys must live on an HSM since June 2023, which needs a
+  # different signer.
   #
   # This job never checks out or builds code, and it treats the packages as
   # hostile: the build job ran every dependency's build script and proc
@@ -412,9 +442,14 @@ jobs:
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
           SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          SIGNING_REQUIRED: ${{ vars.SIGNING_REQUIRED }}
         run: |
           set -euo pipefail
           if [[ -z "$SIGN_PFX_B64" ]]; then
+            if [[ "$SIGNING_REQUIRED" == true ]]; then
+              echo "::error::SIGNING_REQUIRED is true, but WINDOWS_SIGNING_PFX_BASE64 is empty or missing"
+              exit 1
+            fi
             echo "::notice::no signing certificate configured; the release is unsigned"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -453,11 +488,13 @@ jobs:
           set -euo pipefail
           mkdir -p signed
           python3 -I - "$RUNNER_TEMP/pkg" signed <<'PY'
-          import hashlib, os, stat, sys, zipfile
+          import hashlib, os, stat, sys, time, zipfile
 
           src, dst = sys.argv[1], sys.argv[2]
           FILES = ["README.md", "wrongta-gui.exe", "wrongta-tool.exe",
                    "wrongta_ui.dll"]
+          # Without a date every file would be from 1980.
+          now = time.gmtime()[:6]
           for name in sorted(os.listdir(src)):
               sums = []
               with zipfile.ZipFile(os.path.join(dst, f"{name}.zip"), "x",
@@ -469,11 +506,11 @@ jobs:
                               sys.exit(f"::error::{name}/{base} is not a regular file")
                           content = f.read()
                       sums.append(f"{hashlib.sha256(content).hexdigest()}  {base}\n")
-                      info = zipfile.ZipInfo(f"{name}/{base}")
+                      info = zipfile.ZipInfo(f"{name}/{base}", now)
                       info.external_attr = (stat.S_IFREG | 0o644) << 16
                       info.compress_type = zipfile.ZIP_DEFLATED
                       z.writestr(info, content)
-                  info = zipfile.ZipInfo(f"{name}/SHA256SUMS.txt")
+                  info = zipfile.ZipInfo(f"{name}/SHA256SUMS.txt", now)
                   info.external_attr = (stat.S_IFREG | 0o644) << 16
                   info.compress_type = zipfile.ZIP_DEFLATED
                   z.writestr(info, "".join(sums))
@@ -526,4 +563,6 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          # v0.5.0-rc.1 is for testers and must not become the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
