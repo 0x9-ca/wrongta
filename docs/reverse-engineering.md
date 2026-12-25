@@ -35,9 +35,12 @@ task; the Inno Setup data format is documented by the open-source
 > Usage: `python3 tools/inno_extract.py <installer.exe> <new-or-empty-dir>`
 > (Python 3.9+). Unsafe names are rejected, device names get a `_` prefix,
 > case-colliding names get a `~N` suffix, and only setup-data versions 5.5.7
-> and 6.0.0 are accepted without `--force`. `--max-chunk-mib` /
-> `--max-total-mib` bound decompression. Exit status: 0 ok, 1 some files
+> and 6.0.0 are accepted without `--force`. `--max-chunk-mib` and
+> `--max-total-mib` limit decompression, and the second one also limits the
+> total size of the written files. Both are checked before anything is written.
+> A damaged chunk costs only the files in it. Exit status: 0 ok, 1 some files
 > failed (not written), 2 parse or usage error.
+> `tools/test_inno_extract.py` tests the extractor with made-up installers.
 
 The x86 installer contains a complete driver tree for models `RP58`, `RP76`,
 `RP76III`, `RP80`, `RP807`, `58Normal`, `80Normal` - each in 32-bit (`SETUP`)
@@ -113,6 +116,52 @@ VID/PID pairs (`work/vid_pid_table.txt`), e.g. `0dd4:0285`, `0fe6:811e`.
   which are implemented in the render/UI DLLs.
 * `RP80ENG.INI`: `OEMConfigFile1=RP80UIENG.DLL`, `OEMDriverFile1=80rtrender.dll`.
 
+## RP332 configuration frames
+
+Rongta's RP33X Series User Manual V1.4 documents no commands for these
+settings. The frames come from the POS setting dialog of PrinterTool V2.63.0,
+read by static disassembly. That copy is not in the inventory above, and its
+source and hash are not recorded. The handlers in the listed V2.59.0 build the
+same bytes, so the frames can be checked there.
+
+This shows what the program sends. What an RP332 does with a frame is known
+only where the last column names a test. No test has switched the printer off
+and on, so it is unknown whether any setting lasts. The encoders are in
+`crates/rongta-escpos/src/rp332.rs`.
+
+| Setting | Bytes (hex) | On an RP332 |
+|---------|-------------|-------------|
+| Black mark on, off | `1F 1B 1F 80 04 05 06 44`, `... 66` | not tested |
+| Black mark length, width | `1F 1B 1F 81 04 05 06 hi lo`, `1F 1B 1F 82 04 05 06 hi lo` | not tested |
+| Print start, cut position after the mark | `1D 28 46 04 00 01 00 hi lo`, `1D 28 46 04 00 02 00 hi lo` | not tested |
+| Paper save | `1D 28 45 10 00 05 65 TOP 00 66 BOT 00 67 LI 00 68 LF 00 69 BC 00`, then `1D 28 45 04 00 02 4F 55 54` | works, also after `ESC @`, and can be undone |
+| Print width mode, 80 or 58 mm | `1F 1B 1F A4 01 02 03 11 12 13 55`, `... 33` | works, also after `ESC @`, and can be undone |
+| Alarm sound, light | `1F 1B 1F 19 02 vv`, `1F 1B 1F 19 03 vv` | not tested |
+| Cutter counter (query) | `1F 1B 1F 19 00 02` | not tested |
+| DHCP | `1F 62 44 vv` (`00` off, `01` on) | not tested |
+| Static address | `1F 62 44 00`, then `1F 69 a b c d 1F 25 00 m1 m2 m3 m4 1F 25 01 g1 g2 g3 g4` | not tested |
+| MAC address | `1F 6D m1 m2 m3 m4 m5 m6` | not tested |
+| Ethernet duplex | `1F 70 x y z` | not tested |
+| Base settings | `1F 73` with nine values, `1F 72 AR`, `1F 74 BAP` | never sent |
+| Heat time | `1F 68 01 lo hi 1F 68 00 lo hi` | changes the heat value on the self-test page, no visible effect |
+| Print speed | `1F 1B 1F 96 ...` | no change |
+
+* The black mark values are millimetres times 8, high byte first. The two
+  positions are signed.
+* Paper save: `TOP` and `BOT` are 0 or 1. `LI`, `LF` and `BC` reduce line
+  spacing, line feeds and barcode height by 0, 25, 50 or 75 % (0 to 3).
+* Alarm: that `01` means on is an assumption, because the labels in the dialog
+  were not read.
+* The answer to the cutter counter query has the cuts in bytes 6 to 9 and the
+  metres as a 32-bit float in bytes 10 to 13, both high byte first. This was
+  read from V2.59.0 and not compared with a real answer.
+* The base settings frame rewrites baud rate, parity, code page, font and more
+  at once, and the printer cannot report the old values. Wrongta has an encoder
+  for it that nothing calls.
+* The heat and speed frames are in code that the dialog cannot reach.
+* Wrongta never builds a frame that starts with `1F 77`. Rongta uses it for
+  Wi-Fi and for the 76 mm paper mode of other models.
+
 ## Defects found
 
 1. **Multiple identical printers are unreachable** (the reported issue).
@@ -141,6 +190,6 @@ VID/PID pairs (`work/vid_pid_table.txt`), e.g. `0dd4:0285`, `0fe6:811e`.
   Rongta code, and were not analysed.
 * This analysis ran no vendor binary and had no printer or Windows host, so
   the statements above about the vendor's runtime behaviour rest on static
-  evidence only. Wrongta itself was tested successfully afterwards: version
-  0.4.0 ran on Windows 11 26H2 (x64) with two USB-connected RP332 printers. See
+  evidence only. Wrongta itself was tested successfully afterwards: v0.4.0
+  ran on Windows 11 26H2 (x64) with two USB-connected RP332 printers. See
   [Verification status](windows-integration.md#verification-status).
