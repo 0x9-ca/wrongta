@@ -10,6 +10,7 @@
 
 pub(crate) mod codes;
 pub(crate) mod preview;
+pub(crate) mod raw;
 pub(crate) mod text;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
