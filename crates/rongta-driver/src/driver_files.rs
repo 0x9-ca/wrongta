@@ -347,25 +347,29 @@ pub fn pick_highest_version(versions: &[Option<u64>]) -> Option<usize> {
 }
 
 /// `dwFileVersionMS:dwFileVersionLS` of the `VS_FIXEDFILEINFO` that follows
-/// the `VS_VERSION_INFO` key in a PE image's version resource.
+/// the `VS_VERSION_INFO` key in a PE image's version resource. The same text
+/// elsewhere in the image, without that structure, is skipped.
 pub fn pe_file_version(bytes: &[u8]) -> Option<u64> {
     let key: Vec<u8> = "VS_VERSION_INFO"
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    let start = bytes.windows(key.len()).position(|w| w == key.as_slice())? + key.len();
-    // The structure starts on the next 32-bit boundary: at most 3 padding
-    // bytes (counted from the key, whose own alignment is not known here).
-    for offset in start..start + 4 {
-        if bytes.get(offset..offset + 4)? == [0xBD, 0x04, 0xEF, 0xFE] {
-            let word = |at: usize| -> Option<u64> {
-                Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as u64)
-            };
-            return Some((word(offset + 8)? << 32) | word(offset + 12)?);
-        }
-    }
-    None
+    let word = |at: usize| -> Option<u64> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as u64)
+    };
+    bytes
+        .windows(key.len())
+        .enumerate()
+        .filter(|(_, window)| *window == key.as_slice())
+        .find_map(|(position, _)| {
+            // The structure starts on the next 32-bit boundary: at most 3
+            // padding bytes (counted from the key, whose own alignment is not
+            // known here).
+            let start = position + key.len();
+            let offset = (start..start + 4).find(|&at| word(at) == Some(0xFEEF_04BD))?;
+            Some((word(offset + 8)? << 32) | word(offset + 12)?)
+        })
 }
 
 /// `a.b.c.d` form of a [`pe_file_version`].
@@ -1608,6 +1612,19 @@ mod tests {
         }
         assert_eq!(pe_file_version(&version_resource(4, 1, 2)), None);
         assert_eq!(pe_file_version(b"no resource"), None);
+        // The key as ordinary text before and after the real resource.
+        let key = |filler: usize| -> Vec<u8> {
+            "VS_VERSION_INFO\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .chain(std::iter::repeat_n(b'x', filler))
+                .collect()
+        };
+        let mut decoys = key(16);
+        decoys.extend(version_resource(0, 10 << 16, 1));
+        decoys.extend(key(1));
+        assert_eq!(version_text(pe_file_version(&decoys)), "10.0.0.1");
+        assert_eq!(pe_file_version(&key(1)), None);
         let mut cut = version_resource(0, 1, 2);
         cut.truncate(cut.len() - 40);
         assert_eq!(pe_file_version(&cut), None);

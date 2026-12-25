@@ -195,19 +195,28 @@ pub fn explain(check: &SerialCheck) -> String {
 /// Identification receipt printed through a queue, so the user can see
 /// which printer the queue reaches. Plain ASCII text, then a feed and a
 /// partial cut (ESC/POS `GS V 66 0`).
+///
+/// The printer's code page is not known, so any other letter prints as `?`.
+/// Two such names can look the same, but the port and USB instance differ.
 pub fn identify_receipt(queue: &str, usb_port: &str, printer: &UsbPrinter) -> Vec<u8> {
     let clean = |s: &str| -> String {
         s.chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .filter(|c| !c.is_control())
+            .map(|c| if c.is_ascii() { c } else { '?' })
             .take(64)
             .collect()
     };
+    let serial = printer
+        .serial
+        .as_deref()
+        .or_else(|| usb_serial_from_instance(&printer.instance))
+        .unwrap_or("none");
     let lines = [
         "Which printer is this?".to_string(),
         format!("Queue: {}", clean(queue)),
         format!("Port: {}", clean(usb_port)),
         format!("USB instance: {}", clean(&printer.instance)),
-        format!("Serial: {}", clean(printer.serial.as_deref().unwrap_or("none"))),
+        format!("Serial: {}", clean(serial)),
     ];
     let mut out = vec![0x1B, 0x40];
     for line in &lines {
@@ -312,5 +321,23 @@ mod tests {
         let text = &data[2..data.len() - 4];
         assert!(!text.contains(&0x1B));
         assert!(String::from_utf8_lossy(text).contains("Queue: Rongta RP332"));
+    }
+
+    #[test]
+    fn identify_receipt_shows_that_letters_are_missing() {
+        let mut p = printer("GD100000000000001", 0x0FE6, 0x811E);
+        let text = |queue: &str, p: &UsbPrinter| -> String {
+            let data = identify_receipt(queue, "USB001", p);
+            assert!(data.is_ascii());
+            String::from_utf8(data).unwrap()
+        };
+        assert!(text("厨房", &p).contains("Queue: ??\n"));
+        assert!(text("Küche 2", &p).contains("Queue: K?che 2\n"));
+        // The RP332 reports its serial number to USB only.
+        assert!(text("Q", &p).contains("Serial: GD100000000000001\n"));
+        p.instance = "5&2a5d1e1&0&2".into();
+        assert!(text("Q", &p).contains("Serial: none\n"));
+        p.serial = Some("FROM-1284".into());
+        assert!(text("Q", &p).contains("Serial: FROM-1284\n"));
     }
 }

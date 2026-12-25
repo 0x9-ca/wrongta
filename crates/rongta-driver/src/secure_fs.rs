@@ -63,7 +63,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
     MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     READ_CONTROL,
 };
@@ -72,6 +73,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use crate::arch::{check_pe_machine, Machine};
+use crate::sids::{describe_sid, with_spooler_sids};
 use rongta_usb::trust;
 
 /// Owner and DACL of installer-owned directories (see the module
@@ -536,11 +538,16 @@ fn open_source(path: &Path) -> Result<fs::File, String> {
 
 /// Open the folder of a payload file. Files inside may still change (the
 /// DACL check decides who can do that), but the folder itself cannot be
-/// renamed, deleted or replaced while it is open. A junction is opened as
-/// itself and refused.
+/// renamed, deleted or replaced while it is open. Windows enforces that only
+/// for a handle with data access, so list access is requested too.
 fn open_source_dir(path: &Path) -> Result<fs::File, String> {
+    open_folder(path, FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES)
+}
+
+/// Open a folder with `access`. A junction is opened as itself and refused.
+fn open_folder(path: &Path, access: u32) -> Result<fs::File, String> {
     let dir = fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -625,7 +632,7 @@ fn check_trusted_with(
     if !owner_sid.as_deref().is_some_and(trust::is_trusted_sid) {
         return Err(format!(
             "{what} is owned by {}, not by the administrators. {hint}",
-            owner_sid.as_deref().unwrap_or("an unknown account")
+            owner_sid.as_deref().map_or("an unknown account".to_string(), describe_sid)
         ));
     }
     if dacl.is_null() {
@@ -681,7 +688,7 @@ fn check_trusted_with(
         ) {
             return Err(format!(
                 "{what} can be modified by {}. {hint}",
-                sid.as_deref().unwrap_or("other accounts")
+                sid.as_deref().map_or("other accounts".to_string(), describe_sid)
             ));
         }
     }
@@ -691,11 +698,6 @@ fn check_trusted_with(
 /// Advice appended to a spooler folder or file trust error.
 const SPOOLER_HINT: &str = "Windows' printer driver folders and files must be writable only by \
 SYSTEM, Administrators, TrustedInstaller and the Print Spooler service; no driver was added";
-
-/// `RESTRICTED SERVICES\PrintSpoolerService`, used when the name does not
-/// resolve.
-const SID_PRINT_SPOOLER_SERVICE: &str =
-    "S-1-5-99-216390572-1995538116-3857911515-2404958512-2623887229";
 
 /// The SID string of account `name`, if Windows resolves it.
 fn lookup_sid(name: &str) -> Option<String> {
@@ -730,14 +732,12 @@ fn lookup_sid(name: &str) -> Option<String> {
 /// `RESTRICTED SERVICES\PrintSpoolerService`), which hold write rights on
 /// the spooler's driver folders.
 pub(crate) fn spooler_sids() -> Vec<String> {
-    let mut sids: Vec<String> = ["NT SERVICE\\Spooler", "RESTRICTED SERVICES\\PrintSpoolerService"]
-        .iter()
-        .filter_map(|name| lookup_sid(name))
-        .collect();
-    if !sids.iter().any(|s| s.eq_ignore_ascii_case(SID_PRINT_SPOOLER_SERVICE)) {
-        sids.push(SID_PRINT_SPOOLER_SERVICE.to_string());
-    }
-    sids
+    with_spooler_sids(
+        ["NT SERVICE\\Spooler", "RESTRICTED SERVICES\\PrintSpoolerService"]
+            .iter()
+            .filter_map(|name| lookup_sid(name))
+            .collect(),
+    )
 }
 
 /// An object in the spooler's driver folders must be owned by SYSTEM,
@@ -751,9 +751,11 @@ pub(crate) fn check_spooler_object(
     check_trusted_with(handle, path, spooler, SPOOLER_HINT)
 }
 
-/// Open a folder without following a junction (see [`open_source_dir`]).
+/// Open a folder to check its owner and DACL, without following a junction.
+/// The handle has no data access, so it neither pins the folder nor fails
+/// because the spooler has it open.
 pub(crate) fn open_dir_no_follow(path: &Path) -> Result<fs::File, String> {
-    open_source_dir(path)
+    open_folder(path, READ_CONTROL | FILE_READ_ATTRIBUTES)
 }
 
 /// Advice appended to a payload trust error.
@@ -949,16 +951,23 @@ pub(crate) fn remove_file(path: &Path) -> Result<FileRemoval, String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let aside = dir.join(format!("{name}.{}.old", unique_suffix()));
-    let pending = match move_file(path, Some(&aside), MOVEFILE_WRITE_THROUGH) {
-        Ok(()) => aside,
-        Err(_) => path.to_path_buf(),
-    };
-    move_file(&pending, None, MOVEFILE_DELAY_UNTIL_REBOOT)
+    let renamed = move_file(path, Some(&aside), MOVEFILE_WRITE_THROUGH).is_ok();
+    let pending = if renamed { aside.as_path() } else { path };
+    move_file(pending, None, MOVEFILE_DELAY_UNTIL_REBOOT)
         .map(|()| FileRemoval::ScheduledForReboot)
         .map_err(|e| {
-            format!(
-                "{} is in use and cannot be deleted or scheduled for deletion: {e}",
-                path.display()
-            )
+            if renamed {
+                format!(
+                    "{} was in use and was renamed to {}, which cannot be scheduled for \
+                     deletion: {e}. Delete that file by hand after a restart",
+                    path.display(),
+                    aside.display()
+                )
+            } else {
+                format!(
+                    "{} is in use and cannot be deleted or scheduled for deletion: {e}",
+                    path.display()
+                )
+            }
         })
 }
