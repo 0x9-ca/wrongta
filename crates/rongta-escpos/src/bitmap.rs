@@ -12,8 +12,9 @@ pub struct Bitmap {
 
 impl Bitmap {
     /// A picture `width_dots` wide. `data` holds whole rows of
-    /// `width_dots / 8` bytes, rounded up; no rows at all are allowed.
-    pub fn new(width_dots: u16, data: Vec<u8>) -> Result<Self, EscPosError> {
+    /// `width_dots / 8` bytes, rounded up; no rows at all are allowed. Bits
+    /// that fill up the last byte of a row are cleared.
+    pub fn new(width_dots: u16, mut data: Vec<u8>) -> Result<Self, EscPosError> {
         let stride = usize::from(width_dots).div_ceil(8);
         if stride == 0 {
             return Err(EscPosError::Empty {
@@ -26,6 +27,12 @@ impl Bitmap {
                 expected: data.len().next_multiple_of(stride),
                 actual: data.len(),
             });
+        }
+        let filler = u32::from(width_dots) % 8;
+        if filler != 0 {
+            for last in data.iter_mut().skip(stride - 1).step_by(stride) {
+                *last &= !(0xFF >> filler);
+            }
         }
         Ok(Bitmap {
             width: width_dots,
@@ -126,7 +133,7 @@ mod tests {
         assert!(b.is_black(0, 0) && b.is_black(11, 0) && !b.is_black(1, 0));
         // The padding bits of the last byte are not part of the picture.
         assert!(!b.is_black(12, 1) && !b.is_black(0, 2));
-        assert_eq!(b.to_pbm(), b"P4\n12 2\n\x80\x10\x00\x0F");
+        assert_eq!(b.to_pbm(), b"P4\n12 2\n\x80\x10\x00\x00");
         assert!(Bitmap::new(0, vec![]).is_err());
         assert!(Bitmap::new(12, vec![0; 3]).is_err());
         assert_eq!(Bitmap::new(12, vec![]).unwrap().height(), 0);
