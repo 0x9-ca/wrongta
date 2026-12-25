@@ -1039,6 +1039,12 @@ mod tests {
         arm_logo(&mut gui, LogoAction::Upload);
         gui.confirm_logos();
         assert!(!gui.selected_busy());
+        // The answer is for the printer it was asked for, however another
+        // one came to be the selected one.
+        arm_logo(&mut gui, LogoAction::Clear);
+        gui.app.selected = Some(1);
+        gui.confirm_logos();
+        assert!(!gui.selected_busy());
         std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }
 

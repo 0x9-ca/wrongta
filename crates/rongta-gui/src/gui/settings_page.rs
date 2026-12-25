@@ -912,6 +912,32 @@ mod tests {
         }
     }
 
+    /// A stored value between two steps of a slider stays as it is while the
+    /// page only shows it.
+    #[test]
+    fn showing_a_setting_does_not_change_it() {
+        let mut gui = demo_gui("shown_only");
+        gui.tab = Tab::Settings;
+        let mut stepped = 0;
+        for def in SETTING_DEFS {
+            if let Kind::Number { min, step, .. } = def.kind {
+                stepped += usize::from(step > 1);
+                gui.app
+                    .settings
+                    .set(def.id, SettingValue::Number(min + 1))
+                    .unwrap();
+            }
+        }
+        assert!(stepped > 0);
+        let before = gui.app.settings.clone();
+        for section in Section::ALL {
+            gui.settings_section = section;
+            draw_once(&mut gui, &egui::Context::default(), sized(1180.0, 2400.0));
+        }
+        assert_eq!(gui.app.settings, before);
+        assert!(!gui.app.dirty);
+    }
+
     /// The page says whose unsaved changes it shows.
     #[test]
     fn the_changes_of_a_missing_printer_name_their_owner() {
