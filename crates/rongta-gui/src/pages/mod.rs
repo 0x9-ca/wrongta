@@ -58,6 +58,15 @@ pub(crate) enum PageAction {
     Refresh,
     /// Replace the settings on the Settings tab. They are not saved.
     LoadSettings(Box<PrinterSettings>),
+    /// Put these Windows queue settings (setting id, option name) into the
+    /// queue settings of the selected printer as changes that are not saved.
+    LoadQueueSettings(Vec<(&'static str, String)>),
+    /// Ask the selected printer for its status, as the Status tab does.
+    QueryStatus,
+    /// Collect the facts for the support report.
+    CreateReport,
+    /// Show the page that installs the driver and creates print queues.
+    OpenWindowsPage,
 }
 
 /// One piece of background work of a page: decoding a picture, reading the
@@ -117,6 +126,23 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
+/// Notices that a page is shown again after another one, so that the page
+/// can read again what may have changed meanwhile.
+#[derive(Default)]
+pub(crate) struct Visits {
+    last_pass: Option<u64>,
+}
+
+impl Visits {
+    /// Call this once each time the page is drawn. True when the page was
+    /// not drawn in the pass before this one.
+    pub(crate) fn opened(&mut self, ctx: &egui::Context) -> bool {
+        let pass = ctx.cumulative_pass_nr();
+        let before = self.last_pass.replace(pass);
+        before.is_none_or(|before| pass > before + 1)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     //! Helpers for the tests of the pages.
@@ -142,6 +168,117 @@ pub(crate) mod testing {
         output.textures_delta.clear();
         actions
     }
+
+    /// A window that shows `printer` and has nothing else to do.
+    pub(crate) fn env<'a>(
+        printer: Option<&'a UsbPrinter>,
+        settings: &'a PrinterSettings,
+    ) -> PageEnv<'a> {
+        PageEnv {
+            printer,
+            printer_name: printer.map_or("", |_| "Kitchen"),
+            ready: printer.is_some(),
+            settings,
+            width_dots: 576,
+            settings_dir: Path::new("unused"),
+            demo: false,
+            synchronous: true,
+        }
+    }
+
+    /// What one drawing of a page showed and asked for.
+    #[derive(Default)]
+    pub(crate) struct Shown {
+        pub(crate) actions: Vec<PageAction>,
+        /// Every text with its place.
+        pub(crate) texts: Vec<(String, egui::Rect)>,
+        /// Text put on the clipboard.
+        pub(crate) copied: Vec<String>,
+    }
+
+    impl Shown {
+        /// Part of a text, or a whole one.
+        pub(crate) fn has(&self, text: &str) -> bool {
+            self.texts.iter().any(|(shown, _)| shown.contains(text))
+        }
+
+        /// A whole text, for example the one on a button.
+        pub(crate) fn has_whole(&self, text: &str) -> bool {
+            self.texts.iter().any(|(shown, _)| shown == text)
+        }
+
+        /// Texts that do not fit a page of this width.
+        pub(crate) fn too_wide(&self, width: f32) -> Vec<&str> {
+            self.texts
+                .iter()
+                .filter(|(_, rect)| rect.left() < 0.0 || rect.right() > width)
+                .map(|(text, _)| text.as_str())
+                .collect()
+        }
+    }
+
+    /// [`draw`], with everything the page showed.
+    pub(crate) fn show(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        mut page: impl FnMut(&mut egui::Ui) -> Vec<PageAction>,
+    ) -> Shown {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                egui::Shape::Text(text) => {
+                    texts.push((text.galley.text().to_string(), text.visual_bounding_rect()));
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut shown = Shown::default();
+        // The window carries out what each pass asks for.
+        let mut output = ctx.run_ui(input, |ui| shown.actions.extend(page(ui)));
+        output.textures_delta.clear();
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut shown.texts);
+        }
+        for command in output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                shown.copied.push(text);
+            }
+        }
+        shown
+    }
+
+    /// Click on the first text that is exactly `label`.
+    pub(crate) fn click(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        label: &str,
+        mut page: impl FnMut(&mut egui::Ui) -> Vec<PageAction>,
+    ) -> Shown {
+        // A dialog finds its place in the second drawing.
+        show(ctx, size, Vec::new(), &mut page);
+        let before = show(ctx, size, Vec::new(), &mut page);
+        let (_, rect) = before
+            .texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("no {label:?} in {:?}", before.texts));
+        let pos = rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let down = vec![egui::Event::PointerMoved(pos), button(true)];
+        show(ctx, size, down, &mut page);
+        show(ctx, size, vec![button(false)], &mut page)
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +303,22 @@ mod tests {
             std::thread::yield_now();
         };
         assert_eq!(result, Err("no".into()));
+    }
+
+    #[test]
+    fn a_page_notices_that_it_is_opened_again() {
+        let ctx = egui::Context::default();
+        let mut visits = Visits::default();
+        let mut opened = Vec::new();
+        for visible in [true, true, false, true, true] {
+            testing::draw(&ctx, egui::vec2(100.0, 100.0), Vec::new(), |ui| {
+                if visible {
+                    opened.push(visits.opened(ui.ctx()));
+                }
+                Vec::new()
+            });
+        }
+        assert_eq!(opened, [true, false, true, false]);
     }
 
     #[test]
