@@ -189,6 +189,34 @@ fn replace_file(
     result
 }
 
+/// Remove temporary files that a killed program left next to `target`. They
+/// hold a whole profile with the Wi-Fi key. Only old ones: a recent one can
+/// belong to a save in another program. Errors do not matter, and with
+/// reduced rights nothing is removed.
+fn remove_left_over(target: &Path) {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.tmp-", name.to_string_lossy());
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let numbered = entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        let old = || {
+            let info = entry.metadata().ok()?;
+            let age = info.modified().ok()?.elapsed().ok()?;
+            Some(info.is_file() && age >= OLD)
+        };
+        if numbered && old() == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 enum Rights {
     Ordinary,
     #[cfg(windows)]
@@ -237,6 +265,7 @@ impl Folder {
                         "the file is read-only",
                     ));
                 }
+                remove_left_over(target);
                 replace_file(target, contents, |name| create_like(name, old.as_ref()))
             }
             #[cfg(windows)]
@@ -1482,6 +1511,30 @@ mod tests {
         assert_eq!(copy, dir.0.join("profile.ini.bak-4"));
         assert_eq!(fs::read(copy).unwrap(), b"x");
         assert_eq!(dir.names().len(), 1 + MAX_BACKUPS as usize);
+    }
+
+    #[test]
+    fn a_save_removes_old_temporary_files_of_the_same_profile() {
+        let dir = Directory::create("left-over");
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (name, time) in [
+            // Versions 0.4.0 and later.
+            ("profile.ini.tmp-4242", Some(hour_ago)),
+            ("profile.ini.tmp-4242-7", Some(hour_ago)),
+            ("profile.ini.tmp-1", None),
+            ("profile.ini.tmp-mine", Some(hour_ago)),
+            ("other.ini.tmp-4242", Some(hour_ago)),
+        ] {
+            let file = File::create(dir.0.join(name)).unwrap();
+            if let Some(time) = time {
+                file.set_modified(time).unwrap();
+            }
+        }
+        dir.save(&dir.0.join("profile.ini"), "new").unwrap();
+        assert_eq!(
+            dir.names(),
+            ["other.ini.tmp-4242", "profile.ini", "profile.ini.tmp-1", "profile.ini.tmp-mine"]
+        );
     }
 
     #[test]

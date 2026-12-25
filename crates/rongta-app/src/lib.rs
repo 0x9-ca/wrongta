@@ -620,6 +620,10 @@ impl App {
     /// is the only one connected and there are no unsaved edits; with
     /// several printers the caller must choose.
     ///
+    /// A printer can get another port name while it stays connected: its
+    /// serial number stops identifying it when a second printer with the
+    /// same one is connected. It stays selected and keeps unsaved edits.
+    ///
     /// When the printers cannot be listed and none was selected, the default
     /// profile is loaded before the error is returned, so a caller that goes
     /// on without a printer works on the saved default settings.
@@ -640,17 +644,24 @@ impl App {
             if count == 1 { "" } else { "s" }
         )));
         match previous {
-            Some(old) => match self.position_of(&old.port_name) {
+            Some(old) => match self.position_of_device(&old) {
                 // Same printer: keep its settings and any unsaved edits.
                 Some(index) => {
                     self.selected = Some(index);
                     let now = &self.printers[index];
-                    let same_place = now.usb_port == old.usb_port
-                        && rongta_usb::normalize_device_key(&now.path)
-                            == rongta_usb::normalize_device_key(&old.path);
-                    if !same_place {
+                    if now.usb_port != old.usb_port || !same_path(now, &old) {
                         // It was reconnected since the status was read.
                         self.clear_status();
+                    }
+                    let name = self.printers[index].port_name.clone();
+                    if name != old.port_name {
+                        self.log.push(LogEntry::info(format!(
+                            "{} is now identified as {name}",
+                            old.port_name
+                        )));
+                        if !self.dirty {
+                            self.load_selected();
+                        }
                     }
                 }
                 None => {
@@ -707,6 +718,17 @@ impl App {
         self.printers.iter().position(|p| p.port_name == port)
     }
 
+    /// The position of `old` in the current list: by port name, else the
+    /// printer at the same USB connection with the same serial number.
+    fn position_of_device(&self, old: &UsbPrinter) -> Option<usize> {
+        self.position_of(&old.port_name).or_else(|| {
+            let serial = old.serial_id()?;
+            self.printers
+                .iter()
+                .position(|p| same_path(p, old) && p.serial_id().as_ref() == Some(&serial))
+        })
+    }
+
     fn clear_status(&mut self) {
         self.status = None;
         self.status_raw = None;
@@ -748,6 +770,41 @@ impl App {
         };
         self.edited_port = None;
         self.dirty = false;
+        if let Some(other) = self.other_identity_profile() {
+            self.log.push(LogEntry::info(format!(
+                "No settings are saved for {}. {} holds settings saved under another name of this \
+                 printer, or of another printer with the same serial number. They were not loaded.",
+                self.selected_printer().map_or("", |p| &p.port_name),
+                other.path.display()
+            )));
+        }
+    }
+
+    /// A profile saved for the selected printer under its other name, when
+    /// it has none under the current one: a printer is named after its serial
+    /// number, but after its USB connection while another printer with the
+    /// same serial number is connected. It can belong to that other printer,
+    /// so it is not loaded unless the user says so
+    /// ([`App::use_profile`]).
+    pub fn other_identity_profile(&self) -> Option<Profile> {
+        let printer = self.selected_printer()?;
+        if self.load_profile(&printer.port_name).is_some() {
+            return None;
+        }
+        let names = [printer.serial_id(), Some(printer.instance_id())];
+        names
+            .into_iter()
+            .flatten()
+            .map(|id| id.port_name())
+            .filter(|name| *name != printer.port_name)
+            .find_map(|name| read_profile(&self.settings_dir.join(settings_file_name(&name))))
+    }
+
+    /// Use the settings of `profile`, read from another file, as unsaved
+    /// changes.
+    pub fn use_profile(&mut self, profile: Profile) {
+        self.settings = self.take_profile(profile);
+        self.dirty = true;
     }
 
     /// Use a loaded profile: record (and log) its warnings and return its
@@ -768,7 +825,7 @@ impl App {
 
     /// The profile the current settings came from, when it was not loaded
     /// whole ([`Profile::state`], [`Profile::problem`]). `None` after a
-    /// successful save.
+    /// successful save, or once [`App::load_warnings`] was cleared.
     ///
     /// Nothing is lost when a front end saves all the same: the file is
     /// copied first, and a file that cannot be read is not replaced. But the
@@ -849,7 +906,8 @@ impl App {
     /// without a profile of their own. Does not count as saving the settings
     /// of a selected printer.
     pub fn save_default_profile(&mut self) -> Result<SavedProfile, String> {
-        let own = self.selected_printer().is_none();
+        // The edits of a disconnected printer are still to be saved for it.
+        let own = self.selected_printer().is_none() && self.edited_port.is_none();
         let saved = self.store(self.default_profile_path(), own)?;
         self.log.push(LogEntry::success(format!(
             "Saved default profile to {}",
@@ -1018,15 +1076,7 @@ impl App {
     /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
     /// searched for further on, where it can be part of an image.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
-        if data.is_empty() {
-            return Err("There is nothing to send.".into());
-        }
-        let mut command = data;
-        while let Some(rest) = command.strip_prefix(b"\x1B@") {
-            command = rest;
-        }
-        // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
-        rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())?;
+        check_data(data)?;
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
         // is full a tall image is accepted only as fast as it prints. Data
@@ -1336,6 +1386,19 @@ impl App {
             .map(|d| format!("{}: {}", d.label, self.settings.display(id)))
             .unwrap_or_else(|| id.to_string())
     }
+}
+
+/// Refuse data that [`App::write`] must not send.
+fn check_data(data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Err("There is nothing to send.".into());
+    }
+    let mut command = data;
+    while let Some(rest) = command.strip_prefix(b"\x1B@") {
+        command = rest;
+    }
+    // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
+    rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())
 }
 
 /// Sent bytes as hex for the log, with the prefix `TX`.
@@ -1655,6 +1718,11 @@ pub enum ProfileState {
     Unreadable,
 }
 
+/// Whether two records describe the same USB connection.
+fn same_path(a: &UsbPrinter, b: &UsbPrinter) -> bool {
+    rongta_usb::normalize_device_key(&a.path) == rongta_usb::normalize_device_key(&b.path)
+}
+
 /// A saved settings profile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -1707,11 +1775,19 @@ impl DecodedProfile {
     fn new(raw: &[u8]) -> Self {
         // A power failure can leave a file of NUL bytes.
         let blank = raw.iter().all(|b| *b == 0 || b.is_ascii_whitespace());
-        let (text, mut problems) = if blank {
+        let (mut text, mut problems) = if blank {
             Default::default()
         } else {
             profile_text(raw)
         };
+        let cut_off = cut_off_line(&text);
+        if let Some(line) = cut_off {
+            if !text.ends_with('\n') {
+                // The end of this value is missing too.
+                text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+            }
+            problems.push(format!("line {line}: the file ends here and other settings are missing"));
+        }
         let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
         // The lenient decoder lists the keys it skips on purpose before the
         // problems. The strict decoder accepts those keys and stops at the
@@ -1723,7 +1799,7 @@ impl DecodedProfile {
         problems.extend(messages.split_off(first_problem));
         let has_setting = text
             .lines()
-            .any(|line| !is_ini_comment(line) && line.contains('='));
+            .any(|line| ini_key(line).is_some());
         let state = if !problems.is_empty() {
             ProfileState::Partial
         } else if has_setting {
@@ -1744,6 +1820,30 @@ fn is_ini_comment(line: &str) -> bool {
     line.trim_start().starts_with([';', '#'])
 }
 
+/// The key of a `key=value` line.
+fn ini_key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once('=')?;
+    (!is_ini_comment(line)).then(|| key.trim())
+}
+
+/// The last line of a file that a save left unfinished. Until version 0.4.0
+/// a save wrote into the file itself, so a full disk or a crash could cut it
+/// off, and the missing settings would silently have their defaults. A save
+/// writes every setting and ends with an empty line. A file that somebody
+/// shortened on purpose usually has that line, or no format comment.
+fn cut_off_line(text: &str) -> Option<usize> {
+    let written_by_save = text.starts_with(rongta_settings::ini::FORMAT_MARKER);
+    let finished = ["\n\n", "\n\r\n"].iter().any(|end| text.ends_with(end));
+    if !written_by_save || finished {
+        return None;
+    }
+    let keys: Vec<&str> = text.lines().filter_map(ini_key).collect();
+    let missing = |d: &rongta_settings::SettingDef| !d.in_queue() && !keys.contains(&d.id);
+    // Without any key the file is reported as empty.
+    (!keys.is_empty() && rongta_settings::SETTING_DEFS.iter().any(missing))
+        .then(|| text.lines().count())
+}
+
 /// The text of a profile file: UTF-8, or UTF-16 with a byte order mark as
 /// Windows PowerShell and Notepad's "Unicode" write it. Lines that hold
 /// other bytes, such as an accented letter in a file saved as ANSI, are left
@@ -1752,10 +1852,13 @@ fn profile_text(raw: &[u8]) -> (String, Vec<String>) {
     fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
         let (units, rest) = bytes.as_chunks::<2>();
         let units: Vec<u16> = units.iter().map(|u| unit(*u)).collect();
-        match String::from_utf16(&units) {
-            Ok(text) if rest.is_empty() => (text, true),
-            _ => (String::from_utf16_lossy(&units), false),
+        let mut text = String::from_utf16_lossy(&units);
+        if !rest.is_empty() {
+            // Half a character: the file was cut off.
+            text.push(char::REPLACEMENT_CHARACTER);
         }
+        let valid = rest.is_empty() && String::from_utf16(&units).is_ok();
+        (text, valid)
     }
     let (text, valid) = match raw {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
@@ -1781,10 +1884,7 @@ fn profile_text(raw: &[u8]) -> (String, Vec<String>) {
         // An empty line keeps the line numbers of later messages right.
         lines.push("");
         if !is_ini_comment(line) {
-            let what = line
-                .split_once('=')
-                .and_then(|(key, _)| def(key.trim()))
-                .map_or("the line", |def| def.id);
+            let what = ini_key(line).and_then(def).map_or("the line", |def| def.id);
             problems.push(format!(
                 "line {}: {what} holds a character that is not saved as UTF-8",
                 index + 1
@@ -2987,6 +3087,54 @@ mod tests {
         let decoded = DecodedProfile::new(&cut[..cut.len() - 1]);
         assert_eq!(decoded.state, ProfileState::Partial);
         assert_eq!(text_of("wifi_ssid", &decoded.settings), "shop");
+        let cut = utf16le("[communication]\nwifi_ssid=shop");
+        let decoded = DecodedProfile::new(&cut[..cut.len() - 1]);
+        assert_eq!(decoded.state, ProfileState::Partial);
+        assert_eq!(text_of("wifi_ssid", &decoded.settings), "");
+    }
+
+    #[test]
+    fn a_save_that_was_cut_off_is_recognized() {
+        let whole = precious_profile();
+        assert!(whole.ends_with("\n\n"), "cut_off_line relies on this end");
+        let first_value = whole.find('=').unwrap();
+        let mut unnoticed = Vec::new();
+        for end in first_value + 1..whole.len() {
+            let decoded = DecodedProfile::new(&whole.as_bytes()[..end]);
+            // Only the last line breaks are missing.
+            let all_there = whole[end..].trim().is_empty();
+            if decoded.state == ProfileState::Complete && !all_there {
+                unnoticed.push(&whole[..end]);
+            }
+            // The value at the cut is never taken for the whole one.
+            for id in ["wifi_ssid", "wifi_key", "network_ip"] {
+                let value = text_of(id, &decoded.settings);
+                let default = text_of(id, &PrinterSettings::default());
+                let saved = text_of(id, &PrinterSettings::from_ini(&whole).unwrap());
+                assert!(all_there || value == default || value == saved, "{id}={value}");
+            }
+        }
+        // A cut exactly between two sections looks like a finished file.
+        assert!(unnoticed.iter().all(|t| t.ends_with("\n\n")), "{unnoticed:?}");
+        // Files that people wrote or shortened are not cut off.
+        let marker = rongta_settings::ini::FORMAT_MARKER;
+        for text in [
+            "[base]\ndensity=3".to_string(),
+            format!("{marker}\n[base]\ndensity=3\n\n"),
+            format!("{marker}\r\n[base]\r\ndensity=3\r\n\r\n"),
+            whole.trim_end().to_string(),
+        ] {
+            let decoded = DecodedProfile::new(text.as_bytes());
+            assert_eq!(decoded.state, ProfileState::Complete, "{text}: {:?}", decoded.problems);
+            assert_eq!(decoded.settings.get_u32("density"), 3);
+        }
+
+        let half = &whole.as_bytes()[..whole.len() / 2];
+        let (mut app, _, _) = app_with_profile("cut-off", half);
+        assert!(app.load_warnings[0].contains("the file ends here"), "{:?}", app.load_warnings);
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), half);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
     #[test]
@@ -3203,6 +3351,80 @@ mod tests {
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.selected_printer().unwrap().port_name, "RongtaUSB PORT:SN-B2");
         assert!(!app.has_unsaved_changes());
+    }
+
+    /// Twins as `rongta_usb::enumerate` lists them: named after their USB
+    /// connection because the serial number does not tell them apart.
+    fn twin(instance: &str) -> UsbPrinter {
+        let mut printer = printer_at(Some("A1"), instance);
+        printer.id = printer.instance_id();
+        printer.port_name = printer.id.port_name();
+        printer.serial_conflict = true;
+        printer
+    }
+
+    #[test]
+    fn a_second_printer_with_the_same_serial_does_not_take_the_selection() {
+        let first = || printer_at(Some("A1"), "5&1&0&1");
+        for edited in [false, true] {
+            let dir = temp_dir("twin");
+            let mut app = App::new(&dir);
+            let mut backend = MockBackend::new(vec![first()]);
+            app.refresh(&mut backend).unwrap();
+            app.set_setting("density", SettingValue::Number(3)).unwrap();
+            app.save_settings().unwrap();
+            if edited {
+                app.set_setting("density", SettingValue::Number(9)).unwrap();
+            }
+            // The twin is listed first.
+            backend.printers = vec![twin("5&1&0&2"), twin("5&1&0&1")];
+            app.log.clear();
+            app.refresh(&mut backend).unwrap();
+            let now = app.selected_printer().unwrap().clone();
+            assert_eq!(now.instance, "5&1&0&1");
+            assert!(app.log.iter().any(|e| e.message.contains("is now identified as")));
+            assert!(!app.log.iter().any(|e| e.message.contains("no longer connected")));
+            assert_eq!(app.has_unsaved_changes(), edited);
+            if edited {
+                assert_eq!(app.settings.get_u32("density"), 9);
+                app.save_settings().unwrap();
+                assert_eq!(app.load_settings_for(&now.port_name).unwrap().get_u32("density"), 9);
+                assert!(app.other_identity_profile().is_none());
+            } else {
+                // The other name's profile can be the twin's: only offered.
+                assert_eq!(app.settings, PrinterSettings::default());
+                let other = app.other_identity_profile().unwrap();
+                assert_eq!(other.path, dir.join("RongtaUSB_PORT_SN-A1.ini"));
+                assert!(app.log.iter().any(|e| e.message.contains("They were not loaded")));
+                app.use_profile(other);
+                assert!(app.has_unsaved_changes());
+                assert_eq!(app.settings.get_u32("density"), 3);
+                app.save_settings().unwrap();
+                assert!(app.other_identity_profile().is_none());
+            }
+            // The profile under the serial number is still there, and is used
+            // again once the twin is gone.
+            backend.printers = vec![first()];
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+            assert_eq!(app.settings.get_u32("density"), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_default_profile_does_not_save_the_edits_of_a_disconnected_printer() {
+        let (mut app, mut backend) = app_with_one("default-disconnected");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        backend.printers.clear();
+        app.refresh(&mut backend).unwrap();
+        app.save_default_settings().unwrap();
+        assert!(app.has_unsaved_changes());
+        backend.printers = vec![printer("A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        assert!(app.has_unsaved_changes());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
     #[test]
