@@ -13,7 +13,8 @@ use crate::files;
 /// The paper, and what can be done instead of printing on it.
 #[derive(Args, Debug)]
 pub(crate) struct PaperOptions {
-    /// Width of the paper in millimetres.
+    /// Width of the paper in millimetres. The saved settings of the printer are
+    /// not used here.
     #[arg(long, value_name = "MM", value_enum, default_value_t = PaperArg::Mm80)]
     pub(crate) paper: PaperArg,
     /// Draw the paper as a PNG picture into this file (overwritten), and send
@@ -31,9 +32,11 @@ impl PaperOptions {
         let Some(file) = &self.preview else {
             return Ok(());
         };
-        if file == "-" && (self.send.dry_run || self.send.output.as_deref() == Some("-")) {
+        // Each of them says on stdout what it wrote.
+        if file == "-" && self.send.diverts() || self.send.output.as_deref() == Some("-") {
             return Err(Failure::usage(
-                "only one of --preview, --output and --dry-run can write to stdout",
+                "`-` for stdout cannot be used when --preview is combined with --output or \
+                 --dry-run. Name a file",
             ));
         }
         files::check_binary(file)

@@ -35,7 +35,7 @@ pub(crate) fn deliver(
 /// List `data` or write it to a file. `check` runs before the file is written:
 /// what would be refused must not end up in a file that looks usable.
 ///
-/// A command that comes here must not have looked for a printer.
+/// A command that comes here must not have opened a printer.
 pub(crate) fn divert(
     options: &SendOptions,
     data: &[u8],

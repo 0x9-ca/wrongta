@@ -245,11 +245,19 @@ fn a_preview_is_a_picture_and_sends_nothing() {
         );
         std::fs::remove_file(&file).unwrap();
     }
-    tool.fails(
-        &["text", "x", "--preview", "-", "--dry-run"],
-        2,
-        "only one of",
-    );
+    let file = file.to_str().unwrap();
+    for args in [
+        ["--preview", "-", "--dry-run", "--quiet"],
+        ["--preview", "-", "--output", file],
+        ["--preview", file, "--output", "-"],
+    ] {
+        tool.fails(&[&["text", "x"], &args[..]].concat(), 2, "Name a file");
+    }
+    // Both in files is fine.
+    let bytes = tool.file("page.bin");
+    let both = ["--preview", file, "--output", bytes.to_str().unwrap()];
+    tool.ok(&[&["text", "x"], &both[..]].concat());
+    assert!(std::path::Path::new(file).exists() && bytes.exists());
 }
 
 #[test]
