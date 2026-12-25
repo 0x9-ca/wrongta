@@ -234,12 +234,20 @@ impl RongtaGui {
         attempt: LogoAttempt,
         storage_error: Option<String>,
     ) {
-        let prefix = if self.is_selected(&printer) {
+        // The printer can have got another name since, and its draft with it.
+        let key = JobKey::device(&printer);
+        let port = self
+            .logo_drafts
+            .iter()
+            .find(|(_, draft)| draft.writing.as_ref().is_some_and(|(job, _)| *job == key))
+            .map_or_else(|| printer.port_name.clone(), |(port, _)| port.clone());
+        let selected = self.app.selected_printer();
+        let prefix = if selected.is_some_and(|p| p.port_name == port) {
             String::new()
         } else {
             format!("This result is for {}. ", self.printer_name(&printer))
         };
-        let draft = self.logo_drafts.entry(printer.port_name).or_default();
+        let draft = self.logo_drafts.entry(port).or_default();
         draft.writing = None;
         if let Some(error) = attempt.failure {
             let possibly_sent = !matches!(error, StoredLogoError::NotSent(_));
@@ -608,7 +616,7 @@ impl RongtaGui {
 mod tests {
     use super::super::dialogs::Confirm;
     use super::super::jobs::run_device_op;
-    use super::super::testing::{draw_once, logo_gui, sim, sized};
+    use super::super::testing::{draw_once, logo_gui, sim, sized, without_twin};
     use super::*;
     use crate::pages::testing::dropped;
     use egui::Color32;
@@ -1087,6 +1095,44 @@ mod tests {
             .entries()
             .is_empty());
         assert!(gui.logo_drafts[&other].dirty);
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    /// The other printer with its serial number is unplugged while it stores
+    /// the logos.
+    #[test]
+    fn a_logo_upload_ends_for_a_printer_that_got_another_name() {
+        let (mut gui, first, _) = logo_gui("logo_renamed");
+        let list = gui.logo_drafts[&first].list.clone();
+        let printers = gui.app.printers.clone();
+        let before = printers[2].port_name.clone();
+        gui.select_printer(2);
+        gui.logo_drafts.insert(
+            before.clone(),
+            LogoDraft {
+                list,
+                dirty: true,
+                ..Default::default()
+            },
+        );
+        arm_logo(&mut gui, LogoAction::Upload);
+        gui.confirm_logos();
+        gui.printers_read("Refresh", without_twin(&printers));
+        let now = gui.app.selected_printer().unwrap().port_name.clone();
+        assert_ne!(now, before);
+        let waiting = "Wrongta is waiting for the printer";
+        assert!(logo_text(&mut gui, &egui::Context::default()).contains(waiting));
+
+        gui.poll_jobs();
+        assert!(gui.app.last_error.is_none(), "{:?}", gui.app.last_error);
+        assert!(!gui.logo_drafts.contains_key(&before));
+        let text = logo_text(&mut gui, &egui::Context::default());
+        assert!(!text.contains(waiting), "{text}");
+        assert!(!text.contains("have not been uploaded yet"), "{text}");
+        assert!(row_button(&mut gui, "Print logo 1"));
+        // It is the printer on screen, so its name is left out.
+        let message = &gui.toast.as_ref().unwrap().message;
+        assert!(message.starts_with("The printer accepted"), "{message}");
         std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }
 

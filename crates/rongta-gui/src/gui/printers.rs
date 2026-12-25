@@ -115,6 +115,7 @@ impl RongtaGui {
             port: p.port_name.clone(),
             name: self.printer_name(p),
         });
+        let shown = self.app.settings.clone();
         // App::refresh keeps the settings of a printer that went away, and
         // selects it again when it returns, only while there are unsaved
         // changes. Half-typed text and queue changes count as well here.
@@ -149,31 +150,47 @@ impl RongtaGui {
                 }
             }
         }
+        let mut renamed = false;
         if let (Some(before), Some(now)) = (&before, self.app.selected_printer()) {
             if gone.is_none() && now.port_name != before.port {
                 // The same printer under another name (its serial number is
-                // no longer unique): what belongs to it moves along.
+                // no longer unique, or is again): what belongs to it moves
+                // along.
+                renamed = true;
                 let port = now.port_name.clone();
                 if let Some(draft) = self.logo_drafts.remove(&before.port) {
                     if draft.has_own_content() {
                         self.logo_drafts.insert(port.clone(), draft);
                     }
                 }
-                self.loaded_port = Some(port);
-                self.report_profile_problem();
+                if unsaved {
+                    // The settings shown stay with the printer.
+                    self.loaded_port = Some(port);
+                }
+                // Otherwise those of the new name were loaded, and
+                // selection_changed() treats them as another printer's.
             }
         }
         if armed_printer.is_some_and(|printer| !self.is_selected(&printer)) {
             self.pending_group = None;
         }
         self.selection_changed();
-        if let (Some(gone), Some(now)) = (gone, self.app.selected_printer()) {
+        let message = match (gone, self.app.selected_printer()) {
             // Buttons that print now mean another printer.
-            let message = format!(
+            (Some(gone), Some(now)) => Some(format!(
                 "{} is no longer connected. {} is selected now.",
                 gone.name,
                 self.printer_name(now)
-            );
+            )),
+            // Buttons that send settings now send others.
+            (None, Some(now)) if renamed && self.app.settings != shown => Some(format!(
+                "Wrongta identifies {} by another name now, so other settings are shown for it. \
+                 Check them on the page Settings.",
+                self.printer_name(now)
+            )),
+            _ => None,
+        };
+        if let Some(message) = message {
             self.app.log.push(LogEntry::info(message.clone()));
             self.toast(message, false);
         }
@@ -388,6 +405,7 @@ mod tests {
     use super::super::style::warning_text;
     use super::super::testing::{
         contrast, demo_gui, draw_once, on_usb_ports, queue_gui, relist, rongta_queue, sized,
+        without_twin,
     };
     use super::*;
     use egui::Color32;
@@ -534,6 +552,56 @@ mod tests {
         // Nothing to say when the same printer stays.
         gui.printers_read("Refresh", vec![printers[1].clone()]);
         assert!(gui.toast.is_none());
+    }
+
+    /// Its settings are saved under the name it has without the second
+    /// printer. Both have the same serial number.
+    #[test]
+    fn a_printer_that_gets_another_name_shows_the_settings_of_that_name() {
+        let mut gui = demo_gui("renamed");
+        let both = gui.app.printers.clone();
+        let alone = without_twin(&both);
+        let density = |gui: &RongtaGui| gui.app.settings.get_u32("density");
+        gui.printers_read("Refresh", alone.clone());
+        gui.select_printer(1);
+        gui.app
+            .set_setting("density", SettingValue::Number(3))
+            .unwrap();
+        assert!(gui.save_settings());
+        gui.toast = None;
+
+        // The question is about the settings shown until now.
+        gui.confirm = Some(Confirm::ReplaceExport("settings.ini".into()));
+        gui.printers_read("Refresh", both.clone());
+        assert_eq!(gui.app.selected, Some(2));
+        assert_eq!(gui.confirm, None);
+        assert_eq!(density(&gui), 8);
+        assert_eq!(gui.app.settings.get_u32("paper_width"), 58, "an RP58");
+        assert!(!gui.has_unsaved_edits());
+        assert!(gui.other_profile.is_some(), "the saved ones are offered");
+        let message = gui.toast.take().expect("a message").message;
+        assert!(
+            message.contains("other settings are shown for it"),
+            "{message}"
+        );
+        // Nothing new happens at the next Refresh, and the offer stays.
+        gui.printers_read("Refresh", both.clone());
+        assert!(gui.other_profile.is_some() && gui.toast.is_none());
+
+        // The second printer is unplugged.
+        gui.printers_read("Refresh", alone);
+        assert_eq!(density(&gui), 3);
+        assert!(gui.other_profile.is_none());
+        assert!(gui.toast.take().is_some());
+
+        // Unsaved changes stay with the printer.
+        gui.edit_setting("density", SettingValue::Number(5))
+            .unwrap();
+        gui.printers_read("Refresh", both);
+        assert_eq!(gui.app.selected, Some(2));
+        assert_eq!(density(&gui), 5);
+        assert!(gui.app.has_unsaved_changes() && gui.toast.is_none());
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
     #[test]
