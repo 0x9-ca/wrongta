@@ -29,9 +29,12 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 
 [dependencies]
 rongta-app = { path = "../rongta-app" }
+rongta-image = { path = "../rongta-image" }
 rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-driver = { path = "../rongta-driver" }
 rongta-monreg = { path = "../rongta-monreg" }
 rongta-usb = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
