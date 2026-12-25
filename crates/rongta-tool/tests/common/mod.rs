@@ -7,9 +7,15 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+use rongta_app::emulator::{Emulator, EmulatorEvent, EmulatorOptions};
 
 pub struct Tool {
     dir: PathBuf,
@@ -69,6 +75,27 @@ impl Tool {
         run.out
     }
 
+    /// Run a command that has to succeed and return the bytes on its stdout.
+    pub fn bytes(&self, args: &[&str]) -> Vec<u8> {
+        let output = self.command(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    }
+
+    /// Run a command with `input` on stdin.
+    pub fn run_with(&self, args: &[&str], input: &[u8]) -> Run {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A program that stops before it reads everything closes the pipe.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        Run::from(child.wait_with_output().unwrap())
+    }
+
     /// Run a command that has to fail with `code`, print nothing on stdout,
     /// and say `text` on stderr.
     pub fn fails(&self, args: &[&str], code: i32, text: &str) -> Run {
@@ -93,6 +120,76 @@ impl Tool {
 impl Drop for Tool {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A virtual printer on the network that keeps what it is sent.
+pub struct Printer {
+    emulator: Emulator,
+    documents: Receiver<Vec<u8>>,
+}
+
+impl Printer {
+    pub fn new() -> Self {
+        let (sender, documents) = channel();
+        let mut open = std::collections::HashMap::new();
+        let options = EmulatorOptions {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..EmulatorOptions::default()
+        };
+        let emulator = Emulator::start(options, move |event| match event {
+            EmulatorEvent::Data { connection, bytes } => {
+                let document: &mut Vec<u8> = open.entry(connection).or_default();
+                document.extend_from_slice(bytes);
+            }
+            EmulatorEvent::Closed { connection, .. } => {
+                let document = open.remove(&connection).unwrap_or_default();
+                let _ = sender.send(document);
+            }
+            _ => {}
+        });
+        Printer {
+            emulator: emulator.unwrap(),
+            documents,
+        }
+    }
+
+    /// The value for `--host`.
+    pub fn host(&self) -> String {
+        self.emulator.local_addr().to_string()
+    }
+
+    /// The next document.
+    pub fn document(&self) -> Vec<u8> {
+        self.documents
+            .recv_timeout(Duration::from_secs(10))
+            .expect("nothing was printed")
+    }
+
+    /// Whether everything that was printed has been looked at.
+    pub fn is_done(&self) -> bool {
+        self.documents.try_recv().is_err()
+    }
+}
+
+/// An address that notices when a program connects to it.
+pub struct Untouched(TcpListener);
+
+impl Untouched {
+    pub fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Untouched(listener)
+    }
+
+    pub fn host(&self) -> String {
+        self.0.local_addr().unwrap().to_string()
+    }
+
+    /// Fail if a connection was made. The system accepts it without help of
+    /// the listener, so it is still there after the other program ended.
+    pub fn check(&self, args: &[&str]) {
+        assert!(self.0.accept().is_err(), "{args:?} opened a connection");
     }
 }
 

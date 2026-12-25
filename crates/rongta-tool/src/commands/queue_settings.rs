@@ -119,7 +119,7 @@ fn export(names: &[String], scope: Scope, file: &str) -> Outcome {
         .find(|queue| queue.name == *name)
         .ok_or_else(|| format!("the print queue {name:?} was removed at this moment"))?;
     let bundle = Bundle::from_queue(QueueBackup::read(queue, scope)?);
-    files::write(file, &bundle.to_text(false))?;
+    files::write(file, bundle.to_text(false))?;
     output::document(object! { "file" => file, "queue" => name });
     Ok(())
 }

@@ -6,6 +6,7 @@
 //! the command act on another printer than the one named.
 
 use rongta_app::net::{NetAddress, NetBackend};
+use rongta_app::raw_queue::QueueBackend;
 use rongta_app::sim::{demo_printers, Sim, SimBackend, SimState};
 use rongta_app::{default_settings_dir, App, Backend, UsbBackend};
 use rongta_driver::queues::QueueInfo;
@@ -202,10 +203,13 @@ pub(crate) fn usb_printers() -> Result<Vec<UsbPrinter>, String> {
     UsbBackend.printers()
 }
 
-/// Not connected yet: `rongta_app` is about to get a backend that prints RAW
-/// documents through a queue. Until then the option is not in the help.
-fn queue_backend(_name: &str) -> Outcome<Box<dyn Backend>> {
-    Err("this version cannot send data through a Windows print queue".into())
+/// The way to a printer through its Windows queue. Only queues of a Rongta
+/// driver: the printer behind another one would print the commands as text.
+fn queue_backend(name: &str) -> Outcome<Box<dyn Backend>> {
+    let queues = crate::queues::rongta_queues()?;
+    let queue = crate::queues::find_queue(&queues, name)
+        .map_err(|failure| Failure::new(Kind::NoPrinter, failure.message))?;
+    Ok(Box::new(QueueBackend::new(queue.name.clone())))
 }
 
 /// A chosen printer and the way to reach it.

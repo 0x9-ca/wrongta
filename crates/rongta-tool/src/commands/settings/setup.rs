@@ -40,7 +40,7 @@ pub(crate) fn backup(cli: &Cli, target: &Target, args: &BackupArgs) -> Outcome {
     } else if !args.queue.no_queue {
         warning!("{}", no_queue_text(target));
     }
-    files::write(&args.file, &bundle.to_text(args.with_secrets))?;
+    files::write(&args.file, bundle.to_text(args.with_secrets))?;
     let left_out = left_out_secrets(&profile.device.app.settings, args.with_secrets);
     profile.document();
     output::document(object! {

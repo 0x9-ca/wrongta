@@ -1,7 +1,7 @@
-//! Files that a command writes where the user wants them.
+//! Files that a command reads and writes where the user wants them.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Failure, Outcome};
@@ -17,42 +17,55 @@ pub(crate) fn check(file: &str) -> Outcome {
     Ok(())
 }
 
-/// Write `text` to `file`, or to stdout for `-`.
-pub(crate) fn write(file: &str, text: &str) -> Outcome {
+/// [`check`] for data that is not text. Bytes on a terminal are of no use, and
+/// Windows refuses to show them.
+pub(crate) fn check_binary(file: &str) -> Outcome {
+    if file == "-" && !output::json() && io::stdout().is_terminal() {
+        return Err(Failure::usage(
+            "the file `-` is stdout, and the data cannot be shown on a terminal. Give a file \
+             name, or pass the output on with `|` or `>`. Nothing was done",
+        ));
+    }
+    check(file)
+}
+
+/// Write `data` to `file`, or to stdout for `-`.
+pub(crate) fn write(file: &str, data: impl AsRef<[u8]>) -> Outcome {
     if file == "-" {
-        output::raw(text.as_bytes());
+        output::raw(data.as_ref());
         return Ok(());
     }
-    replace(Path::new(file), text)?;
+    replace(Path::new(file), data)?;
     note!("wrote {file}");
     Ok(())
 }
 
-/// Write a file in one step: until the new text is complete the old one
+/// Write a file in one step: until the new data is complete the old file
 /// stays, and a program that reads the file never sees a part of it.
-pub(crate) fn replace(path: &Path, text: &str) -> Outcome {
+pub(crate) fn replace(path: &Path, data: impl AsRef<[u8]>) -> Outcome {
+    let data = data.as_ref();
     // A link stays, and the file it leads to is replaced.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let written = match fs::metadata(&target) {
         // Something like /dev/null or NUL. For a folder this gives the error.
-        Ok(found) if !found.is_file() => fs::write(&target, text),
+        Ok(found) if !found.is_file() => fs::write(&target, data),
         _ => {
             let mut name = target.clone().into_os_string();
             name.push(format!(".{}.tmp", std::process::id()));
-            replace_through(&PathBuf::from(name), &target, text)
+            replace_through(&PathBuf::from(name), &target, data)
         }
     };
     written.map_err(|e| format!("cannot write {}: {e}", path.display()).into())
 }
 
-fn replace_through(temporary: &Path, target: &Path, text: &str) -> io::Result<()> {
+fn replace_through(temporary: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
     // A file that somebody else put there is neither followed nor removed.
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temporary)?;
     let written = file
-        .write_all(text.as_bytes())
+        .write_all(data)
         .and_then(|()| file.sync_all());
     drop(file);
     let replaced = written.and_then(|()| fs::rename(temporary, target));
@@ -60,6 +73,34 @@ fn replace_through(temporary: &Path, target: &Path, text: &str) -> io::Result<()
         let _ = fs::remove_file(temporary);
     }
     replaced
+}
+
+/// Read `file`, or stdin for `-`. More than `most` bytes are an error, so that
+/// a wrong file or an endless pipe cannot fill the memory.
+pub(crate) fn read(file: &str, most: u64) -> Outcome<Vec<u8>> {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let input: &mut dyn Read = if file == "-" {
+            &mut io::stdin().lock()
+        } else {
+            &mut File::open(file)?
+        };
+        input.take(most + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > most {
+            let limit = most >> 20;
+            return Err(io::Error::other(format!("it is larger than {limit} MiB")));
+        }
+        Ok(data)
+    };
+    read().map_err(|e| format!("cannot read {}: {e}", source_name(file)).into())
+}
+
+/// `file` as the user knows it.
+pub(crate) fn source_name(file: &str) -> &str {
+    match file {
+        "-" => "stdin",
+        file => file,
+    }
 }
 
 #[cfg(test)]
@@ -80,7 +121,7 @@ mod tests {
         // The temporary file of another program is left alone.
         let taken = dir.join("taken.tmp");
         fs::write(&taken, "other").unwrap();
-        assert!(replace_through(&taken, &file, "third\n").is_err());
+        assert!(replace_through(&taken, &file, b"third\n").is_err());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "other");
         assert_eq!(fs::read_to_string(&file).unwrap(), "second\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
@@ -93,5 +134,16 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), "through the link\n");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_has_a_size_limit() {
+        let file = std::env::temp_dir().join(format!("wrongta-tool-read-{}", std::process::id()));
+        fs::write(&file, [b'x'; 100]).unwrap();
+        let path = file.to_str().unwrap();
+        assert_eq!(read(path, 100).unwrap().len(), 100);
+        assert!(read(path, 99).unwrap_err().message.contains("larger"));
+        fs::remove_file(&file).unwrap();
+        assert!(read(path, 100).unwrap_err().message.contains(path));
     }
 }

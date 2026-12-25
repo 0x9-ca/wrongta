@@ -1,13 +1,13 @@
-//! Commands that talk to the printer: `status`, `test`, `init`, `cut` and
-//! `send`.
+//! `status` and `query`: what the printer answers.
 
-use rongta_escpos::{CutMode, EscPos, StatusReport};
+use rongta_escpos::StatusReport;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, QueryArgs, SendOptions};
+use crate::delivery::divert;
 use crate::error::Outcome;
 use crate::json::{object, Json};
-use crate::output::{self, detail, note, out};
-use crate::safety::check_data;
+use crate::output::{self, detail, out};
+use crate::safety::{check_data, judge};
 use crate::target::Target;
 
 pub(crate) fn status(cli: &Cli, target: &Target) -> Outcome {
@@ -67,67 +67,43 @@ pub(crate) fn status_json(report: &StatusReport) -> Json {
     }
 }
 
-pub(crate) fn test(cli: &Cli, target: &Target) -> Outcome {
-    let mut esc = EscPos::new();
-    esc.init()
-        .align(rongta_escpos::Align::Center)
-        .bold(true)
-        .size(2, 2)
-        .line("RONGTA")
-        .size(1, 1)
-        .bold(false)
-        .line("Printer test")
-        .line("========================")
-        .align(rongta_escpos::Align::Left)
-        .line("1234567890 ABCDEFGHIJ")
-        .line("ESC/POS test page")
-        .feed(2)
-        .cut(CutMode::Partial);
-    send(cli, target, esc.as_bytes())
-}
-
-pub(crate) fn init(cli: &Cli, target: &Target) -> Outcome {
-    let mut esc = EscPos::new();
-    esc.init();
-    send(cli, target, esc.as_bytes())
-}
-
-pub(crate) fn cut(cli: &Cli, target: &Target, feed: u8, mode: CutMode) -> Outcome {
-    let mut esc = EscPos::new();
-    esc.feed(feed).cut(mode);
-    send(cli, target, esc.as_bytes())
-}
-
-pub(crate) fn send_raw(
-    cli: &Cli,
-    target: &Target,
-    hex: Option<&str>,
-    text: Option<&str>,
-    yes: bool,
-) -> Outcome {
-    let data = match (hex, text) {
-        (Some(hex), _) => rongta_app::parse_hex(hex)?,
-        (None, Some(text)) => text.as_bytes().to_vec(),
-        (None, None) => return Err("give --hex or --text".into()),
-    };
+/// Send a question and print the answer.
+pub(crate) fn query(cli: &Cli, target: &Target, args: &QueryArgs) -> Outcome {
+    let data = rongta_app::parse_hex(&args.hex)?;
     if data.is_empty() {
         return Err("nothing to send".into());
     }
-    check_data(&data, yes)?;
-    send(cli, target, &data)
+    if args.dry_run {
+        let options = SendOptions {
+            dry_run: true,
+            ..SendOptions::default()
+        };
+        return divert(&options, &data, judge);
+    }
+    check_data(target, &data, args.yes)?;
+    let mut device = target.device(cli)?;
+    let wait = cli.timeout();
+    let answer = device.run(|app, backend| app.query_raw(backend, &data, wait))?;
+    let hex: Vec<String> = answer.iter().map(|b| format!("{b:02X}")).collect();
+    let (hex, text) = (hex.join(" "), readable(&answer));
+    out!("{hex}");
+    out!("{text:?}");
+    output::document(object! {
+        "printer" => &device.app.require_printer()?.port_name,
+        "bytes" => answer.len(),
+        "hex" => hex,
+        "text" => text,
+    });
+    Ok(())
 }
 
-/// Send `data` to the chosen printer. Data from the user has to pass
-/// [`check_data`] first.
-pub(crate) fn send(cli: &Cli, target: &Target, data: &[u8]) -> Outcome {
-    let mut device = target.device(cli)?;
-    let printer = device.app.require_printer()?.port_name.clone();
-    device.run(|app, backend| app.write(backend, data))?;
-    output::document(object! { "printer" => &printer, "bytes_sent" => data.len() });
-    if target.is_simulated() {
-        note!("simulated: {} bytes for {printer}, nothing was printed", data.len());
-    }
-    Ok(())
+/// The letters of an answer. Everything else is a dot.
+fn readable(answer: &[u8]) -> String {
+    let letter = |byte: &u8| match byte {
+        b' '..=b'~' => char::from(*byte),
+        _ => '.',
+    };
+    answer.iter().map(letter).collect()
 }
 
 #[cfg(test)]

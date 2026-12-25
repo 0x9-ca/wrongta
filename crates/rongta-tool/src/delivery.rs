@@ -1,0 +1,84 @@
+//! The last step of every command that sends data: send it, or do what
+//! `--dry-run` and `--output` ask for instead.
+
+use crate::cli::{Cli, SendOptions};
+use crate::error::Outcome;
+use crate::files;
+use crate::json::object;
+use crate::listing::{self, holds_password, Passwords};
+use crate::output::{self, note};
+use crate::safety::{check_data, judge};
+use crate::target::{Device, Target};
+
+/// Check `data` and send it to the chosen printer. `yes` confirms data that
+/// changes the printer.
+pub(crate) fn deliver(
+    cli: &Cli,
+    target: &Target,
+    options: &SendOptions,
+    data: &[u8],
+    yes: bool,
+) -> Outcome {
+    options.check()?;
+    if options.diverts() {
+        return divert(options, data, judge);
+    }
+    check_data(target, data, yes)?;
+    let mut device = target.device(cli)?;
+    write(&mut device, data)?;
+    report_sent(target, &device, data.len())
+}
+
+/// List `data` or write it to a file. `check` runs before the file is written:
+/// what would be refused must not end up in a file that looks usable.
+///
+/// A command that comes here must not have looked for a printer.
+pub(crate) fn divert(
+    options: &SendOptions,
+    data: &[u8],
+    check: impl FnOnce(&[u8]) -> Outcome,
+) -> Outcome {
+    if options.dry_run {
+        listing::print(data, Passwords::Hide);
+    } else {
+        output::document(object! { "bytes" => data.len() });
+    }
+    check(data)?;
+    if let Some(file) = &options.output {
+        files::write(file, data)?;
+    }
+    output::document(object! { "sent" => false });
+    // `-` leaves stdout to the bytes.
+    if options.output.as_deref() != Some("-") {
+        note!("{} bytes, nothing was sent", data.len());
+    }
+    Ok(())
+}
+
+/// Send `data`, which was checked, in one piece.
+pub(crate) fn write(device: &mut Device, data: &[u8]) -> Outcome {
+    device.run(|app, backend| {
+        if holds_password(data) {
+            app.write_private(backend, data)
+        } else {
+            app.write(backend, data)
+        }
+    })
+}
+
+/// Say what is known after `bytes` bytes were sent. A printer on USB took them,
+/// which needs no words.
+pub(crate) fn report_sent(target: &Target, device: &Device, bytes: usize) -> Outcome {
+    let printer = &device.app.require_printer()?.port_name;
+    output::document(object! { "printer" => printer, "sent" => true, "bytes_sent" => bytes });
+    if target.is_simulated() {
+        note!("simulated: {bytes} bytes for {printer}, nothing was printed");
+    }
+    if let Some(queue) = rongta_app::raw_queue::queue_name(device.app.require_printer()?) {
+        note!(
+            "Windows has taken the document for the queue {queue}. `wrongta-tool jobs` shows \
+             whether it prints"
+        );
+    }
+    Ok(())
+}

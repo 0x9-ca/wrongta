@@ -4,9 +4,11 @@
 //! would store both under one id (there is a test for that).
 
 mod queues;
+mod send;
 mod settings;
 
 pub(crate) use queues::*;
+pub(crate) use send::*;
 pub(crate) use settings::*;
 
 use std::time::Duration;
@@ -15,7 +17,6 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgMatches, Args, Parser, Subcommand};
 use rongta_app::net::NetAddress;
 use rongta_app::sim::SimState;
-use rongta_escpos::CutMode;
 
 use crate::error::EXIT_STATUS_HELP;
 use crate::target::Accepts;
@@ -58,16 +59,17 @@ pub(crate) struct Cli {
     /// noticed.
     #[arg(long, global = true, value_name = "ADDRESS[:PORT]", help_heading = TARGET)]
     pub(crate) host: Option<NetAddress>,
-    /// Send through this Windows print queue instead of directly to the
-    /// printer.
+    /// Print through this Windows print queue, as `queues` lists it, instead of
+    /// sending directly to the printer. Windows then prints one document after
+    /// the other. Only for commands that send data: nothing can be read from
+    /// the printer this way.
     // The positional QUEUE of other commands has the name `queue`.
     #[arg(
         long = "queue",
         id = "target_queue",
         global = true,
         value_name = "NAME",
-        help_heading = TARGET,
-        hide = true
+        help_heading = TARGET
     )]
     pub(crate) queue: Option<String>,
     /// Use one made-up printer in this state instead of a real one, to try
@@ -155,37 +157,40 @@ pub(crate) enum Command {
     Status,
     /// Print a short ESC/POS test receipt and cut (not the printer's
     /// built-in self test, which only the GUI sends).
-    Test,
+    Test(SendOptions),
     /// Initialize the printer (ESC @).
-    Init,
+    Init(SendOptions),
     /// Feed paper and cut.
-    Cut {
-        /// Lines to feed before the cut (0-255).
-        #[arg(long, default_value_t = 1)]
-        feed: u8,
-        /// Cut type.
-        #[arg(long, value_enum, default_value_t = CutArg::Partial)]
-        mode: CutArg,
-    },
-    /// Send raw bytes: hex ("1b 40 0a") or text.
+    Cut(CutArgs),
+    /// Feed paper.
+    Feed(FeedArgs),
+    /// Open the cash drawer.
+    ///
+    /// Sends the same pulse of 50 ms as the cash drawer setting of the Windows
+    /// driver. Not tested on the RP332.
+    Drawer(DrawerArgs),
+    /// Beep. Not tested on the RP332.
+    Beep(BeepArgs),
+    /// Send raw bytes: hex ("1b 40 0a"), text or a file.
     ///
     /// The data is checked first. A command that is forbidden or incomplete
     /// is refused. Commands that change the printer's settings or memory or
-    /// act at once need --yes or a yes on the terminal.
-    Send {
-        /// Bytes with two hex digits each. Spaces and commas between them are
-        /// ignored; "0x" is not accepted (e.g. "1b 40 0a" or "1B400A").
-        #[arg(long, conflicts_with = "text", required_unless_present = "text")]
-        hex: Option<String>,
-        /// Text sent as its raw UTF-8 bytes, without code-page conversion
-        /// and without a trailing line feed.
-        #[arg(long)]
-        text: Option<String>,
-        /// Send commands that change the printer or act at once without
-        /// asking.
-        #[arg(long)]
-        yes: bool,
-    },
+    /// act at once need --yes or a yes on the terminal. `decode` shows what a
+    /// file does.
+    Send(SendArgs),
+    /// Send bytes and show the printer's answer.
+    ///
+    /// "1d 49 43" asks for the name of the model. The answer is printed as hex
+    /// and as text. Without an answer within --timeout the exit status is 4.
+    /// A printer can print a question that it does not know as text.
+    Query(QueryArgs),
+    /// List the commands in printer data: a file, stdin or hex. Nothing is
+    /// sent.
+    ///
+    /// Every line has the position, the bytes as printer manuals write them,
+    /// and the meaning. Warnings name what `send` would ask about or refuse.
+    /// The passwords in Wi-Fi codes are shown.
+    Decode(DataSource),
     /// Show the printer's manufacturer, model and serial (parsed from its
     /// IEEE-1284 ID), VID/PID, device path and port.
     Id,
@@ -397,14 +402,20 @@ impl Command {
             Command::Gui { .. } | Command::SupportReport { .. } => Accepts::USB,
             Command::Settings(args) => args.action.accepts(),
             Command::Status
+            | Command::Query(_)
             | Command::Check(_)
             | Command::Doctor
             | Command::Backup(_)
             | Command::Restore(_) => Accepts::ANSWERS,
-            Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
-                Accepts::DATA
-            }
+            Command::Test(_)
+            | Command::Init(_)
+            | Command::Cut(_)
+            | Command::Feed(_)
+            | Command::Drawer(_)
+            | Command::Beep(_)
+            | Command::Send(_) => Accepts::DATA,
             Command::Monitor { .. }
+            | Command::Decode(_)
             | Command::Install(_)
             | Command::Identify { .. }
             | Command::SerialFlag { .. }
@@ -525,21 +536,6 @@ pub(crate) enum MonitorAction {
     /// registered. The exit status is 0 either way. The vendor's monitor has
     /// the same name.
     Status,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy)]
-pub(crate) enum CutArg {
-    Full,
-    Partial,
-}
-
-impl From<CutArg> for CutMode {
-    fn from(v: CutArg) -> Self {
-        match v {
-            CutArg::Full => CutMode::Full,
-            CutArg::Partial => CutMode::Partial,
-        }
-    }
 }
 
 /// Parse a command line without the program name.
@@ -708,6 +704,8 @@ mod tests {
         assert!(parse(&["send", "--hex", "1b", "--text", "x"]).is_err());
         assert!(parse(&["send", "--text", "x"]).is_ok());
         assert!(parse(&["send", "--hex", "1b 40"]).is_ok());
+        assert!(parse(&["send", "--file", "-", "--output", "x"]).is_ok());
+        assert!(parse(&["send", "--file", "-", "--text", "x"]).is_err());
     }
 
     #[test]

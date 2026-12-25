@@ -63,16 +63,21 @@ pub(crate) fn confirm(question: &str) -> bool {
 /// option of that name) or a "yes" on the terminal. Anything else is an
 /// error, so that the caller stops.
 pub(crate) fn consent(question: &str, yes: bool) -> Outcome {
-    if yes {
+    consent_by_option(question, "--yes", yes)
+}
+
+/// [`consent`] with an option of another name.
+pub(crate) fn consent_by_option(question: &str, option: &str, given: bool) -> Outcome {
+    if given {
         return Ok(());
     }
     match ask(question) {
         Answer::Yes => Ok(()),
         Answer::No => Err("cancelled, nothing was done".into()),
-        Answer::NoTerminal => Err(Failure::usage(
+        Answer::NoTerminal => Err(Failure::usage(format!(
             "nothing was done: this needs a confirmation, and there is no terminal to ask on. Add \
-             --yes to confirm it on the command line",
-        )),
+             {option} to confirm it on the command line"
+        ))),
     }
 }
 

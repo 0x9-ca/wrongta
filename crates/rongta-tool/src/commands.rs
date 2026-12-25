@@ -1,10 +1,12 @@
 //! The commands, one module per group.
 
+mod actions;
 mod device;
 mod driver;
 mod gui;
 mod health;
 mod identify;
+mod inspect;
 mod install;
 mod jobs;
 mod printers;
@@ -17,6 +19,10 @@ use crate::cli::{Cli, Command, PortsAction};
 use crate::error::{Failure, Outcome};
 use crate::output;
 use crate::target::Target;
+
+/// Largest file with printer data that is read. The longest receipt that this
+/// program makes is as large.
+const MAX_DATA: u64 = 16 << 20;
 
 /// Run the command, which the user typed as `name`. The result is the exit
 /// status.
@@ -37,12 +43,15 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
             None | Some(PortsAction::List) => printers::ports(target),
         },
         Command::Status => device::status(cli, target),
-        Command::Test => device::test(cli, target),
-        Command::Init => device::init(cli, target),
-        Command::Cut { feed, mode } => device::cut(cli, target, *feed, (*mode).into()),
-        Command::Send { hex, text, yes } => {
-            device::send_raw(cli, target, hex.as_deref(), text.as_deref(), *yes)
-        }
+        Command::Test(options) => actions::test(cli, target, options),
+        Command::Init(options) => actions::init(cli, target, options),
+        Command::Cut(args) => actions::cut(cli, target, args),
+        Command::Feed(args) => actions::feed(cli, target, args),
+        Command::Drawer(args) => actions::drawer(cli, target, args),
+        Command::Beep(args) => actions::beep(cli, target, args),
+        Command::Send(args) => actions::send(cli, target, args),
+        Command::Query(args) => device::query(cli, target, args),
+        Command::Decode(source) => inspect::decode(source),
         Command::Monitor { action } => uninstall::monitor(action),
         Command::Gui { demo } => gui::launch(target, *demo),
         Command::Install(args) => install::install(args),
