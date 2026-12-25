@@ -2,11 +2,15 @@
 //! tests of the layout go through it, so that a new page or tab cannot be
 //! forgotten there.
 
+use std::path::PathBuf;
+
 use eframe::egui;
+use rongta_app::backup::SettingChange;
 use rongta_settings::Section;
 
 use super::dialogs::Confirm;
 use super::page_host::own_page;
+use super::profile::Import;
 use super::settings_page::{settings_tabs, tab_label, Part, QUEUE_TAB};
 use super::{RongtaGui, Tab};
 
@@ -79,6 +83,32 @@ impl RongtaGui {
 /// tabs.
 const SIZES: [egui::Vec2; 2] = [egui::vec2(1180.0, 760.0), egui::vec2(300.0, 187.0)];
 
+/// Every question over the window, with content of a usual length.
+pub(super) fn questions() -> Vec<Confirm> {
+    let path = PathBuf::from("C:/Users/somebody/Documents/rongta-settings.ini");
+    let change = SettingChange {
+        id: "paper_width",
+        label: "Paper width",
+        before: "80 mm (576 dots)".into(),
+        after: "58 mm (384 dots)".into(),
+    };
+    vec![
+        Confirm::SwitchPrinter("port".into(), "Kitchen".into()),
+        Confirm::LoadSettings,
+        Confirm::ReplaceExport(path.clone()),
+        Confirm::Import(Box::new(Import {
+            path,
+            settings: Default::default(),
+            changes: vec![change; 30],
+            problems: vec!["line 7: no such setting".into()],
+            notes: Vec::new(),
+        })),
+        Confirm::RemoveQueues,
+        Confirm::Close,
+        Confirm::Closing,
+    ]
+}
+
 /// Draw every page, every tab and every dialog without a window; used by
 /// `--self-check` and tests.
 pub(crate) fn self_check(demo: bool) -> Result<(), String> {
@@ -106,20 +136,16 @@ pub(crate) fn self_check(demo: bool) -> Result<(), String> {
             }
             draw(&mut gui);
         }
-        // The question about another printer goes away by itself when nothing
-        // is unsaved.
-        gui.app.dirty = true;
-        for confirm in [
-            Confirm::SwitchPrinter(String::new(), String::new()),
-            Confirm::LoadSettings,
-            Confirm::ReplaceExport(Default::default()),
-            Confirm::RemoveQueues,
-            Confirm::Close,
-        ] {
-            gui.confirm = Some(confirm);
-            draw(&mut gui);
+        for confirm in questions() {
+            // Not through `confirm`, because a question with nothing to ask
+            // about answers itself.
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(input(), |ui| {
+                    gui.ask(ui.ctx(), &confirm);
+                });
+                output.textures_delta.clear();
+            }
         }
-        gui.confirm = None;
         gui.toast("self-check", true);
         draw(&mut gui);
     }

@@ -46,7 +46,7 @@ pub(super) enum Confirm {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
+pub(super) enum Answer {
     Cancel,
     /// Do what was asked for.
     Go,
@@ -91,27 +91,28 @@ impl Question {
     }
 }
 
-/// Draw `question` over the window.
-fn ask(ctx: &egui::Context, question: &Question) -> Option<Answer> {
-    let answer = crate::pages::question(
-        ctx,
-        "window",
-        question.title,
-        &question.buttons,
-        "Cancel",
-        |ui| {
-            for text in &question.text {
-                ui.label(text);
-            }
-            for line in &question.details {
-                ui.label(RichText::new(line).small());
-            }
-        },
-    )?;
-    Some(answer.unwrap_or(Answer::Cancel))
-}
-
 impl RongtaGui {
+    /// Draw a question over the window.
+    pub(super) fn ask(&self, ctx: &egui::Context, confirm: &Confirm) -> Option<Answer> {
+        let question = self.question(confirm);
+        let answer = crate::pages::question(
+            ctx,
+            "window",
+            question.title,
+            &question.buttons,
+            "Cancel",
+            |ui| {
+                for text in &question.text {
+                    ui.label(text);
+                }
+                for line in &question.details {
+                    ui.label(RichText::new(line).small());
+                }
+            },
+        )?;
+        Some(answer.unwrap_or(Answer::Cancel))
+    }
+
     pub(super) fn toast(&mut self, message: impl Into<String>, ok: bool) {
         self.toast = Some(Toast {
             message: message.into(),
@@ -332,7 +333,7 @@ impl RongtaGui {
         let answer = if settled {
             Some(Answer::Go)
         } else {
-            ask(ctx, &self.question(&confirm))
+            self.ask(ctx, &confirm)
         };
         let Some(answer) = answer else { return };
         self.confirm = None;

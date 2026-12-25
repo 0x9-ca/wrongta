@@ -356,6 +356,9 @@ pub(crate) fn question<T: Copy>(
     let mut answer = None;
     let response = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_max_width((window.x - 80.0).clamp(160.0, 520.0));
+        // Without this the text gets no more room than the question before it
+        // needed, because egui remembers the size of the window.
+        ui.set_max_height(window.y);
         ui.heading(title);
         // The buttons stay in the window however long the text is.
         egui::ScrollArea::vertical()
@@ -546,6 +549,33 @@ mod tests {
         );
         user.choose("Second", "two", &mut page);
         assert_eq!(b, 1);
+    }
+
+    /// A long question after a short one was as low as the short one.
+    #[test]
+    fn a_question_has_room_for_its_own_text() {
+        let user = testing::User::new(900.0, 560.0);
+        let draw = |lines: usize| {
+            let mut page = |ui: &mut egui::Ui| {
+                question(ui.ctx(), "test", "Title", &[("Yes", (), true)], "No", |ui| {
+                    for i in 0..lines {
+                        ui.label(format!("line {i}"));
+                    }
+                });
+                Vec::new()
+            };
+            for _ in 0..2 {
+                user.look(&mut page);
+            }
+            let mut find = |name: &str| user.find(name, &mut page).unwrap().rect;
+            (find(&format!("line {}", lines - 1)), find("Yes"))
+        };
+        let (_, short) = draw(1);
+        for _ in 0..2 {
+            let (last, yes) = draw(12);
+            assert!(last.max.y <= yes.min.y, "{last:?} {yes:?}");
+            assert_eq!(draw(1).1, short);
+        }
     }
 
     #[test]

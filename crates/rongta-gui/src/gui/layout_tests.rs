@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use eframe::egui;
 use egui::Role;
 
-use super::dialogs::Confirm;
 use super::places::Place;
 use super::settings_page::Part;
 use super::testing::{queue_gui, sized};
@@ -312,15 +311,7 @@ fn every_control_of_a_listed_page_can_be_reached() {
 
 #[test]
 fn every_button_of_a_dialog_can_be_reached() {
-    let path: std::path::PathBuf = "C:/Users/somebody/Documents/rongta-settings.ini".into();
-    for confirm in [
-        Confirm::SwitchPrinter("port".into(), "Kitchen".into()),
-        Confirm::LoadSettings,
-        Confirm::ReplaceExport(path),
-        Confirm::RemoveQueues,
-        Confirm::Close,
-        Confirm::Closing,
-    ] {
+    for confirm in super::places::questions() {
         let name = format!("{confirm:?}");
         let name = name.split('(').next().unwrap().to_string();
         check(&name, true, |gui| {
