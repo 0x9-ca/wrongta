@@ -165,9 +165,10 @@ impl CodesPage {
     }
 }
 
-/// Millimetres for a number of dots at 203 dpi, rounded up.
-fn mm(dots: u32) -> u32 {
-    dots.div_ceil(8)
+/// How much of the paper width a code takes, in percent. Not millimetres:
+/// their number of dots depends on the model.
+fn percent(width: SymbolWidth, paper: u16) -> u32 {
+    (width.dots() * 100).div_ceil(u32::from(paper).max(1))
 }
 
 /// Refuse a code that is wider than the paper.
@@ -176,9 +177,8 @@ fn check_fit(what: &str, width: SymbolWidth, paper: u16, change: &str) -> Result
         return Ok(());
     }
     Err(format!(
-        "The {what} would be {} mm wide, but the paper has room for {} mm. {change}",
-        mm(width.dots()),
-        u32::from(paper) / 8,
+        "The {what} is too wide. It would take {} % of the paper width. {change}",
+        percent(width, paper)
     ))
 }
 
@@ -187,9 +187,8 @@ fn check_fit(what: &str, width: SymbolWidth, paper: u16, change: &str) -> Result
 fn size_ui(ui: &mut egui::Ui, width: SymbolWidth, paper: u16, size: &mut u8, largest: Option<u8>) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "{} of {} mm",
-            mm(width.dots()),
-            u32::from(paper) / 8
+            "Takes {} % of the paper width",
+            percent(width, paper)
         ));
         if let Some(largest) = largest.filter(|n| n != size) {
             if ui.button("Use the largest size that fits").clicked() {
@@ -391,7 +390,7 @@ impl BarcodeForm {
                 let height = egui::DragValue::new(&mut self.height)
                     .range(16..=255)
                     .suffix(" dots");
-                ui.add(height).on_hover_text("8 dots are 1 mm")
+                ui.add(height).on_hover_text("8 dots are about 1 mm")
             });
             labelled(ui, "Bar width", |ui| {
                 let range = BARCODE_MIN_WIDTH..=BARCODE_MAX_WIDTH;
@@ -983,7 +982,8 @@ mod tests {
         // What fits 80 mm paper may not fit 58 mm paper.
         let page = barcode(BarcodeKind::Code39, "ABC-1234");
         assert!(page.bytes(576).is_ok());
-        assert!(page.bytes(384).unwrap_err().contains("room for 48 mm"));
+        let e = page.bytes(384).unwrap_err();
+        assert!(e.contains("would take 117 % of the paper width"), "{e}");
     }
 
     #[test]
