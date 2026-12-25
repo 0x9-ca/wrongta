@@ -243,9 +243,7 @@ impl RongtaGui {
 
     /// [`Self::queues_of`], or `None` when the queues could not be read.
     pub(super) fn known_queues_of(&self, printer: &UsbPrinter) -> Option<Vec<String>> {
-        self.windows_queues
-            .is_ok()
-            .then(|| self.queues_of(printer))
+        self.windows_queues.is_ok().then(|| self.queues_of(printer))
     }
 
     /// Changes that would be lost if other settings were loaded now, half
@@ -444,7 +442,10 @@ mod tests {
         assert_eq!(owner.port, printers[1].port_name);
         // Selecting another printer asks, and names the owner.
         gui.request_select(0);
-        assert!(matches!(gui.confirm.take(), Some(Confirm::SwitchPrinter(..))));
+        assert!(matches!(
+            gui.confirm.take(),
+            Some(Confirm::SwitchPrinter(..))
+        ));
         gui.printers_read("Refresh", printers);
         assert_eq!(gui.app.selected, Some(1));
         assert_eq!(gui.missing, None);
@@ -460,7 +461,10 @@ mod tests {
         assert_eq!(gui.app.selected, Some(0));
         let message = gui.toast.take().expect("a message").message;
         assert!(message.starts_with(&gone), "{message}");
-        assert!(message.contains(&gui.printer_name(&printers[1])), "{message}");
+        assert!(
+            message.contains(&gui.printer_name(&printers[1])),
+            "{message}"
+        );
         // Nothing to say when the same printer stays.
         gui.printers_read("Refresh", vec![printers[1].clone()]);
         assert!(gui.toast.is_none());

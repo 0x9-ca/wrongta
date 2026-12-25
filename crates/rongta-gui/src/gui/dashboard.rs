@@ -7,8 +7,10 @@ use rongta_app::App;
 use rongta_escpos::CutMode;
 use rongta_settings::{Kind, Section};
 
+use super::frame::{is_compact, wide};
 use super::jobs::{DeviceOp, JobKey};
 use super::printers::port_line;
+use super::queue_panel::QueueView;
 use super::style::{error_ui, warning_ui};
 use super::{RongtaGui, Tab};
 
@@ -155,6 +157,27 @@ fn table_cell(ui: &mut egui::Ui, width: f32, text: RichText) -> f32 {
     .left()
 }
 
+/// The settings that Windows keeps with the queue, named as on the Windows
+/// queue settings tab.
+fn queue_table(ui: &mut egui::Ui, view: &QueueView) {
+    egui::Grid::new("dashboard_queue")
+        .num_columns(2)
+        .striped(true)
+        .spacing([24.0, 4.0])
+        .show(ui, |ui| {
+            for f in &view.ticket.features {
+                ui.label(f.label.as_str());
+                ui.label(f.option_label(view.ticket.selected(f.id).unwrap_or("")));
+                ui.end_row();
+            }
+            for (id, value) in view.props.iter().flat_map(|props| &props.values) {
+                ui.label(rongta_settings::def(id).map_or(*id, |def| def.label));
+                ui.label(rongta_app::printer_props::value_label(value));
+                ui.end_row();
+            }
+        });
+}
+
 impl RongtaGui {
     /// As elsewhere in the program, the Dashboard Port row shows the USB port
     /// and Windows printer name, for example "USB003  ReceiptPrinter_2".
@@ -178,27 +201,32 @@ impl RongtaGui {
         if self.queue_panel.queue.is_none() && !self.jobs.is_running(&JobKey::Queue) {
             self.queue_refresh();
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Dashboard");
-            let Some(printer) = self.app.selected_printer() else {
-                ui.label(if self.searching() {
-                    "Looking for printers..."
-                } else if self.app.printers.is_empty() {
-                    "Connect a Rongta USB printer and press Refresh."
-                } else {
-                    "Select a printer in the list on the left."
-                });
-                return;
-            };
-            if printer.serial_conflict {
-                warning_ui(
-                    ui,
-                    "Duplicate serial number",
-                    "Another connected printer reports the same serial number. This printer \
+        ui.heading("Dashboard");
+        let Some(printer) = self.app.selected_printer() else {
+            ui.label(if self.searching() {
+                "Looking for printers..."
+            } else if self.app.printers.is_empty() {
+                "Connect a Rongta USB printer and press Refresh."
+            } else {
+                "Select a printer in the list on the left."
+            });
+            self.not_allowed_ui(ui);
+            return;
+        };
+        if is_compact(ui.ctx()) {
+            // Otherwise the printer list shows them.
+            self.not_allowed_ui(ui);
+        }
+        if printer.serial_conflict {
+            warning_ui(
+                ui,
+                "Duplicate serial number",
+                "Another connected printer reports the same serial number. This printer \
                      is identified by its USB port; keep it plugged into the same port.",
-                );
-            }
-            ui.add_space(4.0);
+            );
+        }
+        ui.add_space(4.0);
+        wide(ui, "identity", |ui| {
             egui::Grid::new("identity")
                 .num_columns(2)
                 .spacing([24.0, 4.0])
@@ -209,97 +237,83 @@ impl RongtaGui {
                         ui.end_row();
                     }
                 });
-            ui.add_space(10.0);
-            let ready = self.device_ready();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(ready, egui::Button::new("Test page"))
-                    .clicked()
-                {
-                    let page = self.app.test_page.clone();
-                    self.start_device_op("Test page", DeviceOp::PrintTest(page));
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Initialize"))
-                    .clicked()
-                {
-                    self.start_device_op("Initialize", DeviceOp::Initialize);
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Feed + cut"))
-                    .clicked()
-                {
-                    self.start_device_op(
-                        "Feed + cut",
-                        DeviceOp::FeedCut {
-                            feed: 3,
-                            mode: CutMode::Partial,
-                        },
-                    );
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Query status"))
-                    .clicked()
-                {
-                    self.start_device_op("Query status", DeviceOp::QueryStatus);
-                    self.tab = Tab::Status;
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Self test"))
-                    .clicked()
-                {
-                    self.start_device_op("Self test", DeviceOp::SelfTest);
-                }
-                if self.selected_busy() {
-                    ui.spinner();
-                }
-            });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.label(RichText::new("Current settings").strong());
-            self.current_settings_columns = current_settings_table(ui, &self.app);
-            ui.add_space(6.0);
-            ui.label(RichText::new("Windows queue settings").strong());
-            match &self.queue_panel.view {
-                Some(Ok(view)) => {
-                    ui.label(RichText::new(view.queue.as_str()).weak());
-                    for f in &view.ticket.features {
-                        let selected = view.ticket.selected(f.id).unwrap_or("");
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{:<24}", f.id));
-                            ui.label(f.option_label(selected));
-                        });
-                    }
-                    match &view.props {
-                        Ok(props) => {
-                            for (id, value) in &props.values {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("{id:<24}"));
-                                    ui.label(rongta_app::printer_props::value_label(value));
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            error_ui(ui, e.as_str());
-                        }
-                    }
-                }
-                Some(Err(e)) => {
-                    error_ui(ui, e.as_str());
-                }
-                None => match &self.queue_panel.queue {
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(e.as_str()).weak());
-                    }
-                    Some(Ok(None)) => {
-                        ui.label(RichText::new("This printer has no Windows print queue.").weak());
-                    }
-                    _ => {
-                        ui.spinner();
-                    }
-                },
+        });
+        ui.add_space(10.0);
+        let ready = self.device_ready();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(ready, egui::Button::new("Test page"))
+                .clicked()
+            {
+                let page = self.app.test_page.clone();
+                self.start_device_op("Test page", DeviceOp::PrintTest(page));
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Initialize"))
+                .clicked()
+            {
+                self.start_device_op("Initialize", DeviceOp::Initialize);
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Feed + cut"))
+                .clicked()
+            {
+                self.start_device_op(
+                    "Feed + cut",
+                    DeviceOp::FeedCut {
+                        feed: 3,
+                        mode: CutMode::Partial,
+                    },
+                );
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Query status"))
+                .clicked()
+            {
+                self.start_device_op("Query status", DeviceOp::QueryStatus);
+                self.tab = Tab::Status;
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Self test"))
+                .clicked()
+            {
+                self.start_device_op("Self test", DeviceOp::SelfTest);
+            }
+            if self.selected_busy() {
+                ui.spinner();
             }
         });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("Current settings").strong());
+        self.current_settings_columns = wide(ui, "current-settings", |ui| {
+            current_settings_table(ui, &self.app)
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Windows queue settings").strong());
+        match &self.queue_panel.view {
+            Some(Ok(view)) => {
+                ui.label(RichText::new(view.queue.as_str()).weak());
+                wide(ui, "queue-settings", |ui| queue_table(ui, view));
+                if let Err(e) = &view.props {
+                    error_ui(ui, e.as_str());
+                }
+            }
+            Some(Err(e)) => {
+                error_ui(ui, e.as_str());
+            }
+            None => match &self.queue_panel.queue {
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e.as_str()).weak());
+                }
+                Some(Ok(None)) => {
+                    ui.label(RichText::new("This printer has no Windows print queue.").weak());
+                }
+                _ => {
+                    ui.spinner();
+                }
+            },
+        }
     }
 }
 

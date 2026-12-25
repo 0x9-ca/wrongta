@@ -74,18 +74,9 @@ fn load_text_size(dir: &std::path::Path) -> Result<Option<u32>, String> {
 
 /// Save the text size in the settings folder.
 fn save_text_size(dir: &std::path::Path, percent: u32) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{TEXT_SIZE_FILE}.tmp"));
     let text = format!("{percent}\n");
-    user_files::write(
-        dir,
-        &dir.join(TEXT_SIZE_FILE),
-        &text,
-        WriteMode::Replace {
-            temporary: &tmp,
-            remove_on_failure: false,
-        },
-    )
-    .map_err(|e| e.source)
+    user_files::write(dir, &dir.join(TEXT_SIZE_FILE), &text, WriteMode::Atomic)
+        .map_err(|e| e.source)
 }
 
 fn clamp_text_size(percent: u32) -> u32 {

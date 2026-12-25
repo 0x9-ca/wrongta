@@ -11,7 +11,7 @@ use rongta_app::LogEntry;
 use rongta_image::stored_logos::LogoList;
 
 use super::profile::Import;
-use super::style::{error_ui, ERROR, SUCCESS};
+use super::style::{ERROR, SUCCESS};
 use super::RongtaGui;
 
 /// How long a toast stays.
@@ -158,26 +158,10 @@ impl RongtaGui {
         self.toast(message, true);
     }
 
-    /// The last error, until it is dismissed. The buttons come first and the
-    /// text scrolls, so a long message cannot push them out of the window.
-    pub(super) fn error_banner(&mut self, ui: &mut egui::Ui) {
-        let Some(error) = self.app.last_error.clone() else {
-            return;
-        };
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Dismiss").clicked() {
-                self.app.last_error = None;
-            }
-            if ui.small_button("Copy message").clicked() {
-                ui.ctx().copy_text(error.clone());
-            }
-        });
-        let height = (ui.ctx().content_rect().height() * 0.25).clamp(40.0, 120.0);
-        egui::ScrollArea::vertical()
-            .id_salt("error_banner")
-            .max_height(height)
-            .show(ui, |ui| error_ui(ui, &error));
-        ui.separator();
+    /// Show a message above every page until the user hides it.
+    pub(super) fn add_notice(&mut self, message: String) {
+        self.app.log.push(LogEntry::info(message.clone()));
+        self.notices.push(message);
     }
 
     /// What closing the window would lose, one line each.
@@ -223,9 +207,7 @@ impl RongtaGui {
         match confirm {
             Confirm::SwitchPrinter(_, name) => self.switch_question(name),
             Confirm::LoadSettings => Question::new("Unsaved changes")
-                .text(
-                    "Loading the saved settings discards the changes you have not saved.",
-                )
+                .text("Loading the saved settings discards the changes you have not saved.")
                 .button("Discard changes and load", Answer::Go),
             Confirm::ReplaceExport(path) => Question::new("Replace the file?")
                 .text(format!(
@@ -331,8 +313,7 @@ impl RongtaGui {
         };
         // A running save can finish while the question is open. Nothing is
         // left to ask about then.
-        let answer = if matches!(confirm, Confirm::SwitchPrinter(..)) && !self.has_unsaved_edits()
-        {
+        let answer = if matches!(confirm, Confirm::SwitchPrinter(..)) && !self.has_unsaved_edits() {
             Some(Answer::Go)
         } else {
             let opened = !std::mem::replace(&mut self.confirm_open, true);
@@ -383,6 +364,8 @@ impl RongtaGui {
         let width = (ctx.content_rect().width() - 60.0).clamp(120.0, 520.0);
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Foreground)
+            // What lies below it can still be clicked and scrolled.
+            .interactable(false)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -472,7 +455,8 @@ mod tests {
     }
 
     fn change_density(gui: &mut RongtaGui) {
-        gui.edit_setting("density", SettingValue::Number(5)).unwrap();
+        gui.edit_setting("density", SettingValue::Number(5))
+            .unwrap();
         assert!(gui.app.has_unsaved_changes());
     }
 
@@ -492,7 +476,12 @@ mod tests {
         assert!(question.buttons.iter().all(|b| b.1 != Answer::SaveFirst));
 
         let (gui, port, _) = logo_gui("close_logo_list");
-        let printer = gui.app.printers.iter().find(|p| p.port_name == port).unwrap();
+        let printer = gui
+            .app
+            .printers
+            .iter()
+            .find(|p| p.port_name == port)
+            .unwrap();
         let work = gui.unsaved_work();
         assert_eq!(work.len(), 1);
         assert!(work[0].contains(&gui.printer_name(printer)), "{work:?}");

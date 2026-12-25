@@ -4,8 +4,9 @@
 use eframe::egui;
 use egui::{Color32, RichText};
 
-use rongta_settings::{defs_in, Gpd, Kind, Section, SettingDef, SettingValue};
+use rongta_settings::{defs_in, Kind, Section, SettingDef, SettingValue};
 
+use super::frame::in_row;
 use super::jobs::DeviceOp;
 use super::printers::printer_label;
 use super::style::{error_ui, warning_ui, ACCENT, ERROR, SUCCESS, TEXT_COLOR, WARNING, WEAK_TEXT};
@@ -19,6 +20,9 @@ pub(super) const HELP_MAX: f32 = 600.0;
 
 const CONTROL_MIN: f32 = 280.0;
 
+/// The width of a drop-down list or a text field where there is room.
+const CONTROL_WIDTH: f32 = 280.0;
+
 const COLUMN_GAP: f32 = 24.0;
 
 /// Below this width a setting's control goes under its help text.
@@ -27,6 +31,7 @@ const STACK_BELOW: f32 = 640.0;
 /// The space between the settings controls and the right edge of the page.
 const CONTROL_RIGHT_MARGIN: f32 = 12.0;
 
+/// With less room than this the settings do not scroll on their own.
 const SETTINGS_AREA_MIN: f32 = 120.0;
 
 /// Room kept under the settings area for the separator and the bar's margins.
@@ -152,7 +157,9 @@ pub(super) struct SettingsLayout {
 /// its colour.
 fn setting_tags(def: &SettingDef) -> Vec<(&'static str, Color32)> {
     let mut tags = Vec::new();
-    if def.gpd != Gpd::Hidden {
+    // The property sheets show what the queue keeps, and the paper width of
+    // the driver.
+    if def.queue_feature().is_some() || def.id == "paper_width" {
         tags.push(("Windows property sheet", ACCENT));
     }
     if def.action {
@@ -199,6 +206,15 @@ fn setting_name_job(style: &egui::Style, def: &SettingDef) -> egui::text::Layout
     job
 }
 
+/// A slider whose number field takes a value from the range only, but leaves
+/// a stored value outside of it alone until the user changes it.
+fn slider<'a>(slider: egui::Slider<'a>, step: u32, unit: &str) -> egui::Slider<'a> {
+    slider
+        .step_by(step.max(1).into())
+        .suffix(format!(" {unit}"))
+        .clamping(egui::SliderClamping::Edits)
+}
+
 impl RongtaGui {
     /// A save button matches the size and spacing of the other buttons in its
     /// row. Only the accent fill and bold white label identify it as a primary
@@ -229,26 +245,13 @@ impl RongtaGui {
         response.clicked()
     }
 
-    pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
+    /// The Settings page in a scrolling area of `height` points. The settings
+    /// scroll on their own and the buttons below them stay in view. Where
+    /// there is no room for that, the page scrolls as a whole.
+    pub(super) fn settings_page(&mut self, ui: &mut egui::Ui, height: f32) {
+        let top = ui.min_rect().top();
         ui.heading("Settings");
-        match self.app.selected_printer() {
-            Some(p) => {
-                // The same text as the printer's line in the list.
-                let text = printer_label(ui.style(), p, self.known_queues_of(p).as_deref());
-                ui.horizontal(|ui| {
-                    ui.label("Printer:");
-                    ui.label(text);
-                });
-            }
-            None => {
-                warning_ui(
-                    ui,
-                    "No printer is selected",
-                    "These are the default settings, not a printer's. Select a printer in the \
-                     list on the left.",
-                );
-            }
-        }
+        self.settings_head(ui);
         ui.horizontal_wrapped(|ui| {
             for (section, part) in settings_tabs() {
                 let on = !self.settings_queue_tab
@@ -258,6 +261,8 @@ impl RongtaGui {
                     self.settings_section = section;
                     self.settings_part = part;
                     self.settings_queue_tab = false;
+                    // A confirmation is for what is on screen now.
+                    self.pending_group = None;
                 }
             }
             // Windows stores the queue settings separately from the saved
@@ -267,6 +272,7 @@ impl RongtaGui {
                 .clicked()
             {
                 self.settings_queue_tab = true;
+                self.pending_group = None;
             }
         });
         ui.separator();
@@ -277,53 +283,141 @@ impl RongtaGui {
         if self.settings_queue_tab || self.settings_section != Section::Logo {
             self.pending_logo = None;
         }
-        let height = self.settings_room(ui);
+        // Measured in the page, which can be scrolled itself.
+        let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let bar = self.settings_bar_height.max(row * 2.0);
+        let room = height - (ui.cursor().top() - top) - bar - BAR_MARGIN;
+        let room = (room >= SETTINGS_AREA_MIN).then_some(room);
         if self.settings_queue_tab {
-            let area = egui::ScrollArea::vertical()
-                .id_salt("queue_settings_area")
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    // Never wider than the page: set_max_width(CONTENT_MAX) alone widened
-                    // the area past a narrow window, so its text ran off the edge.
-                    ui.set_max_width(ui.available_width().min(CONTENT_MAX));
-                    self.queue_panel_body(ui)
-                });
-            self.settings_scrolls = Some(area.content_size.y > area.inner_rect.height() + 0.5);
-            self.settings_gap =
-                Some(ui.cursor().top() - (area.inner_rect.min.y + area.content_size.y));
-            self.settings_bar_top = Some(ui.cursor().top());
-            if let Some((every_user, queue)) = area.inner {
+            let (queue, _) = self.settings_area(ui, "queue_settings_area", room, |gui, ui| {
+                // Never wider than the page: set_max_width(CONTENT_MAX) alone widened
+                // the area past a narrow window, so its text ran off the edge.
+                ui.set_max_width(ui.available_width().min(CONTENT_MAX));
+                gui.queue_panel_body(ui)
+            });
+            let bar_top = ui.cursor().top();
+            self.settings_bar_top = Some(bar_top);
+            if let Some((every_user, queue)) = queue {
                 ui.separator();
                 self.queue_bar_ui(ui, every_user, &queue);
             }
+            self.settings_bar_drawn(ui, bar_top);
             return;
         }
         let page = ui.clip_rect();
-        let area = egui::ScrollArea::vertical()
-            .id_salt("settings_area")
-            .max_height(height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| self.settings_fields(ui));
-        self.settings_scrolls = Some(area.content_size.y > area.inner_rect.height() + 0.5);
-        self.settings_gap = Some(ui.cursor().top() - (area.inner_rect.min.y + area.content_size.y));
-        // What the area shows: it shrinks to the settings, while egui reports
-        // inner_rect at the area's full allowed height.
-        let settings = egui::Rect::from_min_size(
-            area.inner_rect.min,
-            egui::vec2(
-                area.inner_rect.width(),
-                area.content_size.y.min(area.inner_rect.height()),
-            ),
-        );
-        self.settings_bar_top = Some(ui.cursor().top());
+        let ((), settings) = self.settings_area(ui, "settings_area", room, Self::settings_fields);
+        let bar_top = ui.cursor().top();
+        self.settings_bar_top = Some(bar_top);
         ui.separator();
-        let ini = ui.horizontal(|ui| self.ini_buttons(ui)).response.rect;
-        let main = ui.horizontal(|ui| self.settings_buttons(ui)).response.rect;
+        let ini = ui
+            .horizontal_wrapped(|ui| self.ini_buttons(ui))
+            .response
+            .rect;
+        let main = ui
+            .horizontal_wrapped(|ui| self.settings_buttons(ui))
+            .response
+            .rect;
         self.settings_layout = Some(SettingsLayout {
             page,
             settings,
             buttons: main.union(ini),
+        });
+        self.settings_bar_drawn(ui, bar_top);
+    }
+
+    /// The settings of a tab, which scroll within `room` points, or with the
+    /// page when that is `None`. Returns the place they take.
+    fn settings_area<R>(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: &str,
+        room: Option<f32>,
+        add: impl FnOnce(&mut Self, &mut egui::Ui) -> R,
+    ) -> (R, egui::Rect) {
+        let Some(room) = room else {
+            let shown = ui.scope(|ui| add(self, ui));
+            self.settings_scrolls = Some(false);
+            self.settings_gap = Some(ui.cursor().top() - shown.response.rect.max.y);
+            return (shown.inner, shown.response.rect);
+        };
+        let area = egui::ScrollArea::vertical()
+            .id_salt(name)
+            .max_height(room)
+            .auto_shrink([false, true])
+            .show(ui, |ui| add(self, ui));
+        self.settings_scrolls = Some(area.content_size.y > area.inner_rect.height() + 0.5);
+        self.settings_gap = Some(ui.cursor().top() - (area.inner_rect.min.y + area.content_size.y));
+        // What the area shows: it shrinks to the settings, while egui reports
+        // inner_rect at the area's full allowed height.
+        let height = area.content_size.y.min(area.inner_rect.height());
+        let size = egui::vec2(area.inner_rect.width(), height);
+        (
+            area.inner,
+            egui::Rect::from_min_size(area.inner_rect.min, size),
+        )
+    }
+
+    /// Remember the height of the button bar, whose rows wrap in a narrow
+    /// window. The settings above it take the rest of the page.
+    fn settings_bar_drawn(&mut self, ui: &egui::Ui, top: f32) {
+        let height = ui.cursor().top() - top;
+        if (height - self.settings_bar_height).abs() > 0.5 {
+            self.settings_bar_height = height;
+            ui.ctx().request_discard("the button bar has a new height");
+        }
+    }
+
+    /// Whose settings the page shows, and what the user should know about
+    /// them.
+    fn settings_head(&mut self, ui: &mut egui::Ui) {
+        match (self.app.selected_printer(), &self.missing) {
+            (Some(p), _) => {
+                // The same text as the printer's line in the list.
+                let text = printer_label(ui.style(), p, self.known_queues_of(p).as_deref());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Printer:");
+                    ui.label(text);
+                });
+            }
+            (None, Some(owner)) => warning_ui(
+                ui,
+                "No printer is selected",
+                &format!(
+                    "These are unsaved changes of {}, which is not connected. Connect it and \
+                     press Refresh to save them.",
+                    owner.name
+                ),
+            ),
+            (None, None) => warning_ui(
+                ui,
+                "No printer is selected",
+                "These are the default settings, not a printer's. Select a printer in the list \
+                 of printers.",
+            ),
+        }
+        if self.settings_queue_tab {
+            return;
+        }
+        if let Some(problem) = self.app.profile_problem().and_then(|p| p.problem()) {
+            ui.label(RichText::new(problem).color(WARNING));
+        }
+        let Some(profile) = &self.other_profile else {
+            return;
+        };
+        let file = profile.path.display().to_string();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Saved settings were found that can belong to this printer.");
+            if ui
+                .button("Use them")
+                .on_hover_text(format!(
+                    "This printer had another name while a second printer with the same serial \
+                     number was connected. The settings are in {file}. They are shown first and \
+                     saved only when you press Save."
+                ))
+                .clicked()
+            {
+                self.use_other_profile();
+            }
         });
     }
 
@@ -344,33 +438,35 @@ impl RongtaGui {
         // The first line shows the setting name immediately followed by its
         // tags in parentheses. The second line shows the help text.
         let text = |ui: &mut egui::Ui| {
-            let name = setting_name_job(ui.style(), def);
-            ui.label(name);
+            let name = ui.label(setting_name_job(ui.style(), def));
             ui.label(def.help);
+            name.id
         };
         let column = egui::Layout::top_down(egui::Align::Min);
         let mut enabled = false;
         if stacked {
             ui.allocate_ui_with_layout(egui::vec2(left, 0.0), column, |ui| {
                 ui.set_width(left);
-                text(ui);
+                let name = text(ui);
                 ui.add_enabled_ui(supported, |ui| {
                     enabled = ui.is_enabled();
-                    self.setting_widget(ui, def);
+                    self.setting_widget(ui, def, name);
                 });
             });
         } else {
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(egui::vec2(left, 0.0), column, |ui| {
-                    ui.set_width(left);
-                    text(ui);
-                });
+                let name = ui
+                    .allocate_ui_with_layout(egui::vec2(left, 0.0), column, |ui| {
+                        ui.set_width(left);
+                        text(ui)
+                    })
+                    .inner;
                 ui.add_space(COLUMN_GAP);
                 ui.allocate_ui_with_layout(egui::vec2(right, 0.0), column, |ui| {
                     ui.set_width(right);
                     ui.add_enabled_ui(supported, |ui| {
                         enabled = ui.is_enabled();
-                        self.setting_widget(ui, def);
+                        self.setting_widget(ui, def, name);
                     });
                 });
             });
@@ -385,19 +481,6 @@ impl RongtaGui {
         self.wifi_override.unwrap_or_else(|| {
             model_has_wifi(self.app.selected_printer().and_then(|p| p.model.as_deref()))
         })
-    }
-
-    /// The maximum settings height leaves room for the INI row and the main
-    /// button row with its save button. The area fits each tab's settings so
-    /// the bar sits directly below them and moves between tabs. The area
-    /// scrolls only when the settings exceed the available space.
-    fn settings_room(&self, ui: &egui::Ui) -> f32 {
-        let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        let bottom = ui
-            .clip_rect()
-            .bottom()
-            .min(ui.ctx().content_rect().bottom());
-        (bottom - ui.cursor().top() - (row + row + BAR_MARGIN)).max(SETTINGS_AREA_MIN)
     }
 
     /// The saved settings' main buttons: Send now, Save, Load, Defaults.
@@ -446,8 +529,16 @@ impl RongtaGui {
 
     /// The INI file row: export and import of the saved settings.
     fn ini_buttons(&mut self, ui: &mut egui::Ui) {
-        ui.label("INI file");
-        ui.text_edit_singleline(&mut self.ini_path);
+        let label = ui.label("INI file");
+        in_row(ui, 280.0, |ui, width| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ini_path)
+                    .desired_width(width)
+                    .hint_text("Path of an INI file"),
+            )
+            .on_hover_text("A name without a folder means a file in Documents")
+            .labelled_by(label.id);
+        });
         ui.checkbox(&mut self.export_secrets, "Export secrets")
             .on_hover_text("Include the Wi-Fi key in the exported file (stored in plain text)");
         if ui
@@ -508,7 +599,7 @@ impl RongtaGui {
         // Ethernet settings and has no switch.
         let wifi_switch = part == Part::Network && self.wifi_capable();
         if wifi_switch {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Interface:");
                 ui.selectable_value(&mut self.network_wifi, false, "Ethernet");
                 ui.selectable_value(&mut self.network_wifi, true, "Wi-Fi");
@@ -554,6 +645,11 @@ impl RongtaGui {
                     egui::Button::new("Print stored logo"),
                 )
                 .on_hover_text("Prints the logo slot above (FS p n 0), then feeds and cuts")
+                .on_disabled_hover_text(if slot == 0 {
+                    "Choose the logo slot above first"
+                } else {
+                    "Select a printer that is not busy first"
+                })
                 .clicked()
             {
                 self.start_device_op("Print stored logo", DeviceOp::PrintStoredLogo(slot));
@@ -615,7 +711,7 @@ impl RongtaGui {
                             for f in &frames {
                                 ui.label(RichText::new(rongta_app::format_hex(f)).monospace().small());
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if self.pending_group == Some(group) {
                                     ui.label(format!("Send the {} to the selected printer?", group.label()));
                                     if ui
@@ -656,7 +752,9 @@ impl RongtaGui {
         }
     }
 
-    fn setting_widget(&mut self, ui: &mut egui::Ui, def: &SettingDef) {
+    /// The control of a setting. `name` is the label that names it for
+    /// screen readers.
+    fn setting_widget(&mut self, ui: &mut egui::Ui, def: &SettingDef, name: egui::Id) {
         let current = self
             .app
             .settings
@@ -664,11 +762,12 @@ impl RongtaGui {
             .cloned()
             .unwrap_or(SettingValue::Number(0));
         let mut changed: Option<SettingValue> = None;
+        let width = CONTROL_WIDTH.min(ui.available_width());
         match def.kind {
             Kind::Toggle => {
                 let mut on = current.as_bool();
                 let label = if on { "On" } else { "Off" };
-                if ui.checkbox(&mut on, label).changed() {
+                if ui.checkbox(&mut on, label).labelled_by(name).changed() {
                     changed = Some(SettingValue::Bool(on));
                 }
             }
@@ -682,12 +781,14 @@ impl RongtaGui {
                     .unwrap_or("?");
                 egui::ComboBox::from_id_salt(def.id)
                     .selected_text(selected)
-                    .width(280.0)
+                    .width(width)
                     .show_ui(ui, |ui| {
                         for choice in choices {
                             ui.selectable_value(&mut value, choice.value, choice.label);
                         }
-                    });
+                    })
+                    .response
+                    .labelled_by(name);
                 if Some(value) != current.as_u32() {
                     changed = Some(SettingValue::Number(value));
                 }
@@ -705,18 +806,17 @@ impl RongtaGui {
                         ui.add(
                             egui::DragValue::new(&mut value)
                                 .range(min..=max)
+                                .clamp_existing_to_range(false)
                                 .speed(step.max(1) as f64),
-                        );
+                        )
+                        .labelled_by(name);
                         if !unit.is_empty() {
                             ui.label(unit);
                         }
                     });
                 } else {
-                    ui.add(
-                        egui::Slider::new(&mut value, min..=max)
-                            .step_by(step.max(1) as f64)
-                            .suffix(format!(" {unit}")),
-                    );
+                    ui.add(slider(egui::Slider::new(&mut value, min..=max), step, unit))
+                        .labelled_by(name);
                 }
                 if value != old {
                     changed = Some(SettingValue::Number(value));
@@ -730,11 +830,8 @@ impl RongtaGui {
             } => {
                 let mut value = current.as_i32().unwrap_or(0);
                 let old = value;
-                ui.add(
-                    egui::Slider::new(&mut value, min..=max)
-                        .step_by(step.max(1) as f64)
-                        .suffix(format!(" {unit}")),
-                );
+                ui.add(slider(egui::Slider::new(&mut value, min..=max), step, unit))
+                    .labelled_by(name);
                 if value != old {
                     changed = Some(SettingValue::Signed(value));
                 }
@@ -751,8 +848,9 @@ impl RongtaGui {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut text)
                             .password(secret)
-                            .desired_width(280.0),
+                            .desired_width(width),
                     );
+                    let response = response.labelled_by(name);
                     if response.changed() {
                         match self.edit_setting(def.id, SettingValue::Text(text.clone())) {
                             Ok(()) => {
@@ -769,8 +867,8 @@ impl RongtaGui {
                     if secret {
                         ui.label(
                             RichText::new(
-                                "Not stored in the Windows printer settings; apply it to the \
-                                 printer from here.",
+                                "Stored in plain text in your settings profile. This version \
+                                 cannot send it to the printer.",
                             )
                             .small()
                             .weak(),
@@ -796,6 +894,37 @@ mod tests {
     use super::super::Tab;
     use super::*;
     use rongta_settings::{PrinterSettings, SETTING_DEFS};
+
+    #[test]
+    fn only_settings_of_the_property_sheet_are_marked_as_such() {
+        let marked = |id: &str| {
+            let tags = setting_tags(rongta_settings::def(id).unwrap());
+            tags.iter().any(|(tag, _)| *tag == "Windows property sheet")
+        };
+        assert!(marked("paper_width"));
+        for def in SETTING_DEFS.iter().filter(|d| !d.in_queue()) {
+            assert!(def.id == "paper_width" || !marked(def.id), "{}", def.id);
+        }
+    }
+
+    /// The page says whose unsaved changes it shows.
+    #[test]
+    fn the_changes_of_a_missing_printer_name_their_owner() {
+        let mut gui = demo_gui("owner_line");
+        let printers = gui.app.printers.clone();
+        let owner = gui.printer_name(&printers[0]);
+        gui.app.dirty = true;
+        gui.printers_read("Refresh", printers[1..].to_vec());
+        gui.tab = Tab::Settings;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(sized(1180.0, 760.0), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) =>
+                text.galley.text().contains(&owner) && text.galley.text().contains("not connected"),
+            _ => false,
+        }));
+    }
 
     #[test]
     fn setting_table_is_visible_to_the_ui() {

@@ -9,8 +9,8 @@ use rongta_image::stored_logos;
 use rongta_usb::{normalize_device_key, UsbPrinter};
 
 use super::jobs::{
-    run_device_op, AppliedSettings, DeviceOp, DeviceOutcome, JobKey, JobOutput, Jobs, RemovalRefresh,
-    WindowsOutcome,
+    run_device_op, AppliedSettings, DeviceOp, DeviceOutcome, JobKey, JobOutput, Jobs,
+    RemovalRefresh, WindowsOutcome,
 };
 use super::logos::{LogoAction, LogoChange, LogoDraft};
 use super::queue_panel::QueuePanel;
@@ -64,6 +64,15 @@ impl RongtaGui {
 
     pub(super) fn refresh(&mut self) {
         self.pending_logo = None;
+        if self.queue_access.is_some() {
+            // Only what Windows recorded is read. Without an answer there is
+            // nothing to show, and the list of printers says the rest.
+            let _ = self
+                .jobs
+                .start(JobKey::NotAllowed, "Looking for other printers", || {
+                    JobOutput::NotAllowed(rongta_usb::not_allowed_printers().unwrap_or_default())
+                });
+        }
         let kind = self.backend.clone();
         let queues = self.queue_access.clone();
         if let Err(e) = self.jobs.start(JobKey::Enumerate, "Refresh", move || {
@@ -75,6 +84,23 @@ impl RongtaGui {
             }
             self.toast(e, false);
         }
+    }
+
+    /// Find out which account this program runs as, in the background: a
+    /// domain account can take Windows a moment.
+    pub(super) fn read_account(&mut self) {
+        let _ = self.jobs.start(JobKey::Account, "Reading the account", || {
+            #[cfg(windows)]
+            let elevated = rongta_app::elevate::is_elevated().ok();
+            #[cfg(not(windows))]
+            let elevated = None;
+            JobOutput::Account {
+                elevated,
+                notice: rongta_app::elevate::run_account()
+                    .ok()
+                    .and_then(|account| account.notice()),
+            }
+        });
     }
 
     /// The first search for printers has not ended yet.
@@ -214,6 +240,13 @@ impl RongtaGui {
                     }
                 }
             }
+            JobOutput::Account { elevated, notice } => {
+                self.elevated = elevated;
+                if let Some(notice) = notice {
+                    self.add_notice(notice);
+                }
+            }
+            JobOutput::NotAllowed(printers) => self.not_allowed = printers,
             JobOutput::Device(outcome) => self.finish_device_op(label, *outcome),
             JobOutput::Windows(outcome) => self.finish_windows_task(outcome),
             JobOutput::Queue(outcome) => self.finish_queue_job(outcome),
@@ -224,12 +257,14 @@ impl RongtaGui {
         let name = self.printer_name(&outcome.printer);
         // With several printers the bytes alone do not say where they went.
         let several = self.app.printers.len() > 1;
-        self.app.log.extend(outcome.log.into_iter().map(|mut entry| {
-            if several {
-                entry.message = format!("{name}: {}", entry.message);
-            }
-            entry
-        }));
+        self.app
+            .log
+            .extend(outcome.log.into_iter().map(|mut entry| {
+                if several {
+                    entry.message = format!("{name}: {}", entry.message);
+                }
+                entry
+            }));
         if let Some(attempt) = outcome.logos {
             self.finish_logos(outcome.printer, attempt, outcome.storage_error);
             return;
@@ -425,7 +460,10 @@ mod tests {
         gui.select_printer(1);
         gui.poll_jobs();
         let error = gui.app.last_error.take().unwrap();
-        assert!(error.starts_with(&format!("{name}: Initialize failed")), "{error}");
+        assert!(
+            error.starts_with(&format!("{name}: Initialize failed")),
+            "{error}"
+        );
         // The log says for every line which printer it is about.
         assert!(gui.app.log.last().unwrap().message.starts_with(&name));
     }
@@ -478,7 +516,12 @@ mod tests {
         gui.refresh();
         gui.poll_jobs();
         // The demo backend has printers without a USB port, so look at the list.
-        assert!(gui.windows_queues.as_ref().unwrap().iter().any(|q| q.name == "New"));
+        assert!(gui
+            .windows_queues
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|q| q.name == "New"));
         assert!(!gui.refresh_again);
     }
 
@@ -489,7 +532,11 @@ mod tests {
         gui.app.selected = None;
         gui.searched = false;
         assert!(gui.searching());
-        draw_once(&mut gui, &eframe::egui::Context::default(), sized(1180.0, 760.0));
+        draw_once(
+            &mut gui,
+            &eframe::egui::Context::default(),
+            sized(1180.0, 760.0),
+        );
         gui.refresh();
         gui.poll_jobs();
         assert!(!gui.searching());
@@ -507,7 +554,10 @@ mod tests {
         }
         gui.poll_jobs();
         assert_eq!(gui.app.log.len(), LOG_LIMIT);
-        assert_eq!(gui.app.log.last().unwrap().message, (LOG_LIMIT + 4).to_string());
+        assert_eq!(
+            gui.app.log.last().unwrap().message,
+            (LOG_LIMIT + 4).to_string()
+        );
     }
 
     #[test]

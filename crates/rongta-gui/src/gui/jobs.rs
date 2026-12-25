@@ -16,7 +16,7 @@ use rongta_escpos::{CutMode, StatusReport};
 use rongta_image::logo;
 use rongta_image::stored_logos::LogoList;
 use rongta_settings::PrinterSettings;
-use rongta_usb::{normalize_device_key, UsbPrinter};
+use rongta_usb::{normalize_device_key, NotAllowedPrinter, UsbPrinter};
 
 use super::logos::{LogoAttempt, LogoChange, LogoDraft};
 use super::queue_panel::QueueOutcome;
@@ -52,6 +52,10 @@ pub(super) enum JobKey {
     Windows,
     /// Reading or writing the Windows settings of a print queue.
     Queue,
+    /// Looking for connected printers that are not allowed yet.
+    NotAllowed,
+    /// Reading which account this program runs as.
+    Account,
 }
 
 impl JobKey {
@@ -123,6 +127,14 @@ pub(super) enum RemovalRefresh {
 }
 
 pub(super) enum JobOutput {
+    /// The rights this program has, and what the user must know about the
+    /// account it runs as.
+    Account {
+        elevated: Option<bool>,
+        notice: Option<String>,
+    },
+    /// Connected printers whose USB ID nobody has allowed yet.
+    NotAllowed(Vec<NotAllowedPrinter>),
     /// The USB printers and the Rongta print queues, read together.
     Enumerated(
         Result<Vec<UsbPrinter>, String>,

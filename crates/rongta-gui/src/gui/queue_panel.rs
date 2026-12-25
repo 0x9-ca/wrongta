@@ -341,6 +341,42 @@ fn setting_name(ui: &mut egui::Ui, label: &str, id: &str) -> egui::Id {
     name
 }
 
+/// Below this width a control goes under its name.
+const STACK_BELOW: f32 = 460.0;
+
+/// A table of names and controls, or in a narrow page a list in which every
+/// control stands under its name.
+struct Rows {
+    stacked: bool,
+}
+
+impl Rows {
+    /// The control that belongs to the name added before it, as wide as this
+    /// passes on at most.
+    fn control(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, f32)) {
+        if self.stacked {
+            let width = ui.available_width();
+            add(ui, width.min(280.0));
+            ui.add_space(4.0);
+        } else {
+            add(ui, 280.0);
+            ui.end_row();
+        }
+    }
+}
+
+fn setting_table(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui, &Rows)) {
+    let stacked = ui.available_width() < STACK_BELOW;
+    if stacked {
+        add(ui, &Rows { stacked });
+    } else {
+        egui::Grid::new(name)
+            .num_columns(2)
+            .spacing([24.0, 6.0])
+            .show(ui, |ui| add(ui, &Rows { stacked }));
+    }
+}
+
 /// Open the Windows printer properties of `queue` (printui.dll).
 #[cfg(windows)]
 fn open_printer_properties(queue: &str) -> Result<(), String> {
@@ -456,75 +492,77 @@ impl RongtaGui {
         let result =
             self.jobs
                 .start_must_finish(JobKey::Queue, "Saving the queue settings", move || {
-                let port = printer.port_name.clone();
-                // Queues can be renamed or moved to another port in Windows
-                // at any time. The name shown may then belong to the queue of
-                // another printer.
-                let refused = match access.list() {
-                    Err(e) => Some(format!(
+                    let port = printer.port_name.clone();
+                    // Queues can be renamed or moved to another port in Windows
+                    // at any time. The name shown may then belong to the queue of
+                    // another printer.
+                    let refused = match access.list() {
+                        Err(e) => Some(format!(
                         "Nothing was saved, because the Windows print queues could not be read: {e}"
                     )),
-                    Ok(infos) if !own_queue_names(&infos, &printer).contains(&queue) => {
-                        Some(format!(
+                        Ok(infos) if !own_queue_names(&infos, &printer).contains(&queue) => {
+                            Some(format!(
                             "Nothing was saved, because the Windows queue {queue} no longer prints \
                              to this printer. Press Reload, check your changes and save again."
                         ))
+                        }
+                        Ok(_) => None,
+                    };
+                    if let Some(message) = refused {
+                        return JobOutput::Queue(QueueOutcome {
+                            generation,
+                            port,
+                            queue: None,
+                            others: Vec::new(),
+                            queues: None,
+                            saved: Some(queue),
+                            view: None,
+                            message: Some((message, false)),
+                            written: Vec::new(),
+                        });
                     }
-                    Ok(_) => None,
-                };
-                if let Some(message) = refused {
-                    return JobOutput::Queue(QueueOutcome {
+                    let written = access.write(&queue, &edits, every_user);
+                    let view = access.read(&queue);
+                    let message = match (&written, &view) {
+                        (Err(e), _) => {
+                            (format!("Saving the settings of {queue} failed: {e}"), false)
+                        }
+                        (Ok(()), Err(e)) => (
+                            format!("Saved, but reading {queue} back failed: {e}"),
+                            false,
+                        ),
+                        (Ok(()), Ok(v)) => {
+                            let missing = not_taken_in(v, &edits, every_user);
+                            if missing.is_empty() {
+                                let whom = if every_user {
+                                    "every user (read back from the queue's default)"
+                                } else {
+                                    "you (read back from your own settings)"
+                                };
+                                (format!("Saved the settings of {queue} for {whom}"), true)
+                            } else {
+                                (
+                                    format!(
+                                        "Some settings of {queue} did not take: {}",
+                                        missing.join("; ")
+                                    ),
+                                    false,
+                                )
+                            }
+                        }
+                    };
+                    JobOutput::Queue(QueueOutcome {
                         generation,
                         port,
                         queue: None,
                         others: Vec::new(),
                         queues: None,
                         saved: Some(queue),
-                        view: None,
-                        message: Some((message, false)),
-                        written: Vec::new(),
-                    });
-                }
-                let written = access.write(&queue, &edits, every_user);
-                let view = access.read(&queue);
-                let message = match (&written, &view) {
-                    (Err(e), _) => (format!("Saving the settings of {queue} failed: {e}"), false),
-                    (Ok(()), Err(e)) => (
-                        format!("Saved, but reading {queue} back failed: {e}"),
-                        false,
-                    ),
-                    (Ok(()), Ok(v)) => {
-                        let missing = not_taken_in(v, &edits, every_user);
-                        if missing.is_empty() {
-                            let whom = if every_user {
-                                "every user (read back from the queue's default)"
-                            } else {
-                                "you (read back from your own settings)"
-                            };
-                            (format!("Saved the settings of {queue} for {whom}"), true)
-                        } else {
-                            (
-                                format!(
-                                    "Some settings of {queue} did not take: {}",
-                                    missing.join("; ")
-                                ),
-                                false,
-                            )
-                        }
-                    }
-                };
-                JobOutput::Queue(QueueOutcome {
-                    generation,
-                    port,
-                    queue: None,
-                    others: Vec::new(),
-                    queues: None,
-                    saved: Some(queue),
-                    view: Some(view),
-                    message: Some(message),
-                    written: if written.is_ok() { edits } else { Vec::new() },
-                })
-            });
+                        view: Some(view),
+                        message: Some(message),
+                        written: if written.is_ok() { edits } else { Vec::new() },
+                    })
+                });
         if let Err(e) = result {
             self.toast(e, false);
         }
@@ -772,24 +810,22 @@ impl RongtaGui {
                 .weak(),
             );
         }
-        egui::Grid::new("queue_ticket")
-            .num_columns(2)
-            .spacing([24.0, 6.0])
-            .show(ui, |ui| {
-                for feature in &ticket.features {
-                    let current = ticket.selected(feature.id).map(str::to_string);
-                    let shown = self
-                        .queue_panel
-                        .edit(feature.id)
-                        .map(str::to_string)
-                        .or_else(|| current.clone())
-                        .unwrap_or_default();
-                    let mut value = shown.clone();
-                    let name = setting_name(ui, &feature.label, feature.id);
+        setting_table(ui, "queue_ticket", |ui, row| {
+            for feature in &ticket.features {
+                let current = ticket.selected(feature.id).map(str::to_string);
+                let shown = self
+                    .queue_panel
+                    .edit(feature.id)
+                    .map(str::to_string)
+                    .or_else(|| current.clone())
+                    .unwrap_or_default();
+                let mut value = shown.clone();
+                let name = setting_name(ui, &feature.label, feature.id);
+                row.control(ui, |ui, width| {
                     ui.add_enabled_ui(!busy, |ui| {
                         egui::ComboBox::from_id_salt(("queue_ticket", feature.id))
                             .selected_text(feature.option_label(&value))
-                            .width(280.0)
+                            .width(width)
                             .show_ui(ui, |ui| {
                                 for o in &feature.options {
                                     ui.selectable_value(
@@ -802,13 +838,13 @@ impl RongtaGui {
                             .response
                             .labelled_by(name);
                     });
-                    if value != shown {
-                        self.queue_panel
-                            .set_edit(feature.id, value, current.as_deref());
-                    }
-                    ui.end_row();
+                });
+                if value != shown {
+                    self.queue_panel
+                        .set_edit(feature.id, value, current.as_deref());
                 }
-            });
+            }
+        });
         ui.label(
             RichText::new(if every_user {
                 "Printer properties: the queue's, for every user (administrator)."
@@ -827,24 +863,23 @@ impl RongtaGui {
                 );
             }
             Ok(props) => {
-                egui::Grid::new("queue_props")
-                    .num_columns(2)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        for def in rongta_app::printer_props::defs() {
-                            let Some(current) = props.value(def.id).map(str::to_string) else {
-                                continue;
-                            };
-                            let shown = self
-                                .queue_panel
-                                .edit(def.id)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| current.clone());
-                            let mut value = shown.clone();
-                            let name = setting_name(ui, def.label, def.id);
+                setting_table(ui, "queue_props", |ui, row| {
+                    for def in rongta_app::printer_props::defs() {
+                        let Some(current) = props.value(def.id).map(str::to_string) else {
+                            continue;
+                        };
+                        let shown = self
+                            .queue_panel
+                            .edit(def.id)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| current.clone());
+                        let mut value = shown.clone();
+                        let name = setting_name(ui, def.label, def.id);
+                        row.control(ui, |ui, width| {
                             ui.add_enabled_ui(every_user && !busy, |ui| {
                                 egui::ComboBox::from_id_salt(("queue_prop", def.id))
                                     .selected_text(rongta_app::printer_props::value_label(&value))
+                                    .width(width.min(100.0))
                                     .show_ui(ui, |ui| {
                                         for v in rongta_app::printer_props::VALUES {
                                             ui.selectable_value(
@@ -857,13 +892,13 @@ impl RongtaGui {
                                     .response
                                     .labelled_by(name);
                             });
-                            if value != shown {
-                                self.queue_panel
-                                    .set_edit(def.id, value, Some(current.as_str()));
-                            }
-                            ui.end_row();
+                        });
+                        if value != shown {
+                            self.queue_panel
+                                .set_edit(def.id, value, Some(current.as_str()));
                         }
-                    });
+                    }
+                });
             }
         }
         Some((every_user, view.queue.clone()))
@@ -1383,14 +1418,23 @@ mod tests {
         gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V2"));
         // Somebody swaps the ports of the two queues in Windows. The panel
         // still shows the old name.
-        for (queue, port) in windows.queues.lock().unwrap().iter_mut().zip(["USB003", "USB001"]) {
+        for (queue, port) in windows
+            .queues
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .zip(["USB003", "USB001"])
+        {
             queue.ports = port.into();
         }
         gui.queue_save();
         gui.poll_jobs();
         assert!(windows.written.lock().unwrap().is_empty());
         let (message, ok) = gui.queue_panel.status.clone().unwrap();
-        assert!(!ok && message.contains("no longer prints to this printer"), "{message}");
+        assert!(
+            !ok && message.contains("no longer prints to this printer"),
+            "{message}"
+        );
         assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
         // Reload shows the queue it has now, with the change still there.
         gui.queue_refresh();
@@ -1409,7 +1453,13 @@ mod tests {
         gui.queue_save();
         gui.poll_jobs();
         assert_eq!(windows.written.lock().unwrap().len(), 1);
-        assert!(gui.queue_panel.status.as_ref().unwrap().0.contains("the spooler is stopped"));
+        assert!(gui
+            .queue_panel
+            .status
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("the spooler is stopped"));
     }
 
     #[test]
@@ -1481,7 +1531,10 @@ mod tests {
     fn a_queue_job_that_stops_unexpectedly_is_not_started_again_every_frame() {
         let (mut gui, _) = queue_gui("queue_panic", TWO);
         gui.queue_panel = QueuePanel::default();
-        gui.job_failed(&JobKey::Queue, "Reading the queue settings failed: panic".into());
+        gui.job_failed(
+            &JobKey::Queue,
+            "Reading the queue settings failed: panic".into(),
+        );
         assert!(matches!(&gui.queue_panel.queue, Some(Err(e)) if e.contains("panic")));
         assert!(gui.app.last_error.is_some());
     }

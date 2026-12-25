@@ -99,7 +99,12 @@ fn status_grid(ui: &mut egui::Ui, report: &StatusReport) {
             ui.end_row();
             ui.label("Paper");
             ui.horizontal_wrapped(|ui| {
-                flag(ui, report.paper.near_end, "paper near its end", "paper level ok");
+                flag(
+                    ui,
+                    report.paper.near_end,
+                    "paper near its end",
+                    "paper level ok",
+                );
                 flag(ui, report.paper.paper_end, "out of paper", "paper loaded");
             });
             ui.end_row();
@@ -133,7 +138,9 @@ impl RongtaGui {
                 let at = at.map(|at| format!(" at {at}")).unwrap_or_default();
                 error_ui(
                     ui,
-                    &format!("The last status query failed: the printer did not answer{at}, so its state is unknown."),
+                    &format!(
+                        "The last status query failed{at}: the state of the printer is unknown."
+                    ),
                 );
             }
             None => {

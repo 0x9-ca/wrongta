@@ -12,6 +12,7 @@ use rongta_settings::Section;
 use rongta_usb::UsbPrinter;
 
 use super::demo::FIRST_STATE;
+use super::frame::in_row;
 use super::jobs::{BackendKind, DeviceOp, JobKey, JobOutput};
 use super::profile::typed_path;
 use super::style::ERROR;
@@ -397,11 +398,15 @@ impl RongtaGui {
             .map(|file| file.path().to_path_buf())
             .collect();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Image file");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.tools.logo_path)
-                    .hint_text("Enter a path or drop files here."),
-            );
+            let label = ui.label("Image file");
+            in_row(ui, 280.0, |ui, width| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tools.logo_path)
+                        .desired_width(width)
+                        .hint_text("Enter a path or drop files here."),
+                )
+                .labelled_by(label.id);
+            });
             if ui
                 .add_enabled(
                     ready && typed_path(&self.tools.logo_path).is_some(),
@@ -692,7 +697,10 @@ mod tests {
             assert!(cancelled);
             // Without a running write only the list that was not uploaded is
             // left to ask about.
-            assert_eq!(gui.confirm.take(), action.is_none().then_some(Confirm::Close));
+            assert_eq!(
+                gui.confirm.take(),
+                action.is_none().then_some(Confirm::Close)
+            );
             assert_eq!(gui.toast.as_ref().map(|t| t.message.as_str()), action.map(|_|
                 "Wrongta is still sending logos to the printer. Close the window when the operation has finished."
             ));

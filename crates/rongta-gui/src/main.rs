@@ -16,6 +16,7 @@
 
 mod console;
 mod gui;
+mod known_folder;
 mod pages;
 
 use std::process::ExitCode;

@@ -1,0 +1,299 @@
+//! Every page has to be usable in the smallest window and at every text size:
+//! each control can be reached with the mouse wheel and none lies beyond the
+//! edge.
+
+use std::collections::HashMap;
+
+use eframe::egui;
+use egui::Role;
+
+use super::dialogs::Confirm;
+use super::settings_page::{settings_tabs, Part};
+use super::testing::{queue_gui, sized};
+use super::{RongtaGui, Tab};
+use rongta_settings::Section;
+
+/// The smallest window (see [`super::run`]) and the one it starts with, with
+/// text sizes in percent up to the largest one.
+const WINDOWS: [(f32, f32, &[u32]); 2] = [
+    (900.0, 560.0, &[100, 125, 150, 200, 300]),
+    (1180.0, 760.0, &[100, 150, 300]),
+];
+
+/// How far one turn of the wheel goes. Smaller than any area that scrolls, so
+/// that nothing is skipped.
+const STEP: f32 = 60.0;
+
+/// One control as it was drawn.
+struct Control {
+    id: egui::Id,
+    name: String,
+    role: Role,
+    rect: egui::Rect,
+    /// The part of it that is not cut off.
+    seen: egui::Rect,
+}
+
+/// The widgets that `update` describes to a screen reader, with their place.
+fn controls(ctx: &egui::Context, update: egui::accesskit::TreeUpdate) -> Vec<Control> {
+    let nodes: HashMap<_, _> = update.nodes.into_iter().collect();
+    let text = |node: &egui::accesskit::Node| {
+        [node.label(), node.value(), node.placeholder()]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.is_empty())
+            .unwrap_or_default()
+            .to_string()
+    };
+    ctx.viewport(|viewport| {
+        viewport
+            .prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, widgets)| widgets)
+            .filter_map(|w| {
+                let node = nodes.get(&w.id.accesskit_id())?;
+                let labels: Vec<String> = node
+                    .labelled_by()
+                    .iter()
+                    .filter_map(|id| nodes.get(id))
+                    .map(text)
+                    .collect();
+                let name = if labels.is_empty() {
+                    text(node)
+                } else {
+                    labels.join(" ")
+                };
+                Some(Control {
+                    id: w.id,
+                    name,
+                    role: node.role(),
+                    rect: w.rect,
+                    seen: w.interact_rect,
+                })
+            })
+            .filter(|c| {
+                matches!(
+                    c.role,
+                    Role::Label
+                        | Role::Button
+                        | Role::CheckBox
+                        | Role::RadioButton
+                        | Role::ComboBox
+                        | Role::TextInput
+                        | Role::PasswordInput
+                        | Role::MultilineTextInput
+                        | Role::Slider
+                        | Role::SpinButton
+                )
+            })
+            .collect()
+    })
+}
+
+/// Draw `gui` in a window of `size` points, with the pointer at `pointer`
+/// (parts of the size) and the wheel turned down by `wheel` points. Returns what is on screen.
+fn draw(
+    gui: &mut RongtaGui,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    pointer: (f32, f32),
+    wheel: f32,
+) -> Vec<Control> {
+    ctx.enable_accesskit();
+    let mut update = None;
+    // The wheel moves the page over several frames.
+    for frame in 0..2 {
+        let mut input = sized(size.x, size.y);
+        input.time = Some(ctx.input(|i| i.time) + 0.1);
+        let pos = egui::pos2(size.x * pointer.0, size.y * pointer.1);
+        input.events.push(egui::Event::PointerMoved(pos));
+        if frame == 0 && wheel > 0.0 {
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -wheel),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut output = ctx.run_ui(input, |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        update = output.platform_output.accesskit_update;
+    }
+    controls(ctx, update.expect("accesskit is on"))
+}
+
+/// The controls of the page shown that cannot be reached or are cut off.
+/// `labels`: texts must fit into the width as well.
+fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<String> {
+    let ctx = egui::Context::default();
+    // Name, place and whether it was seen.
+    let mut found: HashMap<egui::Id, (String, bool)> = HashMap::new();
+    let mut problems = Vec::new();
+    // The wheel moves what is below the pointer: the page, a part of it that
+    // scrolls on its own, or the printer list. A small window has the page
+    // only.
+    let mut pointers = vec![(0.6, 0.75)];
+    if !super::frame::is_compact_size(size) {
+        pointers.extend([(0.6, 0.55), (0.1, 0.55)]);
+    }
+    for pointer in pointers {
+        let mut last = Vec::new();
+        for _ in 0..100 {
+            let wheel = if last.is_empty() { 0.0 } else { STEP };
+            let shown = draw(gui, &ctx, size, pointer, wheel);
+            let places: Vec<egui::Rect> = shown.iter().map(|c| c.rect).collect();
+            for c in shown {
+                let is_text = c.role == Role::Label;
+                if is_text && !labels {
+                    continue;
+                }
+                let what = format!("{:?} {:?} at {:?}", c.role, c.name, c.rect);
+                let wide = c.rect.min.x < -0.5 || c.rect.max.x > size.x + 0.5;
+                // Half a line of it is enough to press it.
+                let seen = c.seen.height() >= c.rect.height().min(10.0)
+                    && c.seen.width() >= c.rect.width() - 2.0;
+                let entry = found.entry(c.id).or_insert_with(|| {
+                    if wide {
+                        problems.push(format!("beyond the edge: {what}"));
+                    }
+                    (what, false)
+                });
+                entry.1 |= seen || wide || is_text;
+            }
+            if places == last {
+                break;
+            }
+            last = places;
+        }
+    }
+    let never = found.into_values().filter(|(_, seen)| !seen);
+    problems.extend(never.map(|(what, _)| format!("out of reach: {what}")));
+    problems
+}
+
+/// A window with everything that takes space.
+fn full_gui(tag: &str) -> RongtaGui {
+    let (mut gui, _) = queue_gui(
+        tag,
+        &[
+            ("Receipt printer at the back counter", "USB001"),
+            ("Receipt printer at the back counter (copy 1)", "USB001"),
+            ("Kitchen", "USB003"),
+        ],
+    );
+    gui.app.printers[0].serial_conflict = true;
+    gui
+}
+
+fn check(name: &str, labels: bool, mut prepare: impl FnMut(&mut RongtaGui)) {
+    let mut problems = Vec::new();
+    for (width, height, text_sizes) in WINDOWS {
+        for &percent in text_sizes {
+            let mut gui = full_gui(&name.replace(' ', "_"));
+            prepare(&mut gui);
+            let size = egui::vec2(width, height) * 100.0 / percent as f32;
+            for problem in unreachable(&mut gui, size, labels) {
+                problems.push(format!("{width} x {height} at {percent} %: {problem}"));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{name}: {} problems\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn every_control_of_the_pages_can_be_reached() {
+    for (tab, labels) in [
+        // Their tables scroll sideways on their own.
+        (Tab::Dashboard, false),
+        (Tab::Windows, false),
+        (Tab::Status, true),
+        (Tab::Log, true),
+    ] {
+        check(tab.label(), labels, |gui| {
+            gui.tab = tab;
+            gui.start_device_op("Query status", super::jobs::DeviceOp::QueryStatus);
+            gui.poll_jobs();
+        });
+    }
+}
+
+#[test]
+fn every_control_of_the_settings_can_be_reached() {
+    for (section, part) in settings_tabs() {
+        let name = super::settings_page::tab_key(section, part);
+        check(name, true, |gui| {
+            gui.tab = Tab::Settings;
+            gui.settings_section = section;
+            gui.settings_part = part;
+            // Everything that adds a line to the button bar.
+            gui.app.dirty = true;
+            gui.text_edits
+                .insert("network_ip", ("192.0.".into(), "Invalid address.".into()));
+        });
+    }
+}
+
+#[test]
+fn every_control_of_the_queue_settings_can_be_reached() {
+    check("queue settings", true, |gui| {
+        gui.tab = Tab::Settings;
+        gui.settings_queue_tab = true;
+        gui.queue_panel.every_user = true;
+        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V0"));
+        gui.queue_panel.status = Some(("The tool failed. ".repeat(20), false));
+    });
+}
+
+#[test]
+fn the_messages_above_a_page_leave_room_for_it() {
+    check("messages", false, |gui| {
+        gui.tab = Tab::Settings;
+        gui.add_notice("Wrongta runs as another user. ".repeat(20));
+        gui.report_error("The tool failed. ".repeat(100));
+    });
+}
+
+#[test]
+fn every_button_of_a_dialog_can_be_reached() {
+    let path: std::path::PathBuf = "C:/Users/somebody/Documents/rongta-settings.ini".into();
+    for confirm in [
+        Confirm::SwitchPrinter("port".into(), "Kitchen".into()),
+        Confirm::LoadSettings,
+        Confirm::ReplaceExport(path),
+        Confirm::RemoveQueues,
+        Confirm::Close,
+    ] {
+        let name = format!("{confirm:?}");
+        let name = name.split('(').next().unwrap().to_string();
+        check(&name, true, |gui| {
+            gui.tab = Tab::Status;
+            gui.app.dirty = true;
+            gui.confirm = Some(confirm.clone());
+        });
+    }
+}
+
+/// The two forms of the frame show the same pages and printers.
+#[test]
+fn a_small_window_has_lists_in_place_of_the_tabs_and_the_printer_list() {
+    let mut gui = full_gui("compact");
+    gui.settings_section = Section::Base;
+    gui.settings_part = Part::All;
+    for (size, compact) in [((900.0, 560.0), false), ((300.0, 187.0), true)] {
+        let ctx = egui::Context::default();
+        let shown = draw(&mut gui, &ctx, size.into(), (0.6, 0.5), 0.0);
+        assert_eq!(super::frame::is_compact(&ctx), compact);
+        let lists = shown
+            .iter()
+            .filter(|c| c.role == Role::ComboBox && c.name == "Page")
+            .count();
+        assert_eq!(lists, usize::from(compact));
+    }
+}

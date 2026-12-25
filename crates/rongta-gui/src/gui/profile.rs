@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use rongta_app::backup::SettingChange;
+use rongta_app::user_files::{self, WriteMode};
 use rongta_app::LogEntry;
 use rongta_settings::{PrinterSettings, SettingValue};
 
@@ -94,7 +95,17 @@ impl RongtaGui {
         if self.app.settings_source().is_none() {
             self.use_model_paper_width();
         }
+        self.other_profile = self.app.other_identity_profile();
         self.report_profile_problem();
+    }
+
+    /// Use the settings that were saved for this printer under its other
+    /// name, as unsaved changes.
+    pub(super) fn use_other_profile(&mut self) {
+        if let Some(profile) = self.other_profile.take() {
+            self.app.use_profile(profile);
+            self.clear_setting_edits();
+        }
     }
 
     /// The built-in default is 80 mm paper. A printer model that is known to
@@ -157,11 +168,9 @@ impl RongtaGui {
             ));
         }
         if let Some(copy) = &saved.copy {
-            message.push_str(&format!(
-                " The earlier file is kept as {}.",
-                copy.display()
-            ));
+            message.push_str(&format!(" The earlier file is kept as {}.", copy.display()));
         }
+        self.other_profile = None;
         self.report_success(message);
         true
     }
@@ -171,15 +180,26 @@ impl RongtaGui {
         typed_path(&self.ini_path).is_some()
     }
 
-    /// The full path of the INI file field, so that messages say where a
-    /// file is whatever folder the program was started in.
+    /// The full path of the INI file field. A name without a folder is a
+    /// file in Documents: the folder this program was started in means
+    /// nothing to the user, and it can be one that nobody may write to.
     fn full_ini_path(&mut self) -> Option<PathBuf> {
         let Some(path) = typed_path(&self.ini_path) else {
             self.report_error("Enter the path of the INI file first.");
             return None;
         };
-        // This only fails for an empty path or without a working folder.
-        Some(std::path::absolute(&path).unwrap_or(path))
+        let path = match &self.files_dir {
+            Some(folder) => folder.join(path),
+            None => path,
+        };
+        if path.is_absolute() {
+            return Some(path);
+        }
+        self.report_error(format!(
+            "{} does not say which folder it is in. Enter the whole path of the file.",
+            path.display()
+        ));
+        None
     }
 
     pub(super) fn export_ini(&mut self) {
@@ -193,33 +213,34 @@ impl RongtaGui {
     }
 
     /// Write the settings to `path`. A file that exists is replaced only when
-    /// the user said so.
+    /// the user said so. An elevated program writes with the rights that the
+    /// user has in the folder, see [`user_files`].
     pub(super) fn write_export(&mut self, path: &Path, replace: bool) {
-        use std::io::Write;
+        // The write would create a missing folder, also one that is only a
+        // typing error.
+        let Some(folder) = path.parent().filter(|folder| folder.is_dir()) else {
+            self.report_error(format!(
+                "Nothing was exported, because the folder of {} does not exist.",
+                path.display()
+            ));
+            return;
+        };
         let text = if self.export_secrets {
             self.app.settings.to_ini()
         } else {
             self.app.settings.to_ini_without_secrets()
         };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true);
-        if replace {
-            options.create(true).truncate(true);
+        let mode = if replace {
+            WriteMode::Atomic
         } else {
-            options.create_new(true);
-        }
-        let written = options
-            .open(path)
-            .and_then(|mut file| file.write_all(text.as_bytes()));
-        match written {
-            Ok(()) => self.report_success(format!(
-                "Exported the settings to {}.",
-                path.display()
-            )),
-            Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            WriteMode::New
+        };
+        match user_files::write(folder, path, &text, mode) {
+            Ok(()) => self.report_success(format!("Exported the settings to {}.", path.display())),
+            Err(e) if !replace && e.source.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.confirm = Some(Confirm::ReplaceExport(path.to_path_buf()));
             }
-            Err(e) => self.report_error(format!("Cannot write {}: {e}", path.display())),
+            Err(e) => self.report_error(format!("Nothing was exported: {}", String::from(e))),
         }
     }
 
@@ -231,7 +252,10 @@ impl RongtaGui {
         let text = match rongta_settings::ini::read_file(&path) {
             Ok(text) => text,
             Err(e) => {
-                self.report_error(format!("Import failed: cannot read {}: {e}", path.display()));
+                self.report_error(format!(
+                    "Import failed: cannot read {}: {e}",
+                    path.display()
+                ));
                 return;
             }
         };
@@ -412,8 +436,12 @@ mod tests {
         let mut gui = demo_gui("export_replace");
         std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
         let path = gui.app.settings_dir.join("shop.ini");
-        gui.ini_path = path.display().to_string();
+        // A name alone is a file in the user's folder, not in the folder the
+        // program was started in.
+        gui.files_dir = Some(gui.app.settings_dir.clone());
+        gui.ini_path = "shop.ini".into();
         gui.export_ini();
+        assert!(path.is_file());
         assert_eq!(gui.confirm, None);
         // The message names the whole path.
         let toast = gui.toast.take().unwrap();
@@ -424,6 +452,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserved");
         gui.write_export(&path, true);
         assert!(std::fs::read_to_string(&path).unwrap().contains("density"));
+        // A typing error in the folder creates nothing.
+        gui.ini_path = "no-such-folder/shop.ini".into();
+        gui.export_ini();
+        assert!(!gui.app.settings_dir.join("no-such-folder").exists());
+        assert!(gui.app.last_error.is_some());
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
@@ -442,6 +475,28 @@ mod tests {
         assert!(gui.save_settings());
         let message = &gui.toast.as_ref().unwrap().message;
         assert!(message.contains("The earlier file is kept as"), "{message}");
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    /// With two printers of one serial number a printer is named after its
+    /// USB port. Its settings can still be stored under the other name.
+    #[test]
+    fn settings_under_the_other_name_of_a_printer_are_offered() {
+        let mut gui = demo_gui("other_name");
+        let port = gui.app.printers[1].serial_id().unwrap().port_name();
+        assert_ne!(port, gui.app.printers[1].port_name);
+        let mut settings = PrinterSettings::default();
+        settings.set("density", SettingValue::Number(3)).unwrap();
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        std::fs::write(gui.app.settings_path(&port), settings.to_ini()).unwrap();
+        gui.select_printer(1);
+        assert!(gui.other_profile.is_some());
+        assert_eq!(gui.app.settings.get_u32("density"), 8);
+        gui.use_other_profile();
+        assert_eq!(gui.app.settings.get_u32("density"), 3);
+        assert!(gui.app.has_unsaved_changes());
+        gui.select_printer(0);
+        assert!(gui.other_profile.is_none());
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 

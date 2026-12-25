@@ -16,7 +16,10 @@
 mod dashboard;
 mod demo;
 mod dialogs;
+mod frame;
 mod jobs;
+#[cfg(test)]
+mod layout_tests;
 mod log_page;
 mod logos;
 mod operations;
@@ -38,20 +41,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
-use egui::RichText;
 
 use rongta_app::sim::Sim;
-use rongta_app::{default_settings_dir, App, LogEntry};
+use rongta_app::{default_settings_dir, App, LogEntry, Profile};
 use rongta_driver::queues::QueueInfo;
 use rongta_settings::Section;
+use rongta_usb::NotAllowedPrinter;
 
 use dialogs::{Confirm, Toast};
-use jobs::{BackendKind, JobKey, Jobs, RemovalRefresh};
+use jobs::{BackendKind, Jobs, RemovalRefresh};
 use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
-use printers::{port_line, printer_label, EditOwner, HEADING_LINE_SPACE};
+use printers::EditOwner;
 use queue_panel::{QueueAccess, QueuePanel, WindowsQueues};
 use settings_page::{Part, SaveButtonLayout, SettingsLayout};
-use style::{apply_style, error_ui, TEXT_BODY};
+use style::apply_style;
 use tools_page::ToolState;
 
 /// The program's own name. Wrongta is this project, not Rongta's software:
@@ -186,6 +189,8 @@ pub struct RongtaGui {
     toast: Option<Toast>,
     confirm: Option<Confirm>,
     windows_output: String,
+    /// Where files go that the user names without a folder: Documents.
+    files_dir: Option<PathBuf>,
     ini_path: String,
     /// Include secret settings (Wi-Fi key) in INI exports.
     export_secrets: bool,
@@ -267,6 +272,14 @@ pub struct RongtaGui {
     close_confirmed: bool,
     /// Whether this program has administrator rights (`None`: unknown).
     elevated: Option<bool>,
+    /// Connected printers whose USB ID nobody has allowed yet.
+    not_allowed: Vec<NotAllowedPrinter>,
+    /// Messages about this start of the program, above every page.
+    notices: Vec<String>,
+    /// The height of the button bar under the settings in the last frame.
+    settings_bar_height: f32,
+    /// A profile saved for the selected printer under its other name.
+    other_profile: Option<Profile>,
     /// Follow Windows' Text size (off in the headless self-check and tests).
     follow_text_scale: bool,
     /// The text size in whole percent (None until the first frame reads
@@ -287,6 +300,10 @@ impl RongtaGui {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut gui = Self::build(demo, Jobs::new(Some(cc.egui_ctx.clone()), false));
         gui.follow_text_scale = true;
+        if let Some(notice) = gui.app.old_profiles_notice() {
+            gui.add_notice(notice);
+        }
+        gui.read_account();
         gui
     }
 
@@ -298,6 +315,7 @@ impl RongtaGui {
     }
 
     fn build(demo: bool, jobs: Jobs) -> Self {
+        let files_dir = crate::known_folder::documents();
         let mut gui = RongtaGui {
             app: App::new(default_settings_dir()),
             backend: if demo {
@@ -322,7 +340,11 @@ impl RongtaGui {
             toast: None,
             confirm: None,
             windows_output: String::new(),
-            ini_path: "rongta-settings.ini".into(),
+            // The whole path, so that it can be seen where the file goes.
+            ini_path: files_dir.as_ref().map_or_else(String::new, |dir| {
+                dir.join("rongta-settings.ini").display().to_string()
+            }),
+            files_dir,
             export_secrets: false,
             text_edits: HashMap::new(),
             loaded_port: None,
@@ -350,6 +372,10 @@ impl RongtaGui {
             confirm_open: false,
             close_confirmed: false,
             elevated: None,
+            not_allowed: Vec::new(),
+            notices: Vec::new(),
+            settings_bar_height: 0.0,
+            other_profile: None,
             follow_text_scale: false,
             text_size: None,
             text_size_applied: None,
@@ -358,165 +384,6 @@ impl RongtaGui {
         };
         gui.refresh();
         gui
-    }
-
-    fn draw(&mut self, root: &mut egui::Ui) {
-        self.save_buttons.clear();
-        let body = root
-            .ctx()
-            .global_style()
-            .text_styles
-            .get(&egui::TextStyle::Body)
-            .map(|f| f.size);
-        if body != Some(TEXT_BODY) {
-            apply_style(root.ctx());
-        }
-        if self.follow_text_scale {
-            self.follow_windows_text_size(root.ctx());
-        }
-        self.text_size_shortcuts(root.ctx());
-        if self.text_size != self.text_size_applied {
-            if let Some(percent) = self.text_size {
-                root.ctx().set_zoom_factor(percent as f32 / 100.0);
-            }
-            self.text_size_applied = self.text_size;
-        }
-
-        egui::Panel::top("top").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(APP_TITLE);
-                self.demo_control(ui);
-                if !self.jobs.is_idle() {
-                    ui.separator();
-                    ui.spinner();
-                    let mut running: Vec<&str> =
-                        self.jobs.running.values().map(String::as_str).collect();
-                    running.sort_unstable();
-                    ui.label(RichText::new(running.join(", ")).weak());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let enumerating = self.jobs.is_running(&JobKey::Enumerate);
-                    if ui
-                        .add_enabled(!enumerating, egui::Button::new("Refresh"))
-                        .clicked()
-                    {
-                        self.refresh();
-                    }
-                    if let Some(p) = self.app.selected_printer() {
-                        ui.label(
-                            RichText::new(p.model.clone().unwrap_or_else(|| "Printer".into()))
-                                .strong(),
-                        );
-                    }
-                    ui.separator();
-                    self.text_size_control(ui);
-                });
-            });
-            // This gap separates the title row from the tab row.
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                for tab in Tab::ALL {
-                    ui.selectable_value(&mut self.tab, tab, tab.label());
-                }
-            });
-        });
-
-        egui::Panel::left("printers")
-            .resizable(true)
-            .default_size(270.0)
-            .show(root, |ui| {
-                ui.add_space(6.0);
-                // The printer count appears beside the list heading, separated
-                // by a thin vertical line in the dim separator colour.
-                // The window title omits the count.
-                ui.horizontal(|ui| {
-                    let title = ui.label(RichText::new("Printers").strong());
-                    let line = ui.add(egui::Separator::default().vertical().spacing(HEADING_LINE_SPACE));
-                    let count = ui.label(
-                        RichText::new(format!("Total count: {}", self.app.printers.len())).weak(),
-                    );
-                    self.printers_heading = Some([title.rect, line.rect, count.rect]);
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        if self.app.printers.is_empty() {
-                            let text = if self.searching() {
-                                "Looking for printers..."
-                            } else {
-                                "No USB printer found"
-                            };
-                            ui.label(RichText::new(text).weak());
-                        } else if self.app.selected.is_none() {
-                            ui.label(RichText::new("Select a printer").weak());
-                        }
-                        let selected = self.app.selected;
-                        let style = ui.style().clone();
-                        let items: Vec<(usize, egui::text::LayoutJob)> = self
-                            .app
-                            .printers
-                            .iter()
-                            .enumerate()
-                            .map(|(index, printer)| {
-                                (index, printer_label(&style, printer, self.known_queues_of(printer).as_deref()))
-                            })
-                            .collect();
-                        let mut clicked = None;
-                        // All entries span the column so the selection fills
-                        // its width. The grow atom on the right keeps the text
-                        // aligned to the left.
-                        let width = ui.available_width();
-                        let mut rows = Vec::new();
-                        for (index, text) in items {
-                            let entry = egui::Button::selectable(selected == Some(index), text)
-                                .right_text("")
-                                .min_size(egui::vec2(width, 0.0));
-                            let response = ui.add(entry);
-                            rows.push((response.rect, width));
-                            if response.clicked() {
-                                clicked = Some(index);
-                            }
-                        }
-                        self.printer_rows = rows;
-                        if let Some(index) = clicked {
-                            self.request_select(index);
-                        }
-                    });
-                ui.separator();
-                ui.label(RichText::new("Windows ports").strong());
-                egui::ScrollArea::vertical()
-                    .id_salt("ports")
-                    .show(ui, |ui| {
-                        if let Err(e) = &self.windows_queues {
-                            error_ui(ui, &format!("Cannot read the queues: {e}"));
-                        }
-                        for p in &self.app.printers {
-                            ui.label(RichText::new(port_line(p, self.known_queues_of(p).as_deref())).monospace().small());
-                        }
-                    });
-            });
-
-        egui::CentralPanel::default().show(root, |ui| {
-            self.error_banner(ui);
-            if self.tab != Tab::Settings {
-                // A confirmation is for what is on screen now.
-                self.pending_logo = None;
-                self.pending_group = None;
-            }
-            match self.tab {
-                Tab::Dashboard => self.dashboard(ui),
-                Tab::Settings => self.settings_page(ui),
-                Tab::Tools => self.tools_page(ui),
-                Tab::Status => self.status_page(ui),
-                Tab::Windows => self.windows_page(ui),
-                Tab::Log => self.log_page(ui),
-            }
-        });
-
-        let ctx = root.ctx().clone();
-        self.confirm_dialog(&ctx);
-        self.toast_area(&ctx);
     }
 }
 
@@ -559,7 +426,7 @@ impl eframe::App for RongtaGui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::jobs::{JobOutput, WindowsOutcome};
+    use super::jobs::{JobKey, JobOutput, WindowsOutcome};
     use super::settings_page::{settings_tabs, tab_key, HELP_MAX};
     use super::testing::{Tex, demo_gui, draw_once, frame, logo_gui, on_usb_ports, queue_read, rongta_queue, save_png, sized};
 

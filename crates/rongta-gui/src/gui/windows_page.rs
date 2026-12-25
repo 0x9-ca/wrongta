@@ -3,16 +3,27 @@
 use eframe::egui;
 use egui::RichText;
 
+#[cfg(any(windows, test))]
+use rongta_driver::queues::QueueRemovals;
+
 #[cfg(windows)]
 use super::dialogs::Confirm;
+use super::frame::wide;
 #[cfg(any(windows, test))]
 use super::jobs::WindowsOutcome;
 #[cfg(windows)]
 use super::jobs::{JobKey, JobOutput};
 use super::style::warning_ui;
 #[cfg(windows)]
-use super::style::SUCCESS;
+use super::style::{SUCCESS, WARNING};
 use super::RongtaGui;
+
+/// Shown before an installation that Windows would refuse.
+#[cfg(windows)]
+const NOT_ELEVATED: &str =
+    "Installing needs administrator rights, and Wrongta was started without \
+                            them. Close it, right-click its icon, choose \"Run as \
+                            administrator\" and come back to this page.";
 
 #[cfg(windows)]
 fn monitor_state() -> Result<bool, String> {
@@ -28,18 +39,20 @@ impl RongtaGui {
         );
         ui.separator();
         ui.label(RichText::new("Driver variants").strong());
-        egui::Grid::new("driver_variants")
-            .num_columns(4)
-            .spacing([18.0, 2.0])
-            .show(ui, |ui| {
-                for variant in rongta_driver::DRIVER_VARIANTS {
-                    ui.label(variant.name);
-                    ui.label(format!("{} mm", variant.paper_width_mm));
-                    ui.label(format!("{} dpi", variant.dpi));
-                    ui.label(format!("{} dots", variant.max_dots));
-                    ui.end_row();
-                }
-            });
+        wide(ui, "driver_variants", |ui| {
+            egui::Grid::new("driver_variants")
+                .num_columns(4)
+                .spacing([18.0, 2.0])
+                .show(ui, |ui| {
+                    for variant in rongta_driver::DRIVER_VARIANTS {
+                        ui.label(variant.name);
+                        ui.label(format!("{} mm", variant.paper_width_mm));
+                        ui.label(format!("{} dpi", variant.dpi));
+                        ui.label(format!("{} dots", variant.max_dots));
+                        ui.end_row();
+                    }
+                });
+        });
         ui.label(format!(
             "{} setting(s) of this printer are exposed in the Windows property sheets.",
             self.app.settings.gpd_features().len() + self.app.settings.action_gpd_features().len()
@@ -61,7 +74,7 @@ impl RongtaGui {
             self.check_monitor();
         }
         let busy = self.jobs.is_running(&JobKey::Windows);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Port monitor:");
             match &self.monitor_state {
                 None => {
@@ -112,9 +125,23 @@ impl RongtaGui {
             .small()
             .weak(),
         );
+        // Every step of an installation would be refused, one after the
+        // other. When Windows does not say, the installation is tried.
+        let refused = self.elevated == Some(false);
+        if refused {
+            ui.label(RichText::new(NOT_ELEVATED).color(WARNING));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!busy, egui::Button::new("Install driver + create queues"))
+                .add_enabled(
+                    !busy && !refused,
+                    egui::Button::new("Install driver + create queues"),
+                )
+                .on_disabled_hover_text(if refused {
+                    NOT_ELEVATED
+                } else {
+                    "Another task is still running"
+                })
                 .clicked()
             {
                 self.install_all();
@@ -133,11 +160,13 @@ impl RongtaGui {
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical()
-            .max_height(220.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new(&self.windows_output).monospace());
-            });
+        // The page scrolls, so the whole text can be read.
+        if !self.windows_output.is_empty() {
+            if ui.small_button("Copy text").clicked() {
+                ui.ctx().copy_text(self.windows_output.clone());
+            }
+            ui.label(RichText::new(&self.windows_output).monospace());
+        }
     }
 
     #[cfg(windows)]
@@ -182,16 +211,43 @@ impl RongtaGui {
     #[cfg(windows)]
     fn install_all(&mut self) {
         let printers = self.app.printers.clone();
+        let backend = self.backend.clone();
         self.start_windows_change("Installing Windows printers", move || {
+            // The list on screen can be old. Queues made from it would print
+            // to a port that has no printer or another one now.
+            match backend.make().printers() {
+                Ok(now) if rongta_driver::queues::printers_changed(&printers, &now) => {
+                    return WindowsOutcome {
+                        message: "Nothing was installed, because other printers are connected \
+                                  than the ones in the list. The list is read again now. Check \
+                                  it, then press Install again."
+                            .into(),
+                        registry_changed: true,
+                        ..Default::default()
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return WindowsOutcome {
+                        message: format!(
+                            "Nothing was installed, because the printers could not be read: {e}"
+                        ),
+                        ..Default::default()
+                    };
+                }
+            }
             let report = rongta_driver::install::install_all(&printers);
             let ok = report.ok();
-            let message = if ok {
+            let message = if !ok {
+                "Installation had errors; see the Windows printers page".to_string()
+            } else if report.queues.is_empty() {
+                "The driver is installed. No queue was created, because no printer is connected."
+                    .to_string()
+            } else {
                 format!(
                     "Windows printers installed ({} queue(s))",
                     report.queues.len()
                 )
-            } else {
-                "Installation had errors; see the Windows printers page".to_string()
             };
             WindowsOutcome {
                 output: Some(report.summary()),
@@ -231,26 +287,38 @@ impl RongtaGui {
     #[cfg(windows)]
     pub(super) fn remove_queues(&mut self) {
         self.start_windows_change("Removing queues", || {
-            Self::removal_outcome(rongta_driver::install::remove_all_queues())
+            Self::removal_outcome(rongta_driver::install::remove_rongta_queues())
         });
     }
 
     // A failed removal can still change the list because some queues may be gone.
     #[cfg(any(windows, test))]
-    fn removal_outcome(result: Result<Vec<String>, String>) -> WindowsOutcome {
+    fn removal_outcome(result: Result<QueueRemovals, String>) -> WindowsOutcome {
         match result {
-            Ok(removed) => WindowsOutcome {
-                output: Some(if removed.is_empty() {
-                    "no Rongta queues".into()
-                } else {
-                    format!("removed:\n{}", removed.join("\n"))
-                }),
-                message: format!("Removed {} queue(s)", removed.len()),
-                ok: true,
-                registry_changed: true,
-                removal_finished: true,
-                ..Default::default()
-            },
+            Ok(removals) => {
+                let lines = removals.lines();
+                let removed = removals.removed.len();
+                let left = removals.pending.len() + removals.failed.len();
+                WindowsOutcome {
+                    output: Some(if lines.is_empty() {
+                        "no Rongta queues".into()
+                    } else {
+                        lines.join("\n")
+                    }),
+                    message: if removals.complete() {
+                        format!("Removed {removed} queue(s)")
+                    } else {
+                        format!(
+                            "Removed {removed} queue(s). {left} could not be removed yet; see the \
+                             Windows printers page"
+                        )
+                    },
+                    ok: removals.complete(),
+                    registry_changed: true,
+                    removal_finished: true,
+                    ..Default::default()
+                }
+            }
             Err(e) => WindowsOutcome {
                 output: Some(e.clone()),
                 message: format!("Removing queues failed: {e}"),
@@ -295,7 +363,10 @@ mod tests {
             assert_eq!(gui.queue_panel.edit("buzzer"), Some("V1"));
         }
 
-        gui.finish_windows_task(RongtaGui::removal_outcome(Ok(vec![queues[0].name.clone()])));
+        gui.finish_windows_task(RongtaGui::removal_outcome(Ok(QueueRemovals {
+            removed: vec![queues[0].name.clone()],
+            ..Default::default()
+        })));
         gui.poll_jobs();
         assert!(gui.queue_panel.queue.is_none());
         assert!(gui.queue_panel.view.is_none());
@@ -303,9 +374,30 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_names_the_queues_that_are_left() {
+        let outcome = RongtaGui::removal_outcome(Ok(QueueRemovals {
+            removed: vec!["A".into()],
+            failed: vec!["B: access denied".into()],
+            ..Default::default()
+        }));
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("1 could not be removed"));
+        let output = outcome.output.unwrap();
+        assert!(output.contains("removed queue A") && output.contains("B: access denied"));
+    }
+
+    #[test]
     fn queue_removal_refreshes_the_list_even_after_an_error() {
         let mut gui = demo_gui("removal");
-        for result in [Ok(Vec::new()), Err("Access denied.".to_string())] {
+        let failed = QueueRemovals {
+            failed: vec!["Q: access denied".into()],
+            ..Default::default()
+        };
+        for result in [
+            Ok(QueueRemovals::default()),
+            Ok(failed),
+            Err("Access denied.".to_string()),
+        ] {
             gui.windows_queues = Ok(vec![rongta_queue("Q", "USB001")]);
             gui.finish_windows_task(RongtaGui::removal_outcome(result));
             assert!(gui.jobs.is_running(&JobKey::Enumerate));
