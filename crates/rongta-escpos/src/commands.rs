@@ -4,6 +4,8 @@ use std::fmt;
 
 use crate::{ESC, FS, GS};
 
+mod codepage;
+
 /// Horizontal alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -1039,7 +1041,7 @@ impl EscPos {
     /// The page numbers are those of Rongta's command set and tool. The
     /// printed characters have not been checked on the RP332.
     pub fn text_encoded(&mut self, text: &str) -> Result<&mut Self, EscPosError> {
-        let encoded = crate::codepage::encode(text)
+        let encoded = codepage::encode(text)
             .map_err(|character| EscPosError::UnsupportedCharacter { character })?;
         self.buf.extend_from_slice(&encoded);
         Ok(self)

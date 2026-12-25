@@ -82,7 +82,7 @@ static PAGES: [CodePage; 4] = [
 /// Encode `text`, with the commands that select its code pages. Pure ASCII
 /// needs none and is returned unchanged. The error is the first character
 /// that no page has.
-pub(crate) fn encode(text: &str) -> Result<Vec<u8>, char> {
+pub(super) fn encode(text: &str) -> Result<Vec<u8>, char> {
     if text.is_ascii() {
         return Ok(text.as_bytes().to_vec());
     }

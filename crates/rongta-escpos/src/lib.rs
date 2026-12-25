@@ -3,7 +3,6 @@
 //! This replaces the command-generation parts of the original `PrinterTool`
 //! dialogs ("80Cmd Test", "Set Printer", ...) with a small, testable library.
 
-mod codepage;
 mod commands;
 pub mod rp332;
 mod status;
