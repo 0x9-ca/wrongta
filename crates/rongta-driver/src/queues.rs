@@ -1,6 +1,6 @@
 //! Queue installation keeps existing queues on their current ports.
 
-use crate::models::{model_for_printer, DriverVariant};
+use crate::models::{identify_model, model_for_printer, unsupported_model, DriverVariant};
 use rongta_usb::{is_valid_usb_port, UsbPrinter};
 
 /// One existing print queue.
@@ -80,6 +80,9 @@ pub fn check_queue_move<'a>(
     if !is_valid_usb_port(expected_port) || queue.ports != expected_port {
         return Err("The queue must print only to the expected USB port.".into());
     }
+    if let Some(model) = unsupported_model(printer) {
+        return Err(format!("No Rongta Receipt driver fits the {}.", model.name));
+    }
     if driver != DriverVariant::for_model(&model_for_printer(printer)).name {
         return Err("The queue driver does not match the printer model.".into());
     }
@@ -95,6 +98,48 @@ pub fn check_queue_move<'a>(
         return Err(format!("The Print Spooler does not list {port}."));
     }
     Ok(port)
+}
+
+/// How to change a queue's driver by hand.
+const CHANGE_DRIVER: &str = "To change it, open the queue's Printer properties in Windows and \
+    choose the driver on the Advanced page. `wrongta-tool install` adds all four drivers when no \
+    printer is connected";
+
+/// What to tell the user about a new queue whose printer is not a known model:
+/// it got the 80 mm driver, which is only a guess.
+pub fn unknown_model_warning(queue: &str, printer: &UsbPrinter) -> Option<String> {
+    if identify_model(printer).is_some() {
+        return None;
+    }
+    let reason = match printer.model.as_deref().map(str::trim) {
+        Some(model) if !model.is_empty() => format!("The printer model {model:?} is unknown"),
+        _ => "The printer did not report its model (it may still have been starting)".to_string(),
+    };
+    let driver = DriverVariant::for_model(&model_for_printer(printer)).name;
+    Some(format!(
+        "{reason}, so queue {queue:?} uses the driver {driver:?}. If receipts come out too wide \
+         or too narrow, the printer needs another driver. {CHANGE_DRIVER}."
+    ))
+}
+
+/// What to tell the user when the installer keeps a queue whose driver is made
+/// for another printer than the one now on its port. Only for a printer whose
+/// model is known: for any other the user may have chosen the driver.
+pub fn kept_queue_driver_warning(
+    queue: &str,
+    driver: &str,
+    printer: &UsbPrinter,
+) -> Option<String> {
+    let model = identify_model(printer)?;
+    let expected = DriverVariant::for_model(model).name;
+    (!driver.eq_ignore_ascii_case(expected)).then(|| {
+        format!(
+            "Queue {queue:?} uses the driver {driver:?}, but the printer on its port is a {} mm \
+             printer with {} dpi, which needs {expected:?}. The queue was not changed. \
+             {CHANGE_DRIVER}.",
+            model.paper_width_mm, model.dpi
+        )
+    })
 }
 
 /// The Rongta queues that print to `printer`, found by the Windows USB port
@@ -212,6 +257,39 @@ mod tests {
         let ports = [Some("usb002".to_string()), None];
         assert_eq!(unmatched_usb_queues(&queues, &ports), queues[..1]);
         assert_eq!(unmatched_usb_queues(&queues, &[]), queues[..2]);
+    }
+
+    fn with_model(model: &str) -> UsbPrinter {
+        let id = Ieee1284Id::parse(&format!("MFG:Printer;MDL:{model};"));
+        UsbPrinter::new(String::new(), "i".into(), 0x0fe6, 0x811e, Some(&id))
+    }
+
+    #[test]
+    fn a_guessed_driver_is_reported_for_a_new_queue() {
+        assert_eq!(unknown_model_warning("Q", &with_model("80Series2")), None);
+        let text = unknown_model_warning("Q", &with_model("POS\u{202e}58")).unwrap();
+        assert!(text.contains(r#"The printer model "POS\u{202e}58" is unknown"#), "{text}");
+        assert!(text.contains(r#""Rongta Receipt 80mm""#), "{text}");
+        let text = unknown_model_warning("Q", &printer(None, "i")).unwrap();
+        assert!(text.contains("did not report its model"), "{text}");
+    }
+
+    #[test]
+    fn a_kept_queue_with_another_printers_driver_is_reported() {
+        let narrow = with_model("58Series2");
+        assert_eq!(kept_queue_driver_warning("Q", "Rongta Receipt 58mm", &narrow), None);
+        let text = kept_queue_driver_warning("Q", "Rongta Receipt 80mm", &narrow).unwrap();
+        assert!(text.contains(r#"needs "Rongta Receipt 58mm""#), "{text}");
+        // The user may have chosen the driver of an unknown printer.
+        assert_eq!(kept_queue_driver_warning("Q", "Rongta Receipt 58mm", &with_model("X")), None);
+    }
+
+    #[test]
+    fn no_queue_moves_to_an_impact_printer() {
+        let p = on_port(with_model("RP76"), Some("USB002"));
+        let q = queue("A", "USB001", true);
+        let error = check_queue_move(&q, "Rongta Receipt 76mm", "USB001", &p, true).unwrap_err();
+        assert!(error.contains("RP76"), "{error}");
     }
 
     #[test]

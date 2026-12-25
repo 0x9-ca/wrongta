@@ -133,9 +133,13 @@ use crate::driver_files::{
 };
 use crate::gpd::{generate_gpd, generate_ini, GpdConfig, OEM_UI_DLL};
 use crate::models::{
-    model_for_printer, queue_name, unique_queue_name, DriverVariant, DRIVER_VARIANTS,
+    model_for_printer, queue_name, unique_queue_name, unsupported_model, variants_for,
+    DriverVariant, DRIVER_VARIANTS,
 };
-use crate::queues::{check_queue_move, plan_usb_queue, unmatched_usb_queues, QueueInfo, QueuePlan};
+use crate::queues::{
+    check_queue_move, kept_queue_driver_warning, plan_usb_queue, unknown_model_warning,
+    unmatched_usb_queues, QueueInfo, QueuePlan,
+};
 use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
     check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload, open_payload,
@@ -1918,23 +1922,14 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
 }
 
 /// The driver variants for the connected printers this tool handles; with
-/// none connected, all.
+/// none connected, all (see [`variants_for`]).
 pub fn driver_variants_for(printers: &[UsbPrinter]) -> Vec<&'static DriverVariant> {
     let handled_ids = rongta_usb::opted_in_usb_ids();
-    let mut variants: Vec<&'static DriverVariant> = Vec::new();
-    for printer in printers
-        .iter()
-        .filter(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &handled_ids))
-    {
-        let variant = DriverVariant::for_model(&model_for_printer(printer));
-        if !variants.iter().any(|v| v.name == variant.name) {
-            variants.push(variant);
-        }
-    }
-    if variants.is_empty() {
-        variants = DRIVER_VARIANTS.iter().collect();
-    }
-    variants
+    variants_for(
+        printers
+            .iter()
+            .filter(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &handled_ids)),
+    )
 }
 
 struct DriverSteps<'a> {
@@ -2482,6 +2477,12 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
         result.warnings.push(format!(
             "The installer kept queue {queue:?} because it already prints to {usb_port}."
         ));
+        result.warnings.extend(
+            existing
+                .iter()
+                .find(|q| q.name == queue)
+                .and_then(|q| kept_queue_driver_warning(&queue, &q.driver, printer)),
+        );
         result.name = queue;
         return Ok(result);
     }
@@ -2528,6 +2529,7 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
             .warnings
             .push(error_text(&format!("ClosePrinter({name})"), last_error()));
     }
+    result.warnings.extend(unknown_model_warning(&name, printer));
     result.name = name;
     Ok(result)
 }
@@ -2895,6 +2897,15 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
             report.warnings.push(format!(
                 "no queue for {:04X}:{:04X} at {}: not a printer model set up automatically",
                 printer.vid, printer.pid, printer.instance
+            ));
+            continue;
+        }
+        if let Some(model) = unsupported_model(printer) {
+            report.warnings.push(format!(
+                "no queue for the {} at {}: it is an impact printer, and the Rongta Receipt \
+                 drivers print only on thermal printers. Use Rongta's own driver for it. An \
+                 existing queue was left alone",
+                model.name, printer.instance
             ));
             continue;
         }
