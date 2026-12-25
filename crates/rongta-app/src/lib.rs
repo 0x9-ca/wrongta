@@ -5,7 +5,6 @@
 //! [`Backend`] trait. The GUI is a thin view over the same object the CLI
 //! uses, and tests drive it with [`MockBackend`].
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -389,8 +388,31 @@ pub struct App {
     pub dirty: bool,
     pub test_page: TestPage,
     /// Problems found when the current settings were loaded (values of a
-    /// saved profile that were skipped). Front ends should show them.
+    /// saved profile that were skipped). Front ends should show them. See
+    /// [`App::profile_problem`] for what they mean for the next save.
     pub load_warnings: Vec<String>,
+    /// The profile file the settings were loaded from or last saved to.
+    loaded: Option<Profile>,
+    /// The settings replace the whole profile on purpose (an import or a
+    /// reset), so a save takes over nothing from the file.
+    replace_all: bool,
+    /// The port whose unsaved settings are kept while it is disconnected.
+    edited_port: Option<String>,
+}
+
+/// What a save did ([`App::save_profile`], [`App::save_default_profile`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProfile {
+    /// The file that now holds the settings.
+    pub path: PathBuf,
+    /// A copy of the earlier file (`<name>.bak-N`), kept because it held
+    /// something the settings do not carry: lines that could not be loaded,
+    /// or a file that was not the one loaded. Front ends should name it.
+    pub copy: Option<PathBuf>,
+    /// Settings that another program had changed in the file since it was
+    /// loaded and this program had not. The changed values were kept and are
+    /// now in [`App::settings`].
+    pub taken_over: Vec<&'static str>,
 }
 
 impl App {
@@ -409,6 +431,9 @@ impl App {
             dirty: false,
             test_page: TestPage::default(),
             load_warnings: Vec::new(),
+            loaded: None,
+            replace_all: false,
+            edited_port: None,
         }
     }
 
@@ -451,37 +476,78 @@ impl App {
     /// The current selection is kept by port name, and its settings
     /// (including unsaved edits) are left untouched. When the selected
     /// printer is gone the selection is cleared instead of moving to another
-    /// printer. Without a previous selection a printer is selected
-    /// automatically only when it is the only one connected and there are
-    /// no unsaved edits; with several printers the caller must choose.
+    /// printer. If it had unsaved edits, it is selected again with those
+    /// edits as soon as a later refresh finds it. Otherwise, without a
+    /// previous selection, a printer is selected automatically only when it
+    /// is the only one connected and there are no unsaved edits; with
+    /// several printers the caller must choose.
+    ///
+    /// When the printers cannot be listed and none was selected, the default
+    /// profile is loaded before the error is returned, so a caller that goes
+    /// on without a printer works on the saved default settings.
     pub fn refresh(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
-        let previous = self.selected_printer().map(|p| p.port_name.clone());
-        self.printers = backend.printers()?;
+        let previous = self.selected_printer().cloned();
+        self.printers = match backend.printers() {
+            Ok(printers) => printers,
+            Err(e) => {
+                if previous.is_none() && !self.dirty {
+                    self.settings = self.default_settings_or_defaults();
+                }
+                return Err(e);
+            }
+        };
         let count = self.printers.len();
         self.log.push(LogEntry::info(format!(
             "Found {count} printer{}",
             if count == 1 { "" } else { "s" }
         )));
         match previous {
-            Some(name) => match self.printers.iter().position(|p| p.port_name == name) {
+            Some(old) => match self.position_of(&old.port_name) {
                 // Same printer: keep its settings and any unsaved edits.
-                Some(index) => self.selected = Some(index),
+                Some(index) => {
+                    self.selected = Some(index);
+                    let now = &self.printers[index];
+                    let same_place = now.usb_port == old.usb_port
+                        && rongta_usb::normalize_device_key(&now.path)
+                            == rongta_usb::normalize_device_key(&old.path);
+                    if !same_place {
+                        // It was reconnected since the status was read.
+                        self.clear_status();
+                    }
+                }
                 None => {
+                    let name = old.port_name;
                     self.selected = None;
-                    self.status = None;
-                    self.status_raw = None;
+                    self.clear_status();
                     self.log
                         .push(LogEntry::info(format!("{name} is no longer connected")));
                     if self.dirty {
                         self.log
                             .push(LogEntry::info("Unsaved setting changes were kept"));
+                        self.edited_port = Some(name);
                     } else {
                         self.settings = self.default_settings_or_defaults();
                     }
                 }
             },
             None => {
-                if count == 1 && !self.dirty {
+                if !self.dirty {
+                    self.edited_port = None;
+                }
+                let returned = self
+                    .edited_port
+                    .as_deref()
+                    .and_then(|port| self.position_of(port));
+                if let Some(index) = returned {
+                    // Its edits are still in memory, so nothing is loaded.
+                    self.selected = Some(index);
+                    self.clear_status();
+                    self.edited_port = None;
+                    self.log.push(LogEntry::info(format!(
+                        "{} is connected again with its unsaved setting changes",
+                        self.printers[index].port_name
+                    )));
+                } else if count == 1 && !self.dirty {
                     self.select(0);
                 } else {
                     self.selected = None;
@@ -499,6 +565,15 @@ impl App {
         Ok(())
     }
 
+    fn position_of(&self, port: &str) -> Option<usize> {
+        self.printers.iter().position(|p| p.port_name == port)
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.status_raw = None;
+    }
+
     /// Select a printer and load its stored settings.
     ///
     /// Selecting the printer that is already selected does nothing, so its
@@ -510,19 +585,29 @@ impl App {
             return;
         }
         self.selected = Some(index);
-        self.status = None;
-        self.status_raw = None;
-        let port = self.printers[index].port_name.clone();
+        self.clear_status();
+        self.load_selected();
+    }
+
+    /// Load the saved settings of the selected printer again and drop
+    /// unsaved edits.
+    pub fn reload_settings(&mut self) -> Result<(), String> {
+        self.require_printer()?;
+        self.load_selected();
+        Ok(())
+    }
+
+    /// Load the profile of the selected printer, else the default profile,
+    /// else the built-in defaults.
+    fn load_selected(&mut self) {
         let profile = self
-            .load_profile(&port)
-            .or_else(|| self.load_default_profile());
+            .selected_printer()
+            .and_then(|p| self.load_profile(&p.port_name));
         self.settings = match profile {
             Some(profile) => self.take_profile(profile),
-            None => {
-                self.load_warnings.clear();
-                PrinterSettings::default()
-            }
+            None => self.default_settings_or_defaults(),
         };
+        self.edited_port = None;
         self.dirty = false;
     }
 
@@ -532,8 +617,36 @@ impl App {
         for warning in &profile.warnings {
             self.log.push(LogEntry::error(warning.clone()));
         }
-        self.load_warnings = profile.warnings;
-        profile.settings
+        for note in &profile.notes {
+            self.log.push(LogEntry::info(note.clone()));
+        }
+        self.load_warnings.clone_from(&profile.warnings);
+        self.replace_all = false;
+        let settings = profile.settings.clone();
+        self.loaded = Some(profile);
+        settings
+    }
+
+    /// The profile the current settings came from, when it was not loaded
+    /// whole ([`Profile::state`], [`Profile::problem`]). `None` after a
+    /// successful save.
+    ///
+    /// Nothing is lost when a front end saves all the same: the file is
+    /// copied first, and a file that cannot be read is not replaced. But the
+    /// settings then hold defaults in place of the values that were not
+    /// loaded, so a front end should say so first, and a command that
+    /// changes a single value should refuse when the state is
+    /// [`ProfileState::Unreadable`].
+    pub fn profile_problem(&self) -> Option<&Profile> {
+        self.loaded
+            .as_ref()
+            .filter(|p| p.state != ProfileState::Complete && !self.load_warnings.is_empty())
+    }
+
+    /// The file the current settings were loaded from or last saved to;
+    /// `None` for the built-in defaults.
+    pub fn settings_source(&self) -> Option<&Path> {
+        self.loaded.as_ref().map(|p| p.path.as_path())
     }
 
     /// Like [`App::select`], but refuses to discard unsaved edits.
@@ -575,62 +688,146 @@ impl App {
         read_profile(&self.default_profile_path())
     }
 
-    pub fn load_default_settings(&self) -> Option<PrinterSettings> {
-        self.load_default_profile().map(|p| p.settings)
-    }
-
     /// The default profile, or the built-in defaults; records its warnings.
     fn default_settings_or_defaults(&mut self) -> PrinterSettings {
         match self.load_default_profile() {
             Some(profile) => self.take_profile(profile),
             None => {
                 self.load_warnings.clear();
+                self.loaded = None;
+                self.replace_all = false;
                 PrinterSettings::default()
             }
         }
     }
 
-    /// Port registry values (edited on the property page) that should be
-    /// laid over this user's saved settings of `port`: those that changed
-    /// since this user last saved the port's settings (see
-    /// [`registry_overrides`]). Without a saved profile of its own, every
-    /// stored value is used.
-    pub fn registry_overrides(&self, port: &str, current: &RegistryValues) -> RegistryValues {
-        port_registry_overrides(&self.settings_dir, port, current)
-    }
-
-    /// Remember the port registry values as they are after this user saved
-    /// the settings of `port`, so later loads can tell the user's own
-    /// changes from changes made on the property page.
-    pub fn record_registry_snapshot(
-        &self,
-        port: &str,
-        current: &RegistryValues,
-    ) -> Result<(), String> {
-        save_registry_snapshot(&self.settings_dir, port, current)
-    }
-
+    /// [`App::save_default_profile`] without its report.
     pub fn save_default_settings(&mut self) -> Result<(), String> {
-        let path = self.default_profile_path();
-        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
+        self.save_default_profile().map(drop)
+    }
+
+    /// Store the current settings as the default profile, used for printers
+    /// without a profile of their own. Does not count as saving the settings
+    /// of a selected printer.
+    pub fn save_default_profile(&mut self) -> Result<SavedProfile, String> {
+        let own = self.selected_printer().is_none();
+        let saved = self.store(self.default_profile_path(), own)?;
         self.log.push(LogEntry::success(format!(
             "Saved default profile to {}",
-            path.display()
+            saved.path.display()
         )));
-        Ok(())
+        Ok(saved)
+    }
+
+    /// [`App::save_profile`] without its report.
+    pub fn save_settings(&mut self) -> Result<(), String> {
+        self.save_profile().map(drop)
     }
 
     /// Persist the current settings for the selected printer.
-    pub fn save_settings(&mut self) -> Result<(), String> {
+    ///
+    /// No earlier value is lost without a trace:
+    /// * the new file replaces the old one only after it was written whole;
+    /// * a file that was not loaded whole, or that is not the one that was
+    ///   loaded, is copied first ([`SavedProfile::copy`]);
+    /// * a setting that another program changed in the file since it was
+    ///   loaded keeps that value unless it was changed here as well
+    ///   ([`SavedProfile::taken_over`]), except after an import or a reset
+    ///   ([`App::replace_settings`], [`App::reset_settings`]), where the
+    ///   file is copied instead;
+    /// * a file that exists but cannot be read is not replaced (an error).
+    pub fn save_profile(&mut self) -> Result<SavedProfile, String> {
         let port = self.require_printer()?.port_name.clone();
-        let path = self.settings_path(&port);
-        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
-        self.dirty = false;
+        let saved = self.store(self.settings_path(&port), true)?;
         self.log.push(LogEntry::success(format!(
             "Saved settings to {}",
-            path.display()
+            saved.path.display()
         )));
-        Ok(())
+        Ok(saved)
+    }
+
+    /// Write the settings to `path`. `own` says that this is the file the
+    /// settings belong to, not another printer's or the default profile.
+    fn store(&mut self, path: PathBuf, own: bool) -> Result<SavedProfile, String> {
+        let mut settings = self.settings.clone();
+        let mut taken_over = Vec::new();
+        let mut text = String::new();
+        let loaded = self.loaded.as_ref().filter(|p| own && p.path == path);
+        let copy = user_files::update(&self.settings_dir, &path, |old| {
+            let keep_old = match old {
+                None => false,
+                Some(old) => match loaded {
+                    Some(loaded)
+                        if loaded.state != ProfileState::Unreadable && loaded.raw == old =>
+                    {
+                        loaded.state == ProfileState::Partial
+                    }
+                    _ => {
+                        let now = DecodedProfile::new(old);
+                        match loaded {
+                            Some(loaded)
+                                if !self.replace_all
+                                    && loaded.state == ProfileState::Complete
+                                    && now.state == ProfileState::Complete =>
+                            {
+                                taken_over =
+                                    take_over(&mut settings, &loaded.settings, &now.settings);
+                                false
+                            }
+                            _ => {
+                                now.state != ProfileState::Empty
+                                    && old != settings.to_ini().as_bytes()
+                            }
+                        }
+                    }
+                },
+            };
+            text = settings.to_ini();
+            Ok(user_files::Replacement {
+                text: text.clone(),
+                keep_old,
+            })
+        })?;
+        if let Some(copy) = &copy {
+            self.log.push(LogEntry::info(format!(
+                "Kept the earlier settings file as {} because it held values that were not loaded",
+                copy.display()
+            )));
+        }
+        if !taken_over.is_empty() {
+            self.log.push(LogEntry::info(format!(
+                "Another program had changed {} since the settings were loaded. Its values were kept",
+                taken_over.join(", ")
+            )));
+        }
+        if own {
+            self.settings = settings.clone();
+            self.loaded = Some(Profile {
+                settings,
+                path: path.clone(),
+                warnings: Vec::new(),
+                notes: Vec::new(),
+                state: ProfileState::Complete,
+                raw: text.into_bytes(),
+            });
+            self.load_warnings.clear();
+            self.replace_all = false;
+            self.edited_port = None;
+            self.dirty = false;
+        }
+        Ok(SavedProfile {
+            path,
+            copy,
+            taken_over,
+        })
+    }
+
+    /// Replace all settings, for example with an imported file. Not saved
+    /// yet.
+    pub fn replace_settings(&mut self, settings: PrinterSettings) {
+        self.settings = settings;
+        self.replace_all = true;
+        self.dirty = true;
     }
 
     pub fn set_setting(&mut self, id: &str, value: SettingValue) -> Result<(), String> {
@@ -639,9 +836,23 @@ impl App {
         Ok(())
     }
 
+    /// Set every setting to its built-in default. Not saved yet.
     pub fn reset_settings(&mut self) {
-        self.settings.reset();
-        self.dirty = true;
+        self.replace_settings(PrinterSettings::default());
+    }
+
+    /// A message for users who come from Wrongta 0.3.0 or earlier and whose
+    /// saved settings are still in the old folder (see
+    /// [`old_profile_folder`]). `None` when there is nothing to say.
+    pub fn old_profiles_notice(&self) -> Option<String> {
+        let old = old_profile_folder(&self.settings_dir)?;
+        Some(format!(
+            "There are no saved settings in {new} yet, but {old} holds settings of Wrongta 0.3.0 or \
+             earlier, which are no longer read. To keep them, copy the .ini files from {old} to {new} \
+             and start Wrongta again.",
+            new = self.settings_dir.display(),
+            old = old.display()
+        ))
     }
 
     /// Settings grouped by section, ready for the GUI.
@@ -759,6 +970,7 @@ impl App {
         self.write(backend, &data)
     }
 
+    /// Send UTF-8 text unchanged, without a line feed.
     pub fn send_text(&mut self, backend: &mut dyn Backend, text: &str) -> Result<(), String> {
         self.write(backend, text.as_bytes())
     }
@@ -1188,6 +1400,21 @@ fn legacy_settings_file_name(port: &str) -> Option<String> {
     unambiguous.then(|| format!("{}.ini", legacy_safe_name(port)))
 }
 
+/// How much of a saved profile file was loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileState {
+    /// Every setting in the file was loaded.
+    Complete,
+    /// The file holds no setting at all, as after a power failure during a
+    /// save of version 0.4.0 or earlier.
+    Empty,
+    /// Some lines could not be used. Those settings have their default.
+    Partial,
+    /// The file exists but nothing could be read. Every setting has its
+    /// default, and a save is refused while this lasts.
+    Unreadable,
+}
+
 /// A saved settings profile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -1196,37 +1423,233 @@ pub struct Profile {
     pub path: PathBuf,
     /// Lines of the file that could not be used (they keep their default).
     pub warnings: Vec<String>,
+    /// Lines that were skipped on purpose because the Windows queue keeps
+    /// those settings now. Nothing is wrong with the file.
+    pub notes: Vec<String>,
+    pub state: ProfileState,
+    /// The content the settings were decoded from.
+    raw: Vec<u8>,
+}
+
+impl Profile {
+    /// What happened to the file and what a save does, for the user. `None`
+    /// when it was loaded whole.
+    pub fn problem(&self) -> Option<String> {
+        let path = self.path.display();
+        match self.state {
+            ProfileState::Complete => None,
+            ProfileState::Empty => Some(format!(
+                "The settings file {path} is empty, so the default settings are used."
+            )),
+            ProfileState::Partial => Some(format!(
+                "{} line(s) of {path} could not be loaded, so those settings show their \
+                 defaults. Saving replaces the file and keeps a copy of it.",
+                self.warnings.len()
+            )),
+            ProfileState::Unreadable => Some(format!(
+                "The settings file {path} could not be read, so all settings show their \
+                 defaults. It is not replaced while it cannot be read. Close the program that \
+                 uses it, or move it to another folder, then load the settings again."
+            )),
+        }
+    }
+}
+
+/// The settings in the bytes of a profile file.
+struct DecodedProfile {
+    settings: PrinterSettings,
+    problems: Vec<String>,
+    notes: Vec<String>,
+    state: ProfileState,
+}
+
+impl DecodedProfile {
+    fn new(raw: &[u8]) -> Self {
+        // A power failure can leave a file of NUL bytes.
+        let blank = raw.iter().all(|b| *b == 0 || b.is_ascii_whitespace());
+        let (text, mut problems) = if blank {
+            Default::default()
+        } else {
+            profile_text(raw)
+        };
+        let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
+        // The lenient decoder lists the keys it skips on purpose before the
+        // problems. The strict decoder accepts those keys and stops at the
+        // first problem.
+        let first_problem = match PrinterSettings::from_ini_with_notes(&text) {
+            Ok(_) => messages.len(),
+            Err(e) => messages.iter().position(|m| *m == e).unwrap_or(0),
+        };
+        problems.extend(messages.split_off(first_problem));
+        let has_setting = text
+            .lines()
+            .any(|line| !is_ini_comment(line) && line.contains('='));
+        let state = if !problems.is_empty() {
+            ProfileState::Partial
+        } else if has_setting {
+            ProfileState::Complete
+        } else {
+            ProfileState::Empty
+        };
+        DecodedProfile {
+            settings,
+            problems,
+            notes: messages,
+            state,
+        }
+    }
+}
+
+fn is_ini_comment(line: &str) -> bool {
+    line.trim_start().starts_with([';', '#'])
+}
+
+/// The text of a profile file: UTF-8, or UTF-16 with a byte order mark as
+/// Windows PowerShell and Notepad's "Unicode" write it. Lines that hold
+/// other bytes, such as an accented letter in a file saved as ANSI, are left
+/// out and reported, so only those values are not loaded.
+fn profile_text(raw: &[u8]) -> (String, Vec<String>) {
+    fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+        let (units, rest) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = units.iter().map(|u| unit(*u)).collect();
+        match String::from_utf16(&units) {
+            Ok(text) if rest.is_empty() => (text, true),
+            _ => (String::from_utf16_lossy(&units), false),
+        }
+    }
+    let (text, valid) = match raw {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => {
+            let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+            match std::str::from_utf8(raw) {
+                Ok(text) => (text.to_string(), true),
+                Err(_) => (String::from_utf8_lossy(raw).into_owned(), false),
+            }
+        }
+    };
+    if valid {
+        return (text, Vec::new());
+    }
+    let mut problems = Vec::new();
+    let mut lines = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if !line.contains(char::REPLACEMENT_CHARACTER) {
+            lines.push(line);
+            continue;
+        }
+        // An empty line keeps the line numbers of later messages right.
+        lines.push("");
+        if !is_ini_comment(line) {
+            let what = line
+                .split_once('=')
+                .and_then(|(key, _)| def(key.trim()))
+                .map_or("the line", |def| def.id);
+            problems.push(format!(
+                "line {}: {what} holds a character that is not saved as UTF-8",
+                index + 1
+            ));
+        }
+    }
+    (lines.join("\n"), problems)
+}
+
+/// Give `settings` the values of `theirs` that differ from `base` where
+/// `settings` still has the value of `base`. Returns the settings changed.
+fn take_over(
+    settings: &mut PrinterSettings,
+    base: &PrinterSettings,
+    theirs: &PrinterSettings,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    for def in rongta_settings::SETTING_DEFS {
+        let Some(value) = theirs.get(def.id) else {
+            continue;
+        };
+        if settings.get(def.id) == base.get(def.id)
+            && settings.get(def.id) != Some(value)
+            && settings.set(def.id, value.clone()).is_ok()
+        {
+            changed.push(def.id);
+        }
+    }
+    changed
 }
 
 /// Read a profile file. `None` when it does not exist; a file that cannot
 /// be read gives the defaults and a warning, and values that no longer
 /// validate are skipped with a warning each (see
-/// [`PrinterSettings::from_ini_lenient`]), so an old profile is never
-/// silently replaced by the defaults.
+/// [`PrinterSettings::from_ini_lenient`]). [`Profile::state`] says which, so
+/// an old profile is never silently replaced by the defaults.
 pub fn read_profile(path: &Path) -> Option<Profile> {
-    let (settings, warnings) = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let (settings, problems) = PrinterSettings::from_ini_lenient(&text);
-            let warnings = problems
-                .into_iter()
-                .map(|p| format!("{}: {p}; that value was not loaded", path.display()))
-                .collect();
-            (settings, warnings)
-        }
+    let raw = match user_files::read(path) {
+        Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => (
-            PrinterSettings::default(),
-            vec![format!(
-                "cannot read {}: {e}; using the default settings",
-                path.display()
-            )],
-        ),
+        Err(e) => {
+            return Some(Profile {
+                settings: PrinterSettings::default(),
+                path: path.to_path_buf(),
+                warnings: vec![format!(
+                    "cannot read {}: {e}; using the default settings",
+                    path.display()
+                )],
+                notes: Vec::new(),
+                state: ProfileState::Unreadable,
+                raw: Vec::new(),
+            })
+        }
     };
+    let decoded = DecodedProfile::new(&raw);
+    let warnings = if decoded.state == ProfileState::Empty {
+        vec![format!(
+            "{} holds no settings; using the default settings",
+            path.display()
+        )]
+    } else {
+        decoded
+            .problems
+            .into_iter()
+            .map(|p| format!("{}: {p}; that value was not loaded", path.display()))
+            .collect()
+    };
+    let notes = decoded
+        .notes
+        .into_iter()
+        .map(|n| format!("{}: {n}", path.display()))
+        .collect();
     Some(Profile {
-        settings,
+        settings: decoded.settings,
         path: path.to_path_buf(),
         warnings,
+        notes,
+        state: decoded.state,
+        raw,
     })
+}
+
+/// The folder in which Wrongta 0.3.0 and earlier kept their profiles
+/// (`%APPDATA%\Rongta`), when it still holds some and `settings_dir`, the
+/// current folder next to it, holds none. The old folder is never read for
+/// settings: Rongta's own programs may use it too.
+pub fn old_profile_folder(settings_dir: &Path) -> Option<PathBuf> {
+    fn has_profile(dir: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name == "default.ini"
+                    || (name.starts_with(&FILE_PORT_PREFIX.to_ascii_lowercase())
+                        && name.ends_with(".ini"))
+            })
+        })
+    }
+    let name = settings_dir.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("wrongta") {
+        return None;
+    }
+    // "Wrongta" becomes "Rongta" and "wrongta" becomes "rongta".
+    let old = if name.starts_with('W') { "Rongta" } else { "rongta" };
+    let old = settings_dir.with_file_name(old);
+    (!has_profile(settings_dir) && has_profile(&old)).then_some(old)
 }
 
 /// Load the saved profile of `port` from `settings_dir`.
@@ -1269,31 +1692,54 @@ pub fn load_port_settings(settings_dir: &Path, port: &str) -> Option<PrinterSett
     load_port_profile(settings_dir, port, None).map(|p| p.settings)
 }
 
-/// The settings shown for `port` by a page outside the app (the printer
-/// property page): its saved profile, else the default profile, else the
-/// built-in defaults, with the warnings of the file that was read.
-pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSettings, Vec<String>) {
-    match load_port_profile(settings_dir, port, None)
+/// The profile shown for `port` by a page outside the app (the printer
+/// property page): its saved profile, else the default profile, else `None`
+/// for the built-in defaults. Pass the connected `printer` when it is known,
+/// or a profile saved under its v0.2.0 name is not found.
+pub fn port_profile_or_default(
+    settings_dir: &Path,
+    port: &str,
+    printer: Option<&UsbPrinter>,
+) -> Option<Profile> {
+    load_port_profile(settings_dir, port, printer)
         .or_else(|| read_profile(&settings_dir.join("default.ini")))
-    {
+}
+
+/// The settings of [`port_profile_or_default`] without a known printer,
+/// with the warnings of the file that was read.
+pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSettings, Vec<String>) {
+    match port_profile_or_default(settings_dir, port, None) {
         Some(profile) => (profile.settings, profile.warnings),
         None => (PrinterSettings::default(), Vec::new()),
     }
 }
 
+/// [`save_port_setting_for`] without a known printer.
+pub fn save_port_setting(
+    settings_dir: &Path,
+    port: &str,
+    id: &str,
+    text: &str,
+) -> Result<PathBuf, String> {
+    save_port_setting_for(settings_dir, port, None, id, text)
+}
+
 /// Store one setting of `port` in this user's profile, the same file the
 /// app saves (`settings_file_name(port)` in `settings_dir`). The rest of
-/// the profile is kept: it starts from [`port_settings_or_defaults`].
+/// the profile is kept: it starts from [`port_profile_or_default`]. Pass the
+/// connected `printer` when it is known: without it the values of a profile
+/// saved under its v0.2.0 name are not found, and the new file then hides
+/// that profile from the app.
 ///
 /// Refused, with nothing written: an invalid port name or value, a secret
 /// setting (never stored from outside the app), a setting kept in the
 /// Windows queue or an action, and a profile that could not be read whole
-/// (rewriting it would drop the values that were not loaded). Ordinary saves
-/// rename a temporary file over the old one. Reduced rights require a direct write.
+/// (rewriting it would drop the values that were not loaded).
 /// Returns the path written.
-pub fn save_port_setting(
+pub fn save_port_setting_for(
     settings_dir: &Path,
     port: &str,
+    printer: Option<&UsbPrinter>,
     id: &str,
     text: &str,
 ) -> Result<PathBuf, String> {
@@ -1320,105 +1766,36 @@ pub fn save_port_setting(
         ));
     }
     let value = rongta_settings::parse_value(id, text)?;
-    let (mut settings, warnings) = port_settings_or_defaults(settings_dir, port);
-    if let Some(first) = warnings.first() {
-        return Err(format!(
+    let refused = |first: &str| {
+        format!(
             "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
-        ));
+        )
+    };
+    let profile = port_profile_or_default(settings_dir, port, printer);
+    if let Some(first) = profile.as_ref().and_then(|p| p.warnings.first()) {
+        return Err(refused(first));
     }
-    settings.set(id, value)?;
+    let loaded = profile.map(|p| p.settings).unwrap_or_default();
     let path = settings_dir.join(settings_file_name(port));
-    let tmp = settings_dir.join(format!(
-        "{}.tmp-{}",
-        settings_file_name(port),
-        std::process::id()
-    ));
-    user_files::write(
-        settings_dir,
-        &path,
-        &settings.to_ini(),
-        user_files::WriteMode::Replace {
-            temporary: &tmp,
-            remove_on_failure: true,
-        },
-    )?;
+    user_files::update(settings_dir, &path, |old| {
+        // Start from the file as it is now: the app may have saved it since.
+        let mut settings = match old {
+            None => loaded,
+            Some(old) => {
+                let now = DecodedProfile::new(old);
+                if now.state != ProfileState::Complete {
+                    return Err(refused("it has just been changed"));
+                }
+                now.settings
+            }
+        };
+        settings.set(id, value)?;
+        Ok(user_files::Replacement {
+            text: settings.to_ini(),
+            keep_old: false,
+        })
+    })?;
     Ok(path)
-}
-
-/// Port registry values: setting id -> canonical text.
-pub type RegistryValues = BTreeMap<String, String>;
-
-/// File (next to the port's settings file) that holds the port registry
-/// values as they were when this user last saved the port's settings.
-pub fn registry_snapshot_path(settings_dir: &Path, port: &str) -> PathBuf {
-    settings_dir.join(format!("{}.lastsync", settings_file_name(port)))
-}
-
-/// Read the registry snapshot of `port` (`None` when there is none or it
-/// cannot be read).
-pub fn load_registry_snapshot(settings_dir: &Path, port: &str) -> Option<RegistryValues> {
-    let text = std::fs::read_to_string(registry_snapshot_path(settings_dir, port)).ok()?;
-    let mut values = RegistryValues::new();
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let (id, value) = line.split_once('=')?;
-        values.insert(id.to_string(), value.to_string());
-    }
-    Some(values)
-}
-
-/// Store the registry snapshot of `port`. Values with line breaks cannot
-/// be stored (canonical registry values never have any) and are left out.
-pub fn save_registry_snapshot(
-    settings_dir: &Path,
-    port: &str,
-    values: &RegistryValues,
-) -> Result<(), String> {
-    let text: String = values
-        .iter()
-        .filter(|(id, value)| !id.contains(['=', '\n', '\r']) && !value.contains(['\n', '\r']))
-        .map(|(id, value)| format!("{id}={value}\n"))
-        .collect();
-    let path = registry_snapshot_path(settings_dir, port);
-    write_settings_file(settings_dir, &path, text)
-}
-
-fn write_settings_file(dir: &Path, path: &Path, text: String) -> Result<(), String> {
-    user_files::write(dir, path, &text, user_files::WriteMode::Direct).map_err(String::from)
-}
-
-/// [`registry_overrides`] for `port` with the snapshot saved in
-/// `settings_dir`. The snapshot only counts while the port has a profile
-/// file of its own (it describes what that file was saved against).
-pub fn port_registry_overrides(
-    settings_dir: &Path,
-    port: &str,
-    current: &RegistryValues,
-) -> RegistryValues {
-    let own_profile = settings_dir.join(settings_file_name(port)).is_file();
-    let snapshot = own_profile
-        .then(|| load_registry_snapshot(settings_dir, port))
-        .flatten();
-    registry_overrides(current, snapshot.as_ref())
-}
-
-/// Port registry values to lay over a user's saved settings.
-///
-/// The registry is edited by administrators on the printer's property page;
-/// a user without administrator rights can change their own settings but
-/// not the registry. So a registry value wins only when it changed since
-/// the user last saved (it differs from `snapshot`), or when there is no
-/// snapshot (the user never saved this port, or did so with an earlier
-/// version). A value the user changed and could not write to the registry
-/// therefore stays the user's value instead of reverting on the next load.
-pub fn registry_overrides(
-    current: &RegistryValues,
-    snapshot: Option<&RegistryValues>,
-) -> RegistryValues {
-    current
-        .iter()
-        .filter(|(id, value)| snapshot.is_none_or(|s| s.get(*id) != Some(*value)))
-        .map(|(id, value)| (id.clone(), value.clone()))
-        .collect()
 }
 
 /// 64-bit FNV-1a: stable across Rust versions and platforms, which matters
@@ -1433,22 +1810,25 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Settings directory for the current user.
 pub fn default_settings_dir() -> PathBuf {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
     #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Path::new(&appdata).join("Wrongta");
-        }
-    }
+    return settings_dir_from([(var("APPDATA"), "Wrongta")]);
     #[cfg(not(windows))]
-    {
-        if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-            return Path::new(&config).join("wrongta");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(".config").join("wrongta");
-        }
-    }
-    PathBuf::from("wrongta")
+    return settings_dir_from([
+        (var("XDG_CONFIG_HOME"), "wrongta"),
+        (var("HOME"), ".config/wrongta"),
+    ]);
+}
+
+/// The settings folder below the first usable base folder. An empty or
+/// relative base is ignored, as the XDG specification asks: it would put the
+/// settings below the folder the program was started in, where the next
+/// start does not find them.
+fn settings_dir_from<const N: usize>(bases: [(Option<PathBuf>, &str); N]) -> PathBuf {
+    bases
+        .into_iter()
+        .find_map(|(base, name)| Some(base.filter(|b| b.is_absolute())?.join(name)))
+        .unwrap_or_else(|| PathBuf::from("wrongta"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2045,7 +2425,7 @@ mod tests {
         let mut app = App::new(temp_dir("default"));
         app.set_setting("density", SettingValue::Number(5)).unwrap();
         app.save_default_settings().unwrap();
-        app.dirty = false;
+        assert!(!app.has_unsaved_changes());
         let mut backend = MockBackend::new(vec![printer("A1")]);
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.settings.get_u32("density"), 5);
@@ -2126,7 +2506,7 @@ mod tests {
     #[test]
     fn settings_live_in_the_wrongta_folder() {
         // %APPDATA%\Wrongta on Windows, wrongta elsewhere. The old Rongta
-        // folder is never read: the app update moves the profiles once.
+        // folder is never read, see old_profile_folder.
         let dir = default_settings_dir();
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.eq_ignore_ascii_case("wrongta"), "{}", dir.display());
@@ -2223,39 +2603,379 @@ mod tests {
     }
 
     #[test]
-    fn registry_values_win_only_when_changed_since_the_last_save() {
-        let values = |pairs: &[(&str, &str)]| -> RegistryValues {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
+    fn the_settings_folder_ignores_relative_variables() {
+        let base = std::env::temp_dir();
+        assert!(base.is_absolute());
+        let dir = |first: Option<&str>, second: Option<&Path>| {
+            settings_dir_from([
+                (first.map(PathBuf::from), "a"),
+                (second.map(PathBuf::from), "b"),
+            ])
         };
-        let current = values(&[("density", "5"), ("speed", "2")]);
-        // Never saved: the registry wins.
-        assert_eq!(registry_overrides(&current, None), current);
-        // Saved while the registry held these values: the user's own
-        // profile wins (a non-administrator's edit is not reverted).
-        assert!(registry_overrides(&current, Some(&current)).is_empty());
-        // Changed on the property page since: that value wins.
-        let snapshot = values(&[("density", "5"), ("speed", "1")]);
-        assert_eq!(
-            registry_overrides(&current, Some(&snapshot)),
-            values(&[("speed", "2")])
-        );
+        assert_eq!(dir(base.to_str(), None), base.join("a"));
+        for ignored in [None, Some(""), Some("relative")] {
+            assert_eq!(dir(ignored, Some(&base)), base.join("b"));
+            assert!(dir(ignored, None).is_relative());
+        }
+    }
 
-        let (mut app, _) = app_with_one("snapshot");
-        let port = app.selected_printer().unwrap().port_name.clone();
-        app.set_setting("density", SettingValue::Number(3)).unwrap();
-        // No profile of its own yet: everything from the registry.
-        assert_eq!(app.registry_overrides(&port, &current), current);
-        app.save_settings().unwrap();
-        app.record_registry_snapshot(&port, &current).unwrap();
-        assert_eq!(
-            load_registry_snapshot(&app.settings_dir, &port),
-            Some(current.clone())
-        );
-        assert!(app.registry_overrides(&port, &current).is_empty());
+    const PORT_A1: &str = "RongtaUSB PORT:SN-A1";
+
+    /// An app with printer A1 selected whose profile file held `content`.
+    fn app_with_profile(tag: &str, content: &[u8]) -> (App, MockBackend, PathBuf) {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(settings_file_name(PORT_A1));
+        std::fs::write(&file, content).unwrap();
+        let mut app = App::new(dir);
+        let mut backend = MockBackend::new(vec![printer("A1")]);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, Some(0));
+        (app, backend, file)
+    }
+
+    fn text_of(id: &str, settings: &PrinterSettings) -> String {
+        settings.get_str(id).to_string()
+    }
+
+    /// A profile as the app writes it, with values worth keeping.
+    fn precious_profile() -> String {
+        let mut settings = PrinterSettings::default();
+        settings.set_text("wifi_ssid", "shop").unwrap();
+        settings.set_text("wifi_key", "secret-key").unwrap();
+        settings.set_text("network_ip", "10.1.2.3").unwrap();
+        settings.set("density", SettingValue::Number(3)).unwrap();
+        settings.to_ini()
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        let units = std::iter::once(0xFEFF).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// The files next to the profiles that saves could leave behind.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_ordinary_save_keeps_no_copy() {
+        let (mut app, _, file) = app_with_profile("plain", precious_profile().as_bytes());
+        assert!(app.profile_problem().is_none());
+        assert_eq!(app.settings_source(), Some(file.as_path()));
+        for density in [4, 5] {
+            app.set_setting("density", SettingValue::Number(density)).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert_eq!(saved, SavedProfile { path: file.clone(), copy: None, taken_over: vec![] });
+        }
+        app.reset_settings();
+        assert_eq!(app.save_profile().unwrap().copy, None);
+        assert_eq!(names(&app.settings_dir), [settings_file_name(PORT_A1)]);
         let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_damaged_line_costs_one_value_and_the_file_is_copied() {
+        let good = precious_profile();
+        // Saved as ANSI: the accented letter is one byte that is not UTF-8.
+        let ansi: Vec<u8> = good
+            .replace("wifi_ssid=shop", "wifi_ssid=K\u{fc}che")
+            .chars()
+            .map(|c| u32::from(c) as u8)
+            .collect();
+        let line = 1 + good.lines().position(|l| l.starts_with("wifi_ssid=")).unwrap();
+        let (mut app, _, file) = app_with_profile("ansi", &ansi);
+        assert_eq!(text_of("network_ip", &app.settings), "10.1.2.3");
+        assert_eq!(text_of("wifi_key", &app.settings), "secret-key");
+        assert_eq!(app.settings.get_u32("density"), 3);
+        assert_eq!(text_of("wifi_ssid", &app.settings), "");
+        let problem = app.profile_problem().unwrap();
+        assert_eq!(problem.state, ProfileState::Partial);
+        assert_eq!(problem.path, file);
+        assert!(problem.problem().unwrap().contains("keeps a copy"));
+        assert_eq!(app.load_warnings.len(), 1);
+        let place = format!("line {line}: wifi_ssid");
+        assert!(app.load_warnings[0].contains(&place), "{:?}", app.load_warnings);
+
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        let saved = app.save_profile().unwrap();
+        let copy = saved.copy.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), ansi);
+        assert!(app.log.iter().any(|e| e.message.contains(&copy.display().to_string())));
+        assert!(app.profile_problem().is_none());
+        let now = read_profile(&file).unwrap();
+        assert_eq!(now.state, ProfileState::Complete);
+        assert_eq!(text_of("network_ip", &now.settings), "10.1.2.3");
+        assert_eq!(now.settings.get_u32("density"), 7);
+        // The next save has nothing left to rescue.
+        app.set_setting("density", SettingValue::Number(8)).unwrap();
+        assert_eq!(app.save_profile().unwrap().copy, None);
+        assert_eq!(names(&app.settings_dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn utf16_and_byte_order_marks_are_read() {
+        let good = precious_profile();
+        let mut with_mark = b"\xEF\xBB\xBF".to_vec();
+        with_mark.extend_from_slice(good.as_bytes());
+        let little = utf16le(&good);
+        let big: Vec<u8> = little.as_chunks::<2>().0.iter().flat_map(|[a, b]| [*b, *a]).collect();
+        let want = PrinterSettings::from_ini(&good).unwrap();
+        for raw in [with_mark, little.clone(), big] {
+            let decoded = DecodedProfile::new(&raw);
+            assert_eq!(decoded.state, ProfileState::Complete, "{:?}", decoded.problems);
+            assert_eq!(decoded.settings, want);
+        }
+        // Cut in the middle of a character: the last line is not trusted.
+        let cut = utf16le("; x\n[communication]\nwifi_ssid=shop\nnetwork_ip=10.1.2.3");
+        let decoded = DecodedProfile::new(&cut[..cut.len() - 1]);
+        assert_eq!(decoded.state, ProfileState::Partial);
+        assert_eq!(text_of("wifi_ssid", &decoded.settings), "shop");
+    }
+
+    #[test]
+    fn skipped_queue_keys_are_notes_and_not_problems() {
+        // Profiles of 0.3.0 and earlier carry settings the queue keeps now.
+        let old = "[base]\ndensity=3\nfeed_lines=4\ncut_mode=0\n";
+        let decoded = DecodedProfile::new(old.as_bytes());
+        assert_eq!(decoded.notes.len(), 2, "{:?}", decoded.notes);
+        assert!(decoded.problems.is_empty(), "{:?}", decoded.problems);
+        assert_eq!(decoded.state, ProfileState::Complete);
+        let mixed = format!("{old}no_such_setting=1\ndensity=none\n");
+        let decoded = DecodedProfile::new(mixed.as_bytes());
+        assert_eq!((decoded.notes.len(), decoded.problems.len()), (2, 2));
+        assert_eq!(decoded.state, ProfileState::Partial);
+
+        let (mut app, _, file) = app_with_profile("notes", old.as_bytes());
+        assert!(app.load_warnings.is_empty());
+        assert_eq!(app.log.iter().filter(|e| e.message.contains("feed_lines")).count(), 1);
+        // The property page may edit such a profile too.
+        save_port_setting(&app.settings_dir, PORT_A1, "serial_baud", "9600").unwrap();
+        let now = read_profile(&file).unwrap();
+        assert_eq!(now.settings.get_u32("density"), 3);
+        assert!(now.notes.is_empty());
+        app.reload_settings().unwrap();
+        assert_eq!(app.settings, now.settings);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn an_empty_profile_is_reported_and_replaced() {
+        for content in [&b""[..], b"\0\0\0\0", b" \r\n", b"; rongta-settings format 2\n\n[base]\n"] {
+            let (mut app, _, _) = app_with_profile("empty", content);
+            assert_eq!(app.profile_problem().unwrap().state, ProfileState::Empty);
+            assert_eq!(app.load_warnings.len(), 1);
+            // The page leaves the repair to the app.
+            save_port_setting(&app.settings_dir, PORT_A1, "density", "3").unwrap_err();
+            assert_eq!(app.save_profile().unwrap().copy, None);
+            assert!(app.profile_problem().is_none());
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_read_is_not_replaced() {
+        let (mut app, mut backend, file) = app_with_profile("unreadable", b"");
+        // Larger than any profile.
+        let large = vec![b'#'; user_files::MAX_FILE_BYTES as usize + 1];
+        std::fs::write(&file, &large).unwrap();
+        app.reload_settings().unwrap();
+        assert_eq!(app.settings, PrinterSettings::default());
+        let problem = app.profile_problem().unwrap();
+        assert_eq!(problem.state, ProfileState::Unreadable);
+        assert!(problem.problem().unwrap().contains("not replaced"));
+        app.set_setting("density", SettingValue::Number(3)).unwrap();
+        let error = app.save_profile().unwrap_err();
+        assert!(error.contains(&file.display().to_string()), "{error}");
+        assert!(app.has_unsaved_changes());
+        app.reset_settings();
+        app.save_profile().unwrap_err();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), large.len() as u64);
+        assert_eq!(names(&app.settings_dir), [settings_file_name(PORT_A1)]);
+
+        // It can be read again by the time of the save: the values that were
+        // never shown are kept in a copy.
+        app.refresh(&mut backend).unwrap();
+        std::fs::write(&file, precious_profile()).unwrap();
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), precious_profile());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_change_by_another_program_is_not_undone() {
+        let (mut app, _, file) = app_with_profile("merge", precious_profile().as_bytes());
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        app.set_setting("network_mask", SettingValue::Text("255.0.0.0".into())).unwrap();
+        // Meanwhile on the property page, one setting changed in both.
+        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, "density", "1").unwrap();
+        let saved = app.save_profile().unwrap();
+        assert_eq!(saved.taken_over, ["network_ip"]);
+        assert_eq!(saved.copy, None);
+        for settings in [&app.settings, &read_profile(&file).unwrap().settings] {
+            assert_eq!(text_of("network_ip", settings), "10.9.9.9");
+            assert_eq!(text_of("network_mask", settings), "255.0.0.0");
+            assert_eq!(text_of("wifi_ssid", settings), "shop");
+            assert_eq!(settings.get_u32("density"), 9);
+        }
+        // A reset replaces everything on purpose, so the change goes into
+        // the copy instead.
+        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.8.8.8").unwrap();
+        app.reset_settings();
+        let saved = app.save_profile().unwrap();
+        assert!(saved.taken_over.is_empty());
+        let copy = read_profile(&saved.copy.unwrap()).unwrap();
+        assert_eq!(text_of("network_ip", &copy.settings), "10.8.8.8");
+        assert_eq!(read_profile(&file).unwrap().settings, PrinterSettings::default());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn the_default_profile_is_copied_when_it_was_not_the_one_loaded() {
+        let (mut app, _, _) = app_with_profile("default-copy", precious_profile().as_bytes());
+        let default = app.default_profile_path();
+        std::fs::write(&default, "[base]\ndensity=1\n").unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        let copy = app.save_default_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), b"[base]\ndensity=1\n");
+        // The printer's own profile is still unsaved.
+        assert!(app.has_unsaved_changes());
+        // The same settings again: nothing would be lost.
+        assert_eq!(app.save_default_profile().unwrap().copy, None);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_failed_enumeration_loads_the_default_profile() {
+        struct Broken;
+        impl Backend for Broken {
+            fn printers(&mut self) -> Result<Vec<UsbPrinter>, String> {
+                Err("cannot enumerate printers".into())
+            }
+            fn open(&mut self, _: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
+                unreachable!()
+            }
+        }
+        let (mut app, _, _) = app_with_profile("enumeration", b"[base]\ndensity=4\n");
+        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
+        // The selected printer and its edits stay.
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        app.refresh(&mut Broken).unwrap_err();
+        assert_eq!(app.selected, Some(0));
+        assert_eq!(app.settings.get_u32("density"), 9);
+
+        let mut app = App::new(&app.settings_dir);
+        app.refresh(&mut Broken).unwrap_err();
+        assert_eq!(text_of("wifi_ssid", &app.settings), "shop");
+        app.set_setting("density", SettingValue::Number(5)).unwrap();
+        app.save_default_settings().unwrap();
+        let saved = app.load_default_profile().unwrap().settings;
+        assert_eq!(text_of("network_ip", &saved), "10.1.2.3");
+        assert_eq!(saved.get_u32("density"), 5);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_page_save_starts_from_a_v0_2_0_profile_of_the_printer() {
+        let dir = temp_dir("page-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = printer_at(Some("NEW1"), "5&2a5d1e1&0&2");
+        std::fs::write(dir.join("RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"), precious_profile()).unwrap();
+        let shown = port_profile_or_default(&dir, &p.port_name, Some(&p)).unwrap();
+        assert_eq!(text_of("wifi_ssid", &shown.settings), "shop");
+        save_port_setting_for(&dir, &p.port_name, Some(&p), "density", "7").unwrap();
+        let mut app = App::new(&dir);
+        app.refresh(&mut MockBackend::new(vec![p])).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        assert_eq!(text_of("wifi_ssid", &app.settings), "shop");
+        assert_eq!(text_of("network_ip", &app.settings), "10.1.2.3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_of_0_3_0_are_mentioned_but_not_read() {
+        let root = temp_dir("old-folder");
+        let (old, new) = (root.join("Rongta"), root.join("Wrongta"));
+        std::fs::create_dir_all(&old).unwrap();
+        let app = App::new(&new);
+        // Rongta's own programs can have files there.
+        std::fs::write(old.join("PrinterTool.ini"), "x").unwrap();
+        assert_eq!(app.old_profiles_notice(), None);
+        std::fs::write(old.join("RongtaUSB_PORT_SN-A1.ini"), precious_profile()).unwrap();
+        let notice = app.old_profiles_notice().unwrap();
+        assert!(notice.contains(&old.display().to_string()), "{notice}");
+        assert!(notice.contains(&new.display().to_string()), "{notice}");
+        assert!(app.load_profile(PORT_A1).is_none());
+        // Settings saved in the new folder end the notice.
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("default.ini"), "").unwrap();
+        assert_eq!(app.old_profiles_notice(), None);
+        // A folder with another name has no old one next to it.
+        assert_eq!(old_profile_folder(&root.join("Other")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_returning_printer_gets_its_unsaved_edits_back() {
+        for others in [vec![], vec![printer("B2")]] {
+            let (mut app, mut backend) = app_with_one("returns");
+            app.set_setting("density", SettingValue::Number(7)).unwrap();
+            // Gone, with another printer (or none) in the list.
+            backend.printers = others.clone();
+            app.refresh(&mut backend).unwrap();
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected, None);
+            assert!(app.has_unsaved_changes());
+            assert!(app.save_settings().is_err());
+            // Back again.
+            backend.printers.push(printer("A1"));
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+            assert_eq!(app.settings.get_u32("density"), 7);
+            app.save_settings().unwrap();
+            assert_eq!(app.load_settings_for(PORT_A1).unwrap().get_u32("density"), 7);
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+        // Edits that were dropped by selecting another printer stay dropped.
+        let (mut app, mut backend) = app_with_one("dropped");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        backend.printers = vec![printer("B2")];
+        app.refresh(&mut backend).unwrap();
+        app.select(0);
+        backend.printers = vec![printer("A1"), printer("B2")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, "RongtaUSB PORT:SN-B2");
+        assert!(!app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_reconnected_printer_has_no_old_status() {
+        let (mut app, mut backend) = app_with_one("reconnected");
+        let query = |app: &mut App, backend: &mut MockBackend| {
+            for _ in 0..4 {
+                backend.answer(&[HEALTHY]);
+            }
+            app.query_status(backend).unwrap();
+        };
+        query(&mut app, &mut backend);
+        app.refresh(&mut backend).unwrap();
+        assert!(app.status.is_some() && app.status_raw.is_some());
+        // The same serial number at another socket.
+        backend.printers = vec![printer_at(Some("A1"), "9&9&0&9")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, Some(0));
+        assert!(app.status.is_none() && app.status_raw.is_none());
+        query(&mut app, &mut backend);
+        backend.printers[0].usb_port = Some("USB004".into());
+        app.refresh(&mut backend).unwrap();
+        assert!(app.status.is_none());
     }
 
     #[test]

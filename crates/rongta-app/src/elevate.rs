@@ -55,6 +55,18 @@ pub fn command_line(args: &[&str]) -> Result<String, String> {
         .join(" "))
 }
 
+/// Whether a `TOKEN_ELEVATION_TYPE` is the administrator half of a split
+/// token (`TokenElevationTypeFull`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_split_token(elevation_type: i32) -> bool {
+    const FULL: i32 = 2;
+    #[cfg(windows)]
+    const _: () = assert!(FULL == windows_sys::Win32::Security::TokenElevationTypeFull);
+    elevation_type == FULL
+}
+
+#[cfg(windows)]
+pub(crate) use win::elevation_type;
 #[cfg(windows)]
 pub use win::{is_elevated, run_elevated, shares_profile_with_unelevated};
 
@@ -77,8 +89,8 @@ mod win {
 
     use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeFull,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+        GetTokenInformation, TokenElevation, TokenElevationType, TOKEN_INFORMATION_CLASS,
+        TOKEN_QUERY,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -202,11 +214,16 @@ mod win {
         token_value(TokenElevation).map(|value| value != 0)
     }
 
+    /// The `TOKEN_ELEVATION_TYPE` of this process.
+    pub(crate) fn elevation_type() -> Result<i32, String> {
+        token_value(TokenElevationType)
+    }
+
     /// True when this process has administrator rights while other programs
     /// of the same user run without them and can change the same profile.
     /// Without a split token (UAC off) they all have the same rights.
     pub fn shares_profile_with_unelevated() -> Result<bool, String> {
-        token_value(TokenElevationType).map(|value| value == TokenElevationTypeFull)
+        elevation_type().map(super::is_split_token)
     }
 
     struct Key(HKEY);
