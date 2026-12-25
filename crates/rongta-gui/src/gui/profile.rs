@@ -376,6 +376,7 @@ mod tests {
         assert!(toast
             .message
             .contains("skipped 2 settings managed by the Windows queue"));
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
     #[test]
@@ -589,6 +590,7 @@ mod tests {
             gui.app.settings.get("density"),
             Some(&SettingValue::Number(7))
         );
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
     #[test]
