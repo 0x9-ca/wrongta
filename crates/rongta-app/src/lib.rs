@@ -895,6 +895,9 @@ impl App {
     /// changes.
     pub fn use_profile(&mut self, profile: Profile) {
         self.settings = self.take_profile(profile);
+        // The user chose all of these values, so a save must not mix them
+        // with those of a file that another program writes meanwhile.
+        self.replace_all = true;
         self.dirty = true;
     }
 
@@ -1017,10 +1020,12 @@ impl App {
     /// * a file that was not loaded whole, or that is not the one that was
     ///   loaded, is copied first ([`SavedProfile::copy`]);
     /// * a setting that another program changed in the file since it was
-    ///   loaded keeps that value unless it was changed here as well
-    ///   ([`SavedProfile::taken_over`]), except after an import or a reset
-    ///   ([`App::replace_settings`], [`App::reset_settings`]), where the
-    ///   file is copied instead;
+    ///   loaded, or since there was no file yet, keeps that value unless it
+    ///   was changed here as well ([`SavedProfile::taken_over`]), except
+    ///   after an import or a reset ([`App::replace_settings`],
+    ///   [`App::reset_settings`]), where the file is copied instead;
+    /// * a save in another program at the same moment is waited for, for a
+    ///   few seconds at most;
     /// * a file that exists but cannot be read is not replaced (an error);
     /// * settings that are defaults only because the default profile, or the
     ///   file of an earlier version, could not be read are not saved under
@@ -1058,6 +1063,15 @@ impl App {
             ));
         }
         let loaded = self.loaded.as_ref().filter(|p| own && p.path == path);
+        // What the settings were before they were changed here. When the
+        // printer had no file yet, they came from the default profile, the
+        // file of an earlier version or the built-in defaults.
+        let defaults = PrinterSettings::default();
+        let base = match &self.loaded {
+            _ if !own || self.replace_all => None,
+            None => Some(&defaults),
+            Some(p) => (p.state == ProfileState::Complete).then_some(&p.settings),
+        };
         let copy = user_files::update(&self.settings_dir, &path, |old| {
             let keep_old = match old {
                 None => false,
@@ -1069,14 +1083,9 @@ impl App {
                     }
                     _ => {
                         let now = DecodedProfile::new(old);
-                        match loaded {
-                            Some(loaded)
-                                if !self.replace_all
-                                    && loaded.state == ProfileState::Complete
-                                    && now.state == ProfileState::Complete =>
-                            {
-                                taken_over =
-                                    take_over(&mut settings, &loaded.settings, &now.settings);
+                        match base {
+                            Some(base) if now.state == ProfileState::Complete => {
+                                taken_over = take_over(&mut settings, base, &now.settings);
                                 false
                             }
                             _ => {
@@ -3291,11 +3300,13 @@ mod tests {
         units.flat_map(u16::to_le_bytes).collect()
     }
 
-    /// The files next to the profiles that saves could leave behind.
+    /// The files next to the profiles that saves could leave behind. The
+    /// lock file is there on purpose.
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != user_files::LOCK_FILE)
             .collect();
         names.sort();
         names
@@ -3541,19 +3552,78 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_that_appeared_since_loading_is_copied() {
-        let (mut app, _) = app_with_one("appeared");
-        std::fs::create_dir_all(&app.settings_dir).unwrap();
-        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
-        app.reload_settings().unwrap();
-        // Saved on the property page, starting from the default profile.
-        let file = save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
-        let page = std::fs::read(&file).unwrap();
-        app.set_setting("density", SettingValue::Number(9)).unwrap();
-        let copy = app.save_profile().unwrap().copy.unwrap();
-        assert_eq!(std::fs::read(copy).unwrap(), page);
-        assert_eq!(read_profile(&file).unwrap().settings, app.settings);
-        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    fn a_profile_that_appeared_since_loading_is_merged() {
+        for default in [Some(precious_profile()), None] {
+            let (mut app, _) = app_with_one("appeared");
+            if let Some(default) = &default {
+                std::fs::create_dir_all(&app.settings_dir).unwrap();
+                std::fs::write(app.default_profile_path(), default).unwrap();
+            }
+            app.reload_settings().unwrap();
+            // Saved on the property page, starting from the same values.
+            let save = |ip| save_port_setting(&app.settings_dir, PORT_A1, "network_ip", ip).unwrap();
+            let file = save("10.9.9.9");
+            app.set_setting("density", SettingValue::Number(9)).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert_eq!((saved.copy, &saved.taken_over[..]), (None, &["network_ip"][..]));
+            let now = read_profile(&file).unwrap().settings;
+            assert_eq!(now, app.settings);
+            assert_eq!(text_of("network_ip", &now), "10.9.9.9");
+            assert_eq!(now.get_u32("density"), 9);
+            assert_eq!(text_of("wifi_ssid", &now), if default.is_some() { "shop" } else { "" });
+
+            // Settings chosen as a whole are not mixed with the file.
+            std::fs::remove_file(&file).unwrap();
+            app.reload_settings().unwrap();
+            let other = app.settings_dir.join("other.ini");
+            std::fs::write(&other, "[base]\ndensity=2\n").unwrap();
+            app.use_profile(read_profile(&other).unwrap());
+            save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.8.8.8").unwrap();
+            let page = std::fs::read(&file).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert!(saved.taken_over.is_empty());
+            assert_eq!(std::fs::read(saved.copy.unwrap()).unwrap(), page);
+            assert_eq!(app.settings.get_u32("density"), 2);
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+    }
+
+    #[test]
+    fn programs_that_save_at_the_same_moment_lose_nothing() {
+        let changes = [
+            ("density", SettingValue::Number(3)),
+            ("network_ip", SettingValue::Text("10.1.2.3".into())),
+            ("wifi_ssid", SettingValue::Text("shop".into())),
+            ("network_mask", SettingValue::Text("255.0.0.0".into())),
+        ];
+        for exists in [false, true] {
+            let dir = temp_dir("together");
+            let file = dir.join(settings_file_name(PORT_A1));
+            if exists {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&file, PrinterSettings::default().to_ini()).unwrap();
+            }
+            // Every program has loaded the settings before the first saves.
+            let all_loaded = std::sync::Barrier::new(changes.len());
+            std::thread::scope(|scope| {
+                for (id, value) in &changes {
+                    let (dir, all_loaded) = (&dir, &all_loaded);
+                    scope.spawn(move || {
+                        let mut app = App::new(dir);
+                        app.refresh(&mut MockBackend::new(vec![printer("A1")])).unwrap();
+                        app.set_setting(id, value.clone()).unwrap();
+                        all_loaded.wait();
+                        app.save_profile().unwrap();
+                    });
+                }
+            });
+            let saved = read_profile(&file).unwrap().settings;
+            for (id, value) in &changes {
+                assert_eq!(saved.get(id), Some(value), "{id}, file existed: {exists}");
+            }
+            assert_eq!(names(&dir), [settings_file_name(PORT_A1)]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

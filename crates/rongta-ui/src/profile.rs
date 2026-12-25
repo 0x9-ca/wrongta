@@ -75,10 +75,12 @@ mod tests {
             Dir(dir)
         }
 
+        /// The profiles, without the file whose lock orders the saves.
         fn files(&self) -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != ".lock")
                 .collect();
             names.sort();
             names

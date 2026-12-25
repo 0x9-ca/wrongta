@@ -375,9 +375,6 @@ pub(crate) enum Command {
     /// profile is used, which also serves printers without a file of their
     /// own. The settings that the Windows queue keeps are not in it: see
     /// `queue-settings`.
-    ///
-    /// Run commands that save settings of the same printer one after the
-    /// other, not at the same moment.
     Settings(SettingsArgs),
     /// Save the setup of a printer in one file: its saved settings and those
     /// of its Windows print queue.

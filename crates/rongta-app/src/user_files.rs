@@ -5,12 +5,14 @@
 //! file in the same folder, flushes it and renames it over the old one, so a
 //! full disk, a crash or a second program that reads at the same time finds
 //! either the old or the new content, never a part of it. [`update`]
-//! also keeps a copy of a file whose content would otherwise be lost.
+//! also keeps a copy of a file whose content would otherwise be lost, and
+//! lets one program at a time read, change and replace a profile.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub enum WriteMode<'a> {
@@ -79,6 +81,16 @@ pub(crate) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Most copies kept of one settings file (`<name>.bak-1` to `.bak-5`).
 pub const MAX_BACKUPS: u32 = 5;
 
+/// The file in the settings folder whose lock lets one save at a time read
+/// and replace a profile. The empty file stays there. A file that is left
+/// over holds nobody up: the operating system releases the lock when the
+/// program that holds it ends, also when it crashes.
+pub(crate) const LOCK_FILE: &str = ".lock";
+
+/// Longest wait for the save of another program. A save takes milliseconds,
+/// and the printer property page waits on the thread of its window.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+
 /// What [`update`] writes.
 pub(crate) struct Replacement {
     pub(crate) text: String,
@@ -93,6 +105,11 @@ pub(crate) struct Replacement {
 /// Nothing is written when the current content cannot be read (its values
 /// would be lost unseen), when `plan` refuses, or when the copy that `plan`
 /// asks for cannot be stored. Returns the path of that copy.
+///
+/// Other calls of this function for the same folder, in this program or
+/// another one, wait until this one is done, so none of them starts from
+/// content that is about to be replaced. After [`LOCK_WAIT`] a waiting call
+/// gives up with an error and writes nothing.
 ///
 /// The content is read with the rights the file is written with. An elevated
 /// program must not copy a file that only administrators may read into the
@@ -123,6 +140,36 @@ pub fn read_text(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path)?).map_err(|_| {
         let reason = "it is not UTF-8 text; save it as UTF-8";
         io::Error::new(io::ErrorKind::InvalidData, reason)
+    })
+}
+
+/// Lock `file` against every other handle, waiting for at most `timeout`.
+/// `false` when another program still has the lock then.
+pub fn lock_within(file: &File, timeout: Duration) -> io::Result<bool> {
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+/// Open the lock file `path`, or create it. Reading is enough for a lock, so
+/// a file that belongs to another account serves as well.
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    // Opening a pipe would wait for its other end.
+    if fs::metadata(path).is_ok_and(|info| !info.is_file()) {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    File::open(path).or_else(|_| {
+        File::options().write(true).create(true).truncate(false).open(path)
     })
 }
 
@@ -172,7 +219,7 @@ fn retry_while<T>(
     passing: impl Fn(&io::Error) -> bool,
     mut work: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut pause = std::time::Duration::from_millis(10);
+    let mut pause = Duration::from_millis(10);
     loop {
         match work() {
             Err(e) if passing(&e) && pause.as_millis() <= 160 => {
@@ -224,7 +271,7 @@ fn replace_file(
 /// belong to a save in another program. Errors do not matter, and with
 /// reduced rights nothing is removed.
 fn remove_left_over(target: &Path) {
-    const OLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    const OLD: Duration = Duration::from_secs(10 * 60);
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return;
     };
@@ -261,6 +308,32 @@ enum Folder {
 }
 
 impl Folder {
+    /// Keep other saves in `dir` out until the returned file is dropped.
+    ///
+    /// `None` where no lock can be had, for example on a network drive
+    /// without locks or in a folder that takes no new files. The save goes on
+    /// in that case: it can still work, and only a save in another program at
+    /// the same moment could then be lost.
+    fn lock(&self, dir: &Path) -> io::Result<Option<File>> {
+        let path = dir.join(LOCK_FILE);
+        let file = match self {
+            Self::Ordinary => open_lock_file(&path),
+            #[cfg(windows)]
+            Self::Reduced(folder) => folder.open_checked(&path, true),
+        };
+        let Ok(file) = file else { return Ok(None) };
+        match lock_within(&file, LOCK_WAIT) {
+            Ok(true) => Ok(Some(file)),
+            Ok(false) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another program is saving settings at this moment, so nothing was saved. Save \
+                 again. If that does not help, close the other Wrongta windows and the printer \
+                 properties, then save again",
+            )),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// The content of `path`, `None` when it does not exist.
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         let result = match self {
@@ -443,6 +516,10 @@ impl Rights {
         plan: impl FnOnce(Option<&[u8]>) -> Result<Replacement, String>,
     ) -> Result<Option<PathBuf>, WriteError> {
         let folder = self.folder(dir)?;
+        let _lock = folder.lock(dir).map_err(|source| WriteError {
+            message: source.to_string(),
+            source,
+        })?;
         let old = folder.read(path).map_err(|source| WriteError {
             message: format!(
                 "cannot read the settings already saved in {} ({source}), so they were not \
@@ -638,7 +715,7 @@ mod win {
         }
 
         /// Open the file itself for writing, never the target of a link.
-        fn open_checked(&self, path: &Path, create: bool) -> Result<File> {
+        pub(super) fn open_checked(&self, path: &Path, create: bool) -> Result<File> {
             let file = File::options()
                 .write(true)
                 .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES)
@@ -922,7 +999,7 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::user_files::{with_user_rights, Replacement, WriteMode};
+        use crate::user_files::{with_user_rights, Replacement, WriteMode, LOCK_FILE};
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::{symlink_dir, symlink_file};
         use std::process::Command;
@@ -1157,6 +1234,9 @@ mod win {
             symlink_file(&existing, &local_link).unwrap();
             symlink_file(share.join("existing"), &share_link).unwrap();
             symlink_dir(&share, &folder_link).unwrap();
+            let linked_lock = temp.0.join("linked-lock");
+            fs::create_dir(&linked_lock).unwrap();
+            symlink_file(protected.0.join("lock"), linked_lock.join(LOCK_FILE)).unwrap();
 
             reduced(|rights| {
                 assert_reduced_privileges();
@@ -1239,6 +1319,18 @@ mod win {
                 assert_eq!(fs::read(&atomic).unwrap(), b"second");
                 assert_eq!(fs::read(&copy).unwrap(), b"first");
                 assert_user_owner(&copy);
+                assert_user_owner(&temp.0.join(LOCK_FILE));
+                // A lock file that is a link is not followed, and the save
+                // works without the lock.
+                let profile = linked_lock.join("profile");
+                rights
+                    .update(&linked_lock, &profile, |_| {
+                        Ok(Replacement { text: "new".into(), keep_old: false })
+                    })
+                    .unwrap();
+                assert_eq!(fs::read(&profile).unwrap(), b"new");
+                assert!(linked_lock.join(LOCK_FILE).is_symlink());
+                assert_eq!(contents(&protected.0), original);
                 for link in [&local_link, &share_link] {
                     let error = rights
                         .update(&temp.0, link, |_| panic!("The link was read."))
@@ -1345,10 +1437,12 @@ mod tests {
             Self(path)
         }
 
+        /// The files in the folder, without the lock file.
         fn names(&self) -> Vec<String> {
             let mut names: Vec<String> = fs::read_dir(&self.0)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name != LOCK_FILE)
                 .collect();
             names.sort();
             names
@@ -1372,6 +1466,60 @@ mod tests {
                 result.unwrap();
             }
         }
+    }
+
+    #[test]
+    fn saves_at_the_same_moment_wait_for_each_other() {
+        let dir = Directory::create("together");
+        let path = dir.0.join("list");
+        let count = |old: Option<&[u8]>| old.map_or(0, <[u8]>::len);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        update(&dir.0, &path, |old| {
+                            let text = "x".repeat(count(old) + 1);
+                            // Without the lock another thread would read the
+                            // same content in this time.
+                            std::thread::sleep(Duration::from_millis(5));
+                            Ok(Replacement { text, keep_old: false })
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read(&path).unwrap().len(), 20);
+        assert_eq!(dir.names(), ["list"]);
+    }
+
+    #[test]
+    fn a_save_does_not_wait_forever_for_another_one() {
+        let dir = Directory::create("held");
+        let path = dir.0.join("profile");
+        // Left over from a program that is gone: nobody holds the lock.
+        fs::write(dir.0.join(LOCK_FILE), "").unwrap();
+        dir.save(&path, "first").unwrap();
+
+        let holder = File::open(dir.0.join(LOCK_FILE)).unwrap();
+        holder.try_lock().unwrap();
+        let start = Instant::now();
+        let error = update(&dir.0, &path, |_| panic!("read without the lock")).unwrap_err();
+        assert!(start.elapsed() >= LOCK_WAIT);
+        assert!(error.message.contains("nothing was saved"), "{}", error.message);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(dir.names(), ["profile"]);
+        drop(holder);
+        dir.save(&path, "second").unwrap();
+    }
+
+    #[test]
+    fn a_save_works_where_no_lock_can_be_had() {
+        let dir = Directory::create("no-lock");
+        let path = dir.0.join("profile");
+        fs::create_dir(dir.0.join(LOCK_FILE)).unwrap();
+        dir.save(&path, "new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use rongta_escpos::rp332::{
     NvLogo, NV_LOGO_MAX_COUNT, NV_LOGO_MAX_DATA, NV_LOGO_MAX_HEIGHT_UNITS, NV_LOGO_MAX_WIDTH_UNITS,
 };
 use rongta_usb::UsbPrinter;
-use std::fs::{self, File, Metadata, TryLockError};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -325,22 +325,13 @@ struct Store {
 }
 
 fn lock_with_timeout(file: &File, timeout: Duration) -> io::Result<()> {
-    let start = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) => {}
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Another Wrongta program or window is using the saved logos.",
-            ));
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    if rongta_app::user_files::lock_within(file, timeout)? {
+        return Ok(());
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Another Wrongta program or window is using the saved logos.",
+    ))
 }
 
 impl Store {
