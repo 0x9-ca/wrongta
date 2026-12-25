@@ -1202,7 +1202,8 @@ impl<'a> Writer<'a> {
             Content::Qr { size, level, data } => {
                 let data = scope.expand_exact(data)?;
                 let data = data.trim().as_bytes();
-                let modules = qr::modules(data, *level).map_err(|e| format!("@qr: {e}"))?;
+                // The size it has at most, so that it fits in any case.
+                let modules = qr::max_modules(data, *level).map_err(|e| format!("@qr: {e}"))?;
                 // Below 3 dots per module phones have trouble.
                 let fitting = (paper / modules).min(6);
                 let size = match size {
@@ -1211,7 +1212,7 @@ impl<'a> Writer<'a> {
                     _ => {
                         let dots = usize::from(size.unwrap_or(2)) * modules;
                         return Err(format!(
-                            "the QR code needs {dots} dots, the paper has {paper}"
+                            "the QR code needs up to {dots} dots, the paper has {paper}"
                         ));
                     }
                 };
@@ -1708,6 +1709,17 @@ mod tests {
         let mut qr = EscPos::new();
         qr.qr(b"a=b", 3, QrErrorCorrection::High).unwrap();
         assert_eq!(body("@qr ec=h size=3 a=b"), qr.as_bytes());
+        // 70 digits need 29 modules if the printer packs them and 37 if not.
+        // On paper of 576 dots only the first would fit with 16 dots each.
+        let digits = "1234567890".repeat(7);
+        assert_eq!(
+            qr::modules(digits.as_bytes(), QrErrorCorrection::Medium),
+            Ok(29)
+        );
+        assert!(error(&format!("@qr size=16 {digits}")).contains("up to 592 dots"));
+        assert!(body(&format!("@qr {digits}"))
+            .windows(3)
+            .any(|w| w == [49, 67, 6]));
         // A long text gets smaller modules.
         let mut data = Data::new();
         data.set("long", "x".repeat(900));

@@ -160,22 +160,37 @@ fn data_bytes(version: usize, level: usize) -> usize {
         - usize::from(EC_BYTES[level][version - 1]) * usize::from(BLOCKS[level][version - 1])
 }
 
-/// The smallest version that holds the data.
-fn version_for(data: &[u8], level: usize) -> Result<usize, SymbolError> {
-    let mode = Mode::of(data);
-    let bits = mode.data_bits(data.len());
+/// The smallest version that holds `len` characters stored in `mode`.
+fn smallest_version(mode: Mode, len: usize, level: usize) -> Option<usize> {
+    let bits = mode.data_bits(len);
     VERSIONS
         .into_iter()
         .find(|v| 4 + mode.length_bits(*v) + bits <= data_bytes(*v, level) * 8)
-        .ok_or(SymbolError {
-            reason: "the data is too long for a QR code with this error correction",
-        })
+}
+
+/// The smallest version that holds the data.
+fn version_for(data: &[u8], level: usize) -> Result<usize, SymbolError> {
+    smallest_version(Mode::of(data), data.len(), level).ok_or(SymbolError {
+        reason: "the data is too long for a QR code with this error correction",
+    })
 }
 
 /// Modules per side of the code for `data`, without the blank margin of four
 /// modules that a scanner needs.
 pub fn modules(data: &[u8], level: QrErrorCorrection) -> Result<usize, SymbolError> {
     version_for(data, level_index(level)).map(size_of)
+}
+
+/// The largest number of modules per side a printer may need for `data`. It
+/// is reached if the printer stores digits and capital letters as bytes
+/// instead of packing them. Which of the two the RP332 does is not known, so
+/// this is the size to compare with the paper.
+pub fn max_modules(data: &[u8], level: QrErrorCorrection) -> Result<usize, SymbolError> {
+    // Fails for the same data as `modules`: what only fits when packed is
+    // packed, and needs the largest code at most.
+    modules(data, level)?;
+    let version = smallest_version(Mode::Bytes, data.len(), level_index(level));
+    Ok(size_of(version.unwrap_or(*VERSIONS.end())))
 }
 
 /// A finished QR code.
@@ -566,6 +581,12 @@ mod tests {
         assert_eq!(modules(b"HELLO WORLD", LEVELS[2]), Ok(21));
         assert_eq!(modules(&[b'a'; 17], LEVELS[0]), Ok(21));
         assert_eq!(modules(&[b'a'; 18], LEVELS[0]), Ok(25));
+        // Without packing, 18 digits need the next version too.
+        assert_eq!(modules(&[b'1'; 18], LEVELS[0]), Ok(21));
+        assert_eq!(max_modules(&[b'1'; 18], LEVELS[0]), Ok(25));
+        assert_eq!(max_modules(&[b'a'; 18], LEVELS[0]), Ok(25));
+        assert_eq!(max_modules(&[b'1'; 7089], LEVELS[0]), Ok(177));
+        assert!(max_modules(&[b'1'; 7090], LEVELS[0]).is_err());
     }
 
     #[test]
