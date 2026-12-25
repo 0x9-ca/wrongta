@@ -1278,6 +1278,9 @@ impl<'a> Writer<'a> {
         text: u8,
         content: &str,
     ) -> Result<(), String> {
+        if content.is_empty() {
+            return Err("@barcode has no data".into());
+        }
         let symbology = symbology(kind);
         let data = match kind {
             BarcodeKind::Code128 => code128(content)?,
@@ -1302,20 +1305,14 @@ impl<'a> Writer<'a> {
                 code.width_dots()
             ));
         }
-        // Numbers without their check digit get it here.
-        let data = match kind {
-            BarcodeKind::UpcA | BarcodeKind::Ean13 | BarcodeKind::Ean8 => {
-                code.text().as_bytes().to_vec()
-            }
-            _ => data,
-        };
-        let len = u8::try_from(data.len()).map_err(|_| "@barcode: too much data".to_string())?;
+        let len =
+            u8::try_from(code.data().len()).map_err(|_| "@barcode: too much data".to_string())?;
         self.send_style(self.style);
         self.out
             .raw(&[GS, b'H', text, GS, b'f', 0])
             .raw(&[GS, b'h', height, GS, b'w', module])
             .raw(&[GS, b'k', 65 + symbology, len])
-            .raw(&data);
+            .raw(code.data());
         Ok(())
     }
 }
@@ -1700,6 +1697,13 @@ mod tests {
             body("@barcode code128 height=50 width=2 text=none No{{1"),
             b"\x1DH\x00\x1Df\x00\x1Dh\x32\x1Dw\x02\x1DkI\x07{BNo{{1"
         );
+        for (template, sent) in [
+            ("@barcode upc-e 425261", &b"\x1DkB\x0C042100005264"[..]),
+            ("@barcode codabar a12b", b"\x1DkG\x04A12B"),
+            ("@barcode code39 *AB*", b"\x1DkE\x02AB"),
+        ] {
+            assert!(body(template).ends_with(sent), "{template}");
+        }
         let long = body("@barcode code39 ABCDEFGHIJKL");
         assert!(long.windows(3).any(|w| w == b"\x1Dw\x02"), "{long:X?}");
         let mut qr = EscPos::new();
@@ -1864,6 +1868,8 @@ mod tests {
             "line 2: items, row 1: there is no value for {nmae}"
         );
         assert!(error("{items}").contains("is a list"));
+        assert!(error("@barcode code128 {empty}").contains("has no data"));
+        assert!(error("@qr {empty}").contains("is empty"));
         assert!(error("@row a | {shop} x\n@columns * 3r\n@row a | {shop}").contains("line 3"));
     }
 

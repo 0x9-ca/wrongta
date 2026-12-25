@@ -33,9 +33,20 @@ fn error<T>(reason: &'static str) -> Result<T, SymbolError> {
 pub struct Barcode {
     elements: Vec<u8>,
     text: String,
+    data: Vec<u8>,
 }
 
 impl Barcode {
+    /// Bars whose readable text is also what `GS k` takes.
+    fn new(elements: Vec<u8>, text: String) -> Self {
+        let data = text.clone().into_bytes();
+        Barcode {
+            elements,
+            text,
+            data,
+        }
+    }
+
     /// Build the barcode a printer makes of the data of `GS k`.
     ///
     /// `symbology` counts from 0 (UPC-A) to 8 (CODE128), as in
@@ -71,6 +82,15 @@ impl Barcode {
     /// The readable text a printer sets above or below the bars.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The same content for `GS k`, in the form Rongta's command set asks
+    /// for: numbers with their check digit, UPC-E as the UPC-A number of 12
+    /// digits it stands for, CODABAR in capitals and CODE39 without the `*`
+    /// around it. [`Barcode::from_command`] also reads the other forms, which
+    /// some printers take.
+    pub fn data(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -184,7 +204,7 @@ fn scaled(mut elements: Vec<u8>, module: u8, text: String) -> Result<Barcode, Sy
     for e in &mut elements {
         *e *= module;
     }
-    Ok(Barcode { elements, text })
+    Ok(Barcode::new(elements, text))
 }
 
 fn ean13(d: &[u8; 13], upc: bool, module: u8) -> Result<Barcode, SymbolError> {
@@ -225,7 +245,10 @@ fn upc_e(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
     let mut text = vec![0];
     text.extend(short);
     text.push(check);
-    scaled(out, module, digit_text(&text))
+    let mut code = scaled(out, module, digit_text(&text))?;
+    code.data = digit_text(&upc_e_long(short)).into_bytes();
+    code.data.push(b'0' + check);
+    Ok(code)
 }
 
 /// The UPC-A number behind six UPC-E digits, without its check digit.
@@ -398,10 +421,7 @@ fn code39(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
     let mut elements = Vec::with_capacity((inner.len() + 2) * 10);
     let framed = [b"*", inner, b"*"].concat();
     push_characters(&mut elements, framed.into_iter(), &CODE39, module)?;
-    Ok(Barcode {
-        elements,
-        text: ascii_text(inner),
-    })
+    Ok(Barcode::new(elements, ascii_text(inner)))
 }
 
 fn codabar(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
@@ -412,10 +432,7 @@ fn codabar(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
     }
     let mut elements = Vec::with_capacity(upper.len() * 8);
     push_characters(&mut elements, upper.iter().copied(), &CODABAR, module)?;
-    Ok(Barcode {
-        elements,
-        text: ascii_text(&upper),
-    })
+    Ok(Barcode::new(elements, ascii_text(&upper)))
 }
 
 fn itf(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
@@ -436,10 +453,7 @@ fn itf(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
         push_pattern(&mut elements, &both, module);
     }
     push_pattern(&mut elements, "wnn", module);
-    Ok(Barcode {
-        elements,
-        text: digit_text(&d),
-    })
+    Ok(Barcode::new(elements, digit_text(&d)))
 }
 
 // ---------------------------------------------------------------------------
@@ -514,7 +528,9 @@ fn code93(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
         push_bits(&mut elements, CODE93[usize::from(value)]);
     }
     elements.push(1);
-    scaled(elements, module, ascii_text(data))
+    let mut code = scaled(elements, module, ascii_text(data))?;
+    code.data = data.to_vec();
+    Ok(code)
 }
 
 /// Append the runs of equal bits in a nine-module pattern. Every pattern
@@ -574,7 +590,8 @@ fn code128(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
     let mut shifted = false;
     while let [first, more @ ..] = rest {
         rest = more;
-        if *first == b'{' && set != CodeSet::C || *first == b'{' && !more.is_empty() {
+        // In code set C a last { is the number 123, which does not exist.
+        if *first == b'{' && (set != CodeSet::C || !more.is_empty()) {
             let [code, after @ ..] = more else {
                 return error("CODE128 data ends with {");
             };
@@ -649,7 +666,9 @@ fn code128(data: &[u8], module: u8) -> Result<Barcode, SymbolError> {
         elements.extend(six);
     }
     elements.extend(CODE128_STOP);
-    scaled(elements, module, text)
+    let mut code = scaled(elements, module, text)?;
+    code.data = data.to_vec();
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -719,6 +738,27 @@ mod tests {
             let back = upc_e_short(long[1..].try_into().unwrap()).unwrap();
             // Two short forms can mean one number; the number must agree.
             assert_eq!(upc_e_long(back), long);
+        }
+    }
+
+    #[test]
+    fn data_has_the_form_of_rongtas_command_set() {
+        for (symbology, given, want) in [
+            (0, &b"03600029145"[..], &b"036000291452"[..]),
+            // GS k 66 takes 11 or 12 digits and prints fewer as text.
+            (1, b"425261", b"042100005264"),
+            (1, b"04252614", b"042100005264"),
+            (1, b"04210000526", b"042100005264"),
+            (3, b"7351353", b"73513537"),
+            (4, b"*AB*", b"AB"),
+            (5, b"1234", b"1234"),
+            (6, b"a12b", b"A12B"),
+            (7, b"a\x01", b"a\x01"),
+            (8, b"{C\x0C{Bx", b"{C\x0C{Bx"),
+        ] {
+            let code = build(symbology, given);
+            assert_eq!(code.data(), want);
+            assert_eq!(build(symbology, want), code);
         }
     }
 

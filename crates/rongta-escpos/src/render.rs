@@ -1014,6 +1014,12 @@ impl<'a> Renderer<'a> {
                 return Ok(());
             }
         };
+        let short_upc_e = symbology == 1 && !matches!(data.len(), 11 | 12);
+        if short_upc_e || symbology == 6 && data != code.data() {
+            self.note(format!(
+                "Rongta's manual does not list this form of {name} data; the printer may not print it"
+            ));
+        }
         let width = code.width_dots() as usize;
         let font = self.modes.barcode_font;
         let bars = self.modes.barcode_height;
@@ -1486,6 +1492,8 @@ mod tests {
             (b"\x1Fw\x00\x00", "not drawn"),
             (b"\x1Dv0", "not drawn"),
             (b"\x1Dk\x02123\x00", "cannot print this EAN-13"),
+            (b"\x1DkB\x06425261", "this form of UPC-E"),
+            (b"\x1DkG\x04a12b", "this form of CODABAR"),
             (b"\x1D(k\x03\x00\x31\x51\x30", "without content"),
         ] {
             let page = draw(data);

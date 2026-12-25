@@ -380,7 +380,7 @@ impl Page {
         // Known good data. All fit 384 dots with bars of 2 dots.
         let codes: [(BarcodeKind, &str, &[u8]); 9] = [
             (BarcodeKind::UpcA, "UPC-A", b"036000291452"),
-            (BarcodeKind::UpcE, "UPC-E", b"04252614"),
+            (BarcodeKind::UpcE, "UPC-E", b"042100005264"),
             (BarcodeKind::Ean13, "EAN-13", b"4006381333931"),
             (BarcodeKind::Ean8, "EAN-8", b"73513537"),
             (BarcodeKind::Code39, "CODE39", b"ABC-123"),
