@@ -400,9 +400,9 @@ fn check_ip(ip: [u8; 4]) -> Result<(), EscPosError> {
 /// Stricter than the tool, which checks only the first octet of `ip`: the
 /// printer cannot report its address, so values that can never work are
 /// refused. Those are the network and broadcast address of the subnet, a mask
-/// without room for a second device, and a gateway that is not a unicast
-/// address (0.0.0.0 stands for no gateway). A gateway outside the subnet is
-/// accepted: it is of no use, but the printer still works inside its subnet.
+/// without room for a second device, and a gateway that no device can have
+/// (0.0.0.0 stands for no gateway). A gateway outside the subnet is accepted:
+/// it is of no use, but the printer still works inside its subnet.
 pub fn ethernet_static(
     ip: [u8; 4],
     mask: [u8; 4],
@@ -422,13 +422,16 @@ pub fn ethernet_static(
         });
     }
     // A /31 has neither a network nor a broadcast address.
-    let host = u32::from_be_bytes(ip) & !m;
-    if m.leading_ones() <= 30 && (host == 0 || host == !m) {
+    let reserved = |a: u32| m.leading_ones() <= 30 && (a & !m == 0 || a & !m == !m);
+    let (address, router) = (u32::from_be_bytes(ip), u32::from_be_bytes(gateway));
+    if reserved(address) {
         return Err(EscPosError::Forbidden {
             what: "the IP address is the network or broadcast address of its subnet",
         });
     }
-    if gateway != [0; 4] && (gateway[0] == 0 || gateway[0] > 223 || gateway[0] == 127) {
+    let no_device = matches!(gateway[0], 0 | 127 | 224..)
+        || (router & m == address & m && reserved(router));
+    if gateway != [0; 4] && no_device {
         return Err(EscPosError::Forbidden {
             what: "the gateway is not a device address (use 0.0.0.0 for no gateway)",
         });
@@ -808,6 +811,9 @@ mod tests {
             ([192, 168, 1, 5], mask, [255; 4]),
             ([192, 168, 1, 5], mask, [224, 0, 0, 1]),
             ([192, 168, 1, 5], mask, [0, 0, 0, 1]),
+            // The broadcast and network address of the printer's own subnet.
+            ([192, 168, 1, 5], mask, [192, 168, 1, 255]),
+            ([192, 168, 1, 5], mask, [192, 168, 1, 0]),
         ] {
             assert!(ethernet_static(ip, mask, gateway).is_err(), "{ip:?} {mask:?} {gateway:?}");
         }
@@ -815,6 +821,8 @@ mod tests {
             ([192, 168, 1, 5], mask, [0; 4]),
             // Of no use, but the printer works inside its subnet.
             ([192, 168, 1, 5], mask, [10, 0, 0, 1]),
+            // The mask of another subnet is not known.
+            ([192, 168, 1, 5], mask, [10, 0, 0, 255]),
             // .0 and .255 are ordinary addresses in a larger subnet.
             ([10, 0, 1, 0], [255, 255, 0, 0], [10, 0, 0, 1]),
             ([10, 0, 1, 255], [255, 255, 0, 0], [10, 0, 0, 1]),
