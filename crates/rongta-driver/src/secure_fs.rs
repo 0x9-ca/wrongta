@@ -49,7 +49,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SetNamedSecurityInfoW,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, GetAce, GetAclInformation, LookupAccountNameW, ACE_HEADER,
@@ -144,7 +144,13 @@ pub(crate) fn program_files_dir() -> Result<PathBuf, String> {
 }
 
 /// Memory returned by an API that must be released with `LocalFree`.
-struct LocalBox(HLOCAL);
+pub(crate) struct LocalBox(HLOCAL);
+
+impl LocalBox {
+    pub(crate) fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+}
 
 impl Drop for LocalBox {
     fn drop(&mut self) {
@@ -158,7 +164,12 @@ impl Drop for LocalBox {
 
 /// The security descriptor for installer-owned directories.
 fn install_dir_security() -> io::Result<LocalBox> {
-    let sddl = wide(INSTALL_DIR_SDDL);
+    security_from_sddl(INSTALL_DIR_SDDL)
+}
+
+/// The security descriptor that `sddl` describes.
+pub(crate) fn security_from_sddl(sddl: &str) -> io::Result<LocalBox> {
+    let sddl = wide(sddl);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: NUL-terminated SDDL and a valid out pointer; the descriptor
     // is owned by the returned LocalBox.
@@ -693,6 +704,32 @@ fn check_trusted_with(
         }
     }
     Ok(())
+}
+
+/// Whether SYSTEM or Administrators own the kernel object behind `handle`,
+/// which needs `READ_CONTROL` access. False when that cannot be read.
+pub(crate) fn kernel_object_owner_is_trusted(handle: HANDLE) -> bool {
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: valid handle; the descriptor is freed by LocalBox and `owner`
+    // points into it.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _free = LocalBox(descriptor);
+    // SAFETY: a non-null owner is a valid SID inside the descriptor.
+    rc == 0
+        && !owner.is_null()
+        && unsafe { sid_string(owner) }.is_some_and(|sid| trust::is_trusted_sid(&sid))
 }
 
 /// Advice appended to a spooler folder or file trust error.

@@ -141,9 +141,11 @@ use crate::models::{
     model_for_printer, queue_name, unique_queue_name, unsupported_model, variants_for,
     DriverVariant, DRIVER_VARIANTS,
 };
+use crate::installer_lock::InstallerLock;
 use crate::queues::{
-    check_queue_move, kept_queue_driver_warning, plan_usb_queue, unknown_model_warning,
-    unmatched_usb_queues, QueueInfo, QueuePlan,
+    check_queue_move, delete_refused_by_jobs, is_pending_deletion, is_redirected_queue,
+    kept_queue_driver_warning, plan_usb_queue, unknown_model_warning, unmatched_usb_queues,
+    PendingQueue, QueueInfo, QueuePlan, QueueRemovals,
 };
 use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
@@ -423,6 +425,12 @@ struct LocalPrinter {
     /// Comma-separated port list.
     ports: String,
     driver: String,
+    /// `PRINTER_STATUS_*` flags.
+    status: u32,
+    /// `PRINTER_ATTRIBUTE_*` flags.
+    attributes: u32,
+    /// Number of print jobs.
+    jobs: u32,
 }
 
 impl LocalPrinter {
@@ -431,6 +439,14 @@ impl LocalPrinter {
             name: self.name.clone(),
             ports: self.ports.clone(),
             rongta: is_rongta_driver(&self.driver),
+        }
+    }
+
+    /// This queue as one that Windows is deleting.
+    fn pending(&self) -> PendingQueue {
+        PendingQueue {
+            name: self.name.clone(),
+            jobs: self.jobs,
         }
     }
 }
@@ -456,6 +472,9 @@ fn enum_local_printers() -> Result<Vec<LocalPrinter>, String> {
                 name: string_in_buffer(bytes, p.pPrinterName)?,
                 ports: string_in_buffer(bytes, p.pPortName).unwrap_or_default(),
                 driver: string_in_buffer(bytes, p.pDriverName).unwrap_or_default(),
+                status: p.Status,
+                attributes: p.Attributes,
+                jobs: p.cJobs,
             })
         })
         .collect())
@@ -519,6 +538,7 @@ pub struct MonitorRemoval {
 /// remove the Rongta queues first.
 pub fn remove_monitor() -> Result<MonitorRemoval, String> {
     check_architecture()?;
+    let _lock = InstallerLock::acquire()?;
     // The vendor's monitor has the same name: never unregister it, only
     // clean up this project's DLL.
     let registered = registered_monitor_dll()
@@ -2797,7 +2817,18 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     };
     let mut result = QueueResult::default();
     let existing = enum_local_printers()?;
-    let infos: Vec<QueueInfo> = existing.iter().map(LocalPrinter::info).collect();
+    // A queue that Windows is deleting takes no jobs, so it does not count. Its
+    // name stays taken: AddPrinter would change that queue instead of creating
+    // one.
+    let (dying, usable): (Vec<_>, Vec<_>) =
+        existing.iter().partition(|q| is_pending_deletion(q.status));
+    result.warnings.extend(
+        dying
+            .into_iter()
+            .filter(|q| q.info().rongta && q.info().uses_port(usb_port))
+            .map(|q| format!("{} It was not used for the printer on {usb_port}.", q.pending().describe())),
+    );
+    let infos: Vec<QueueInfo> = usable.into_iter().map(LocalPrinter::info).collect();
     if let QueuePlan::Keep { queue } = plan_usb_queue(&infos, usb_port) {
         result.warnings.push(format!(
             "The installer kept queue {queue:?} because it already prints to {usb_port}."
@@ -2864,7 +2895,7 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
 /// exact print and the queue it goes to.
 pub fn print_raw(queue: &str, document: &str, data: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::Graphics::Printing::{
-        EndDocPrinter, EndPagePrinter, StartDocPrinterW, StartPagePrinter, WritePrinter,
+        AbortPrinter, EndDocPrinter, EndPagePrinter, StartDocPrinterW, StartPagePrinter, WritePrinter,
         DOC_INFO_1W,
     };
     let len = u32::try_from(data.len()).map_err(|_| "print data too large".to_string())?;
@@ -2892,23 +2923,42 @@ pub fn print_raw(queue: &str, document: &str, data: &[u8]) -> Result<(), String>
         close(handle);
         return Err(e);
     }
-    let mut written = 0u32;
-    // SAFETY: open handle with a started document; `data` holds `len` bytes.
-    let ok = unsafe {
-        StartPagePrinter(handle) != 0
-            && WritePrinter(handle, data.as_ptr().cast(), len, &mut written) != 0
-            && EndPagePrinter(handle) != 0
+    let failed = |step: &str| Err(error_text(&format!("{step}({queue})"), last_error()));
+    let send = || -> Result<(), String> {
+        // SAFETY: open handle with a started document.
+        if unsafe { StartPagePrinter(handle) } == 0 {
+            return failed("StartPagePrinter");
+        }
+        let mut written = 0u32;
+        // SAFETY: as above; `data` holds `len` bytes.
+        if unsafe { WritePrinter(handle, data.as_ptr().cast(), len, &mut written) } == 0 {
+            return failed("WritePrinter");
+        }
+        if written != len {
+            return Err(format!(
+                "The Print Spooler took only {written} of {len} bytes for queue {queue:?}. The \
+                 disk may be full."
+            ));
+        }
+        // SAFETY: as above, with a started page.
+        if unsafe { EndPagePrinter(handle) } == 0 {
+            return failed("EndPagePrinter");
+        }
+        Ok(())
     };
-    let error = (!ok || written != len)
-        .then(|| error_text(&format!("WritePrinter({queue})"), last_error()));
-    // SAFETY: open handle with a started document.
-    let ended = unsafe { EndDocPrinter(handle) } != 0;
-    close(handle);
-    match error {
-        Some(e) => Err(e),
-        None if !ended => Err(format!("EndDocPrinter({queue}) failed")),
-        None => Ok(()),
+    let mut result = send();
+    if result.is_ok() {
+        // SAFETY: open handle with a started document.
+        if unsafe { EndDocPrinter(handle) } == 0 {
+            result = failed("EndDocPrinter");
+        }
+    } else {
+        // Ending the document would print the part that was written.
+        // SAFETY: open handle with a started document.
+        unsafe { AbortPrinter(handle) };
     }
+    close(handle);
+    result
 }
 
 /// This handle grants full access to the queue and closes on drop.
@@ -2981,10 +3031,16 @@ pub fn move_queue_to_usb_port(
     if string_in_buffer(bytes, info.pPrinterName).as_deref() != Some(name) {
         return Err("The queue name changed before the move.".into());
     }
+    if is_pending_deletion(info.Status) {
+        return Err("Windows is deleting this queue.".into());
+    }
     let local = LocalPrinter {
         name: name.to_string(),
         ports: string_in_buffer(bytes, info.pPortName).unwrap_or_default(),
         driver: string_in_buffer(bytes, info.pDriverName).unwrap_or_default(),
+        status: info.Status,
+        attributes: info.Attributes,
+        jobs: info.cJobs,
     };
     let port = check_queue_move(&local.info(), &local.driver, expected_port, printer, listed)?;
     set_queue_ports(&queue, name, expected_port, port)
@@ -3065,11 +3121,32 @@ pub fn list_queue_infos() -> Result<Vec<QueueInfo>, String> {
 pub fn list_unmatched_usb_queues() -> Result<Vec<QueueInfo>, String> {
     let ports = crate::usb_ports::connected_ports()
         .map_err(|e| format!("Windows could not list the connected USB printers ({e})."))?;
-    Ok(unmatched_usb_queues(&list_queue_infos()?, &ports))
+    // Moving a queue that Windows is deleting would not bring it back.
+    let queues: Vec<QueueInfo> = enum_local_printers()?
+        .iter()
+        .filter(|q| !is_pending_deletion(q.status))
+        .map(LocalPrinter::info)
+        .collect();
+    Ok(unmatched_usb_queues(&queues, &ports))
 }
 
-/// Delete one queue.
+/// Delete one queue. An error also means that Windows accepted the deletion
+/// but still lists the queue, because it holds jobs or a program has it open.
 pub fn remove_queue(name: &str) -> Result<(), String> {
+    match delete_queue(name)? {
+        None => Ok(()),
+        Some(pending) => Err(pending.describe()),
+    }
+}
+
+/// Delete one queue. Returns it if Windows still lists it after a moment.
+fn delete_queue(name: &str) -> Result<Option<PendingQueue>, String> {
+    let find = || {
+        enum_local_printers()
+            .ok()?
+            .into_iter()
+            .find(|q| q.name == name)
+    };
     let name_w = to_wide(name);
     let defaults = PRINTER_DEFAULTSW {
         pDatatype: null_mut(),
@@ -3090,7 +3167,9 @@ pub fn remove_queue(name: &str) -> Result<(), String> {
     let closed = unsafe { ClosePrinter(handle) } != 0;
     let close_error = last_error();
     if !deleted {
-        return Err(error_text(&format!("DeletePrinter({name})"), delete_error));
+        return Err(find()
+            .and_then(|q| delete_refused_by_jobs(name, delete_error, q.status, q.jobs))
+            .unwrap_or_else(|| error_text(&format!("DeletePrinter({name})"), delete_error)));
     }
     if !closed {
         return Err(format!(
@@ -3098,32 +3177,64 @@ pub fn remove_queue(name: &str) -> Result<(), String> {
             error_text("ClosePrinter", close_error)
         ));
     }
-    Ok(())
+    // DeletePrinter succeeds for a queue with jobs too: it is only marked then.
+    // Without a list to look at, trust the success.
+    let mut left = find();
+    for _ in 0..8 {
+        if left.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        left = find();
+    }
+    Ok(left.map(|q| q.pending()))
 }
 
-/// Delete every Rongta queue. Every queue is attempted; when some fail, the
-/// error lists both the removed and the failed ones.
-pub fn remove_all_queues() -> Result<Vec<String>, String> {
+/// Delete every Rongta queue of this PC and report what became of each one.
+/// Fails only when nothing was attempted. No print job is cancelled, so a
+/// queue with jobs stays listed until they are gone. The printers of Remote
+/// Desktop clients are left alone.
+pub fn remove_rongta_queues() -> Result<QueueRemovals, String> {
     let _uninterrupted = crate::interrupt::Guard::new();
-    let mut removed = Vec::new();
-    let mut failed = Vec::new();
-    for queue in list_queues()? {
-        match remove_queue(&queue) {
-            Ok(()) => removed.push(queue),
-            Err(e) => failed.push(e),
+    let _lock = InstallerLock::acquire()?;
+    let mut report = QueueRemovals::default();
+    for queue in enum_local_printers()? {
+        if !is_rongta_driver(&queue.driver) {
+            continue;
+        }
+        if is_redirected_queue(&queue.ports, queue.attributes) {
+            report.redirected.push(queue.name);
+            continue;
+        }
+        match delete_queue(&queue.name) {
+            Ok(None) => report.removed.push(queue.name),
+            Ok(Some(pending)) => report.pending.push(pending),
+            Err(e) => report.failed.push(e),
         }
     }
-    if failed.is_empty() {
-        Ok(removed)
-    } else {
-        Err(format!(
-            "removed {} queue(s){}{}; failed: {}",
-            removed.len(),
-            if removed.is_empty() { "" } else { ": " },
-            removed.join(", "),
-            failed.join("; ")
-        ))
+    Ok(report)
+}
+
+/// [`remove_rongta_queues`] as one list of removed queues. When a queue is
+/// left, the error lists both the removed and the remaining ones.
+pub fn remove_all_queues() -> Result<Vec<String>, String> {
+    let report = remove_rongta_queues()?;
+    if report.complete() {
+        return Ok(report.removed);
     }
+    let left: Vec<String> = report
+        .pending
+        .iter()
+        .map(PendingQueue::describe)
+        .chain(report.failed)
+        .collect();
+    Err(format!(
+        "removed {} queue(s){}{}; not finished: {}",
+        report.removed.len(),
+        if report.removed.is_empty() { "" } else { ": " },
+        report.removed.join(", "),
+        left.join("; ")
+    ))
 }
 
 // -- Everything ----------------------------------------------------------------------------
@@ -3144,6 +3255,13 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
     // or leave the Print Spooler stopped.
     let _uninterrupted = crate::interrupt::Guard::new();
     let mut report = InstallReport::default();
+    let _lock = match InstallerLock::acquire() {
+        Ok(lock) => lock,
+        Err(e) => {
+            report.errors.push(e);
+            return report;
+        }
+    };
     if let Err(e) = check_architecture() {
         report.errors.push(e);
         return report;

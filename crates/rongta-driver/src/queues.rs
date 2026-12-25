@@ -46,6 +46,115 @@ pub fn plan_usb_queue(queues: &[QueueInfo], usb_port: &str) -> QueuePlan {
     }
 }
 
+/// `PRINTER_STATUS_PAUSED`.
+const STATUS_PAUSED: u32 = 0x1;
+/// `PRINTER_STATUS_PENDING_DELETION`.
+const STATUS_PENDING_DELETION: u32 = 0x4;
+/// `PRINTER_ATTRIBUTE_TS`: Remote Desktop created the queue.
+const ATTRIBUTE_TS: u32 = 0x8000;
+
+/// Windows is deleting the queue. It takes no new jobs, and it disappears when
+/// its last job is gone and no program has it open any more.
+pub fn is_pending_deletion(status: u32) -> bool {
+    status & STATUS_PENDING_DELETION != 0
+}
+
+/// The queue is the printer of a Remote Desktop client, not of this PC. Judged
+/// by the `Attributes` of `PRINTER_INFO_2` or by the port, `TS` and a number.
+pub fn is_redirected_queue(ports: &str, attributes: u32) -> bool {
+    let ts_port = |port: &str| {
+        port.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("TS"))
+            && port.len() > 2
+            && port[2..].bytes().all(|b| b.is_ascii_digit())
+    };
+    attributes & ATTRIBUTE_TS != 0 || ports.split(',').any(|port| ts_port(port.trim()))
+}
+
+/// Why Windows refused to delete a queue, when its jobs are the reason. `code`
+/// is the error of `DeletePrinter`; the documentation names access denied (5)
+/// for a paused queue with jobs, which reads like missing rights.
+pub fn delete_refused_by_jobs(queue: &str, code: u32, status: u32, jobs: u32) -> Option<String> {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_PRINTER_HAS_JOBS_QUEUED: u32 = 3009;
+    if !matches!(code, ERROR_ACCESS_DENIED | ERROR_PRINTER_HAS_JOBS_QUEUED) || jobs == 0 {
+        return None;
+    }
+    let paused = if status & STATUS_PAUSED != 0 {
+        "is paused and "
+    } else {
+        ""
+    };
+    Some(format!(
+        "Windows did not delete queue {queue:?}, because it {paused}holds {}. Cancel the jobs or \
+         let them print, then try again. No job was cancelled.",
+        jobs_text(jobs)
+    ))
+}
+
+fn jobs_text(jobs: u32) -> String {
+    match jobs {
+        1 => "1 print job".to_string(),
+        n => format!("{n} print jobs"),
+    }
+}
+
+/// A queue that Windows has accepted for deletion but still lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQueue {
+    pub name: String,
+    /// Print jobs still in the queue.
+    pub jobs: u32,
+}
+
+impl PendingQueue {
+    pub fn describe(&self) -> String {
+        let reason = if self.jobs == 0 {
+            "A program may still have it open".to_string()
+        } else {
+            format!(
+                "It still holds {}. Cancel them in Windows if they cannot print",
+                jobs_text(self.jobs)
+            )
+        };
+        format!(
+            "Windows is deleting queue {:?} but has not finished. {reason}. The queue takes no \
+             new jobs.",
+            self.name
+        )
+    }
+}
+
+/// What became of every Rongta queue that was to be removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueRemovals {
+    pub removed: Vec<String>,
+    pub pending: Vec<PendingQueue>,
+    /// Printers of Remote Desktop clients, which belong to other PCs.
+    pub redirected: Vec<String>,
+    /// One message for each queue that Windows did not delete.
+    pub failed: Vec<String>,
+}
+
+impl QueueRemovals {
+    /// No Rongta queue of this PC is left.
+    pub fn complete(&self) -> bool {
+        self.pending.is_empty() && self.failed.is_empty()
+    }
+
+    /// One line for each queue, the ones that need attention last.
+    pub fn lines(&self) -> Vec<String> {
+        let removed = self.removed.iter().map(|q| format!("removed queue {q}"));
+        let redirected = self.redirected.iter().map(|q| {
+            format!("left alone: {q} is the printer of a Remote Desktop client, not of this PC")
+        });
+        removed
+            .chain(redirected)
+            .chain(self.pending.iter().map(PendingQueue::describe))
+            .chain(self.failed.iter().cloned())
+            .collect()
+    }
+}
+
 /// Each present USB printer contributes its port or None if Windows could
 /// not identify it. A missing match therefore leaves the connection uncertain.
 pub fn unmatched_usb_queues(
@@ -177,6 +286,47 @@ mod tests {
             0x0285,
             id.as_ref(),
         )
+    }
+
+    #[test]
+    fn remote_desktop_printers_are_recognised() {
+        assert!(is_redirected_queue("TS001", 0));
+        assert!(is_redirected_queue("ts12", 0));
+        assert!(is_redirected_queue("USB001", 0x8000 | 0x40));
+        for port in ["USB001", "TS", "TSC printer", "TS001x", "LPT1:", "", "é1"] {
+            assert!(!is_redirected_queue(port, 0x40), "{port}");
+        }
+    }
+
+    #[test]
+    fn jobs_are_named_as_the_reason_only_when_they_are() {
+        let text = delete_refused_by_jobs("Bar", 5, 1, 2).unwrap();
+        assert!(text.contains("is paused and holds 2 print jobs"), "{text}");
+        let text = delete_refused_by_jobs("Bar", 3009, 0, 1).unwrap();
+        assert!(text.contains("because it holds 1 print job."), "{text}");
+        // Really no rights, or another error.
+        assert_eq!(delete_refused_by_jobs("Bar", 5, 1, 0), None);
+        assert_eq!(delete_refused_by_jobs("Bar", 1722, 1, 2), None);
+    }
+
+    #[test]
+    fn a_dying_queue_is_not_reported_as_removed() {
+        assert!(is_pending_deletion(0x4 | 0x1) && !is_pending_deletion(0x1));
+        let mut removals = QueueRemovals {
+            removed: vec!["Bar".into()],
+            redirected: vec!["Till (redirected 2)".into()],
+            ..QueueRemovals::default()
+        };
+        assert!(removals.complete());
+        removals.pending.push(PendingQueue {
+            name: "Kitchen".into(),
+            jobs: 1,
+        });
+        assert!(!removals.complete());
+        let lines = removals.lines();
+        assert_eq!(lines[0], "removed queue Bar");
+        assert!(lines[1].starts_with("left alone: Till"));
+        assert!(lines[2].contains("has not finished. It still holds 1 print job."), "{lines:?}");
     }
 
     fn queue(name: &str, ports: &str, rongta: bool) -> QueueInfo {
