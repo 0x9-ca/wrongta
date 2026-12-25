@@ -1356,10 +1356,15 @@ unsafe fn apply_page(hwnd: HWND, state: &PageState) -> bool {
 // Launching the full tool
 // ---------------------------------------------------------------------------
 
+/// Start the GUI, with the page's printer selected when the page has one.
+///
 /// # Safety
 /// `hwnd` must be the page dialog.
 unsafe fn open_gui(hwnd: HWND) {
-    if let Err(error) = rongta_app::installed::launch_gui() {
+    // SAFETY: our dialog.
+    let state = unsafe { window_page(hwnd) };
+    let port = state.as_ref().and_then(|s| s.target.editable_port());
+    if let Err(error) = rongta_app::installed::launch_gui_for(port) {
         // SAFETY: our own dialog.
         unsafe {
             message(
