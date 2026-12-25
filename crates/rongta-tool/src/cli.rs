@@ -103,6 +103,12 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    /// Whether stdout is for JSON only.
+    pub(crate) fn wants_json(&self) -> bool {
+        let check = |args: &CheckArgs| args.format == Some(CheckFormat::Json);
+        self.json || matches!(&self.command, Command::Check(args) if check(args))
+    }
+
     pub(crate) fn timeout(&self) -> Duration {
         // The parser bounds the value to 1..=MAX_TIMEOUT_MS; rongta-usb
         // additionally saturates the conversion to Win32 milliseconds.
@@ -119,6 +125,15 @@ pub(crate) fn command_name(matches: &ArgMatches) -> String {
         next = matches.subcommand();
     }
     words.join(" ")
+}
+
+/// Whether an unusable command line was meant for `check`, whose exit
+/// statuses have a meaning of their own.
+pub(crate) fn is_check(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    <Cli as clap::CommandFactory>::command()
+        .ignore_errors(true)
+        .try_get_matches_from(arguments)
+        .is_ok_and(|matches| matches.subcommand_name() == Some("check"))
 }
 
 #[derive(Subcommand)]
@@ -266,6 +281,48 @@ pub(crate) enum Command {
     /// Run commands that save settings of the same printer one after the
     /// other, not at the same moment.
     Settings(SettingsArgs),
+    /// Show the documents in the Rongta print queues, or cancel, pause,
+    /// resume or restart one of them (Windows).
+    Jobs {
+        #[command(subcommand)]
+        action: Option<JobsAction>,
+    },
+    /// Check the printers for a monitoring system.
+    ///
+    /// Without --port, --id or --host it checks every connected printer:
+    /// whether it is there, whether the Print Spooler runs, and whether
+    /// documents are stuck in its queues. It changes nothing.
+    ///
+    /// The exit status is the one monitoring systems expect:
+    /// 0 OK, 1 warning, 2 critical, 3 unknown. Every failure of the check
+    /// itself is 3, also a wrong option.
+    Check(CheckArgs),
+    /// Find out why a printer does not print, and what to do about it.
+    ///
+    /// Reads the state of Windows and asks the printer for its status, but
+    /// never while Windows is printing. It changes nothing. The exit status
+    /// is 0 also when it finds a problem; scripts use `check`.
+    Doctor,
+    /// Write a report for a support request.
+    ///
+    /// It has the state of the printers, queues and drivers. Serial numbers
+    /// are shortened, and Wi-Fi data, print data and the names of documents
+    /// and users are left out. It is sent nowhere. Please read it before you
+    /// share it.
+    SupportReport {
+        /// File to write (overwritten). Without it the report is printed.
+        #[arg(long, value_name = "FILE")]
+        output: Option<String>,
+    },
+    /// Print a script that completes commands and options in a shell.
+    ///
+    /// PowerShell: add `wrongta-tool completions powershell | Out-String |
+    /// Invoke-Expression` to the file that $PROFILE names. bash: write the
+    /// output to a file and load it from .bashrc.
+    Completions {
+        /// The shell.
+        shell: clap_complete::Shell,
+    },
     /// Show the installed Rongta Receipt drivers, and the driver data this
     /// version generates.
     #[command(alias = "drivers")]
@@ -363,9 +420,9 @@ impl Command {
         match self {
             Command::List | Command::Ports { .. } => Accepts::LIST,
             Command::Info | Command::Id => Accepts::PRINTER,
-            Command::Gui { .. } => Accepts::USB,
+            Command::Gui { .. } | Command::SupportReport { .. } => Accepts::USB,
             Command::Settings(args) => args.action.accepts(),
-            Command::Status => Accepts::ANSWERS,
+            Command::Status | Command::Check(_) | Command::Doctor => Accepts::ANSWERS,
             Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
                 Accepts::DATA
             }
@@ -377,8 +434,105 @@ impl Command {
             | Command::Uninstall { .. }
             | Command::Queues
             | Command::QueueSettings(_)
+            | Command::Jobs { .. }
+            | Command::Completions { .. }
             | Command::Driver { .. } => Accepts::NONE,
         }
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct CheckArgs {
+    /// Output format: "nagios" for Nagios, Icinga and Checkmk, "prometheus"
+    /// for node_exporter or windows_exporter, "json" like --json. Without
+    /// this option it is nagios.
+    #[arg(long, value_enum)]
+    pub(crate) format: Option<CheckFormat>,
+    /// Seconds after which a document that is still not printed counts as
+    /// stuck (1 to 604800).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=604_800)
+    )]
+    pub(crate) stuck_after: u64,
+    /// Also ask the printer for paper, cover and errors. It is never asked
+    /// while Windows is printing. A printer on the network and a simulated
+    /// one are always asked.
+    #[arg(long)]
+    pub(crate) query: bool,
+    /// Write the result to this file, which is replaced in one step, and not
+    /// to stdout. For the textfile collector of node_exporter.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) output: Option<String>,
+    /// Check again every so many seconds (1 to 86400) until the program is
+    /// stopped. With JSON, every result is a document on a line of its own.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..=86_400)
+    )]
+    pub(crate) watch: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum CheckFormat {
+    Nagios,
+    Prometheus,
+    Json,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum JobsAction {
+    /// List the documents of one queue, or of all Rongta queues.
+    List(OneQueue),
+    /// Remove a document from its queue. One that is being printed can stop
+    /// in the middle of a receipt.
+    Cancel(JobChoice),
+    /// Keep a document from printing. The documents behind it go on.
+    Pause(JobChoice),
+    /// Let a paused document print.
+    Resume(JobChoice),
+    /// Print a document again from its beginning. What was already printed
+    /// comes out a second time.
+    Restart(JobChoice),
+}
+
+#[derive(Args)]
+pub(crate) struct JobChoice {
+    /// Number of the document, as `jobs` lists it.
+    #[arg(value_name = "NUMBER")]
+    pub(crate) document: u32,
+    #[command(flatten)]
+    pub(crate) queue: OneQueue,
+}
+
+/// One print queue, by its name or its port.
+#[derive(Args, Default)]
+#[group(multiple = false)]
+pub(crate) struct OneQueue {
+    /// Name of the print queue, as `queues` lists it.
+    queue: Option<String>,
+    /// The Rongta queue on this Windows port instead of a name.
+    #[arg(long, value_name = "USB001")]
+    usb_port: Option<String>,
+}
+
+impl OneQueue {
+    pub(crate) fn is_given(&self) -> bool {
+        self.queue.is_some() || self.usb_port.is_some()
+    }
+
+    /// The name of the chosen queue as Windows writes it, `None` without a
+    /// choice.
+    pub(crate) fn name(&self, queues: &[QueueInfo]) -> Outcome<Option<String>> {
+        let queue = match (&self.queue, &self.usb_port) {
+            (Some(name), _) => find_queue(queues, name)?,
+            (None, Some(port)) => find_queue_on(queues, port)?,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(queue.name.clone()))
     }
 }
 

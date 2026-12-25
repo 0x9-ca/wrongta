@@ -126,7 +126,10 @@ mod tests {
     fn a_program_that_ends_at_once_is_reported_and_no_other_is_waited_for() {
         let run = |script: &str| start(Path::new("/bin/sh"), &["-c".into(), script.into()]);
         assert_eq!(run("exit 0"), Ok(()));
-        assert!(run("exit 3").unwrap_err().message.contains("ended right after"));
+        assert!(run("exit 3")
+            .unwrap_err()
+            .message
+            .contains("ended right after"));
         let started = Instant::now();
         assert_eq!(run("sleep 5"), Ok(()));
         assert!(started.elapsed() < Duration::from_secs(4));

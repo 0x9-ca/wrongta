@@ -2,10 +2,10 @@
 //!
 //! The original GUI app (PrinterTool.exe + ToolUseDll.dll) combined USB/COM/
 //! LPT/network device access with ESC/POS configuration dialogs and logo or
-//! firmware downloads. This tool keeps the USB device and protocol core as
-//! scriptable subcommands. COM, LPT and network printers, firmware download,
-//! PDF417 and page mode were not carried over; barcode, QR, logo and
-//! formatted-text printing are only in `wrongta-gui`.
+//! firmware downloads. This tool keeps the USB device, the plain network
+//! connection and the protocol core as scriptable subcommands. COM and LPT
+//! printers, firmware download, PDF417 and page mode were not carried over;
+//! barcode, QR, logo and formatted-text printing are only in `wrongta-gui`.
 //!
 //! Exit status: see [`error::EXIT_STATUS_HELP`]. Errors are `error: ...` on
 //! stderr, and results are on stdout.
@@ -18,6 +18,7 @@
 //! wrongta-tool status --port "RongtaUSB PORT:SN-ABC123"
 //! wrongta-tool test --id serial:ABC123
 //! wrongta-tool send --hex "1b 40 48 65 6c 6c 6f 0a"
+//! wrongta-tool check --format prometheus --output printer.prom
 //! ```
 //!
 //! [`UsbBackend`] holds the device lock to coordinate access among Wrongta
@@ -79,7 +80,7 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(e) => return refused_command_line(&e),
     };
-    output::set_up(cli.json, cli.quiet);
+    output::set_up(cli.wants_json(), cli.quiet);
     ExitCode::from(output::finish(commands::run(&cli, &name)))
 }
 
@@ -91,11 +92,16 @@ fn refused_command_line(e: &clap::Error) -> ExitCode {
     if !e.use_stderr() {
         return ExitCode::SUCCESS;
     }
+    let kind = if cli::is_check(std::env::args_os()) {
+        Kind::CheckFailed
+    } else {
+        Kind::Usage
+    };
     // The rest of the line may be unusable, but a script that asked for JSON
     // still gets a document.
     if std::env::args_os().any(|arg| arg == "--json") {
         output::set_up(true, false);
-        output::usage_document(&Failure::new(Kind::Usage, e.to_string()));
+        output::usage_document(&Failure::new(kind, e.to_string()));
     }
-    ExitCode::from(Kind::Usage.exit_code())
+    ExitCode::from(kind.exit_code())
 }

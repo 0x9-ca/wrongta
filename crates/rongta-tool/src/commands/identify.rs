@@ -64,7 +64,11 @@ fn identify_one(
     let found = ports.split(',').map(str::trim).find_map(|port| {
         printers
             .iter()
-            .find(|p| p.usb_port.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(port)))
+            .find(|p| {
+                p.usb_port
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(port))
+            })
             .map(|p| (port, p))
     });
     let Some((port, printer)) = found else {
@@ -95,7 +99,9 @@ fn identify_one(
 
 #[cfg(windows)]
 fn question(queue: &str, port: &str) -> String {
-    format!("Print a \"which printer is this?\" receipt through queue {queue} (port {port})? [y/N] ")
+    format!(
+        "Print a \"which printer is this?\" receipt through queue {queue} (port {port})? [y/N] "
+    )
 }
 
 /// Offer, and on yes print, the receipt for `queue` during an installation.

@@ -15,6 +15,9 @@ pub(crate) enum Kind {
     /// The printer was chosen but could not be used: Windows is printing,
     /// another program has it open, or it does not answer.
     NotReady,
+    /// `check` could not check anything. Monitoring systems take 3 for "state
+    /// unknown".
+    CheckFailed,
     /// Only an administrator may do this. Nothing was changed.
     #[cfg_attr(not(windows), allow(dead_code))]
     NeedsAdmin,
@@ -27,6 +30,7 @@ impl Kind {
             Kind::Usage => 2,
             Kind::NoPrinter => 3,
             Kind::NotReady => 4,
+            Kind::CheckFailed => 3,
             Kind::NeedsAdmin => 5,
         }
     }
@@ -38,6 +42,7 @@ impl Kind {
             Kind::Usage => "usage",
             Kind::NoPrinter => "no-such-printer",
             Kind::NotReady => "not-ready",
+            Kind::CheckFailed => "check-failed",
             Kind::NeedsAdmin => "needs-administrator",
         }
     }
@@ -51,7 +56,8 @@ Exit status:
   2  usage error: nothing was done
   3  no such printer: none is connected, or --port/--id does not name exactly one
   4  the printer is busy, not ready or does not answer
-  5  administrator rights are needed: nothing was changed";
+  5  administrator rights are needed: nothing was changed
+`check` uses the codes of monitoring systems instead (see `check --help`).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {

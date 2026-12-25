@@ -25,6 +25,8 @@ use crate::json::{object, Json};
 struct State {
     json: bool,
     quiet: bool,
+    /// Lines were written with [`json_line`] in place of one document.
+    streamed: bool,
     fields: Vec<(&'static str, Json)>,
     notes: Vec<String>,
     warnings: Vec<String>,
@@ -35,6 +37,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     json: false,
     quiet: false,
+    streamed: false,
     fields: Vec::new(),
     notes: Vec::new(),
     warnings: Vec::new(),
@@ -112,6 +115,22 @@ pub(crate) fn raw(data: &[u8]) {
     write_stdout(&mut state(), data);
 }
 
+/// Print one JSON document per line, for a command that keeps running.
+pub(crate) fn json_line(value: &Json) {
+    let mut state = state();
+    state.streamed = true;
+    write_stdout(&mut state, format!("{value}\n").as_bytes());
+    flush(&mut state);
+}
+
+/// False once nobody reads stdout any more, so that a command that keeps
+/// running can stop.
+pub(crate) fn has_reader() -> bool {
+    let mut state = state();
+    flush(&mut state);
+    state.failed.is_none()
+}
+
 fn write_stdout(state: &mut State, data: &[u8]) {
     if state.failed.is_none() {
         state.failed = io::stdout().write_all(data).err();
@@ -130,7 +149,7 @@ pub(crate) fn finish(result: Outcome<u8>) -> u8 {
     if let Err(failure) = &result {
         let _ = writeln!(io::stderr(), "error: {failure}");
     }
-    if state.json {
+    if state.json && !(state.streamed && result.is_ok()) {
         let document = finished_document(&mut state, result.as_ref().err());
         write_stdout(&mut state, format!("{document}\n").as_bytes());
     }

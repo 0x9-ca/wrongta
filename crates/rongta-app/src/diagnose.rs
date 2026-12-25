@@ -189,7 +189,7 @@ struct Rules<'a> {
 }
 
 /// A time span in words: "45 seconds", "3 minutes", "2 hours".
-fn span(time: Duration) -> String {
+pub fn span(time: Duration) -> String {
     let seconds = time.as_secs();
     let (count, unit) = match seconds {
         0..=119 => (seconds, "second"),

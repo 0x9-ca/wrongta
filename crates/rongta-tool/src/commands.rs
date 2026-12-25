@@ -3,8 +3,10 @@
 mod device;
 mod driver;
 mod gui;
+mod health;
 mod identify;
 mod install;
+mod jobs;
 mod printers;
 mod queue_settings;
 mod settings;
@@ -12,12 +14,16 @@ mod uninstall;
 mod usb_ids;
 
 use crate::cli::{Cli, Command, PortsAction};
-use crate::error::Outcome;
+use crate::error::{Failure, Outcome};
+use crate::output;
 use crate::target::Target;
 
 /// Run the command, which the user typed as `name`. The result is the exit
 /// status.
 pub(crate) fn run(cli: &Cli, name: &str) -> Outcome<u8> {
+    if let Command::Check(args) = &cli.command {
+        return health::check(cli, name, args);
+    }
     let target = Target::from_cli(cli, name, cli.command.accepts())?;
     dispatch(cli, &target).map(|()| 0)
 }
@@ -46,7 +52,24 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Uninstall { monitor, yes } => uninstall::uninstall(*monitor, *yes),
         Command::Queues => queue_settings::queues(),
         Command::QueueSettings(args) => queue_settings::queue_settings(args),
+        Command::Jobs { action } => jobs::jobs(action.as_ref()),
+        Command::Check(_) => unreachable!("run() handles it, because its exit status differs"),
+        Command::Doctor => health::doctor(cli, target),
+        Command::SupportReport { output } => health::support_report(cli, target, output.as_deref()),
+        Command::Completions { shell } => completions(*shell),
         Command::Settings(args) => settings::settings(cli, target, args),
         Command::Driver { action } => driver::driver_command(action),
     }
+}
+
+fn completions(shell: clap_complete::Shell) -> Outcome {
+    if output::json() {
+        return Err(Failure::usage("--json cannot be used here: the output is a script"));
+    }
+    let mut command = <Cli as clap::CommandFactory>::command();
+    // Written at the end, because clap_complete panics on a closed pipe.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "wrongta-tool", &mut script);
+    output::raw(&script);
+    Ok(())
 }

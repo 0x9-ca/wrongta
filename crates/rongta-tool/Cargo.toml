@@ -19,6 +19,7 @@ rongta-settings = { workspace = true }
 rongta-app = { path = "../rongta-app" }
 rongta-driver = { path = "../rongta-driver" }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 
 [target.'cfg(windows)'.dependencies]
 # `gui` must not hand its pipes to the program it starts.
