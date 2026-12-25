@@ -1,33 +1,73 @@
 //! Commands that talk to the printer: `status`, `test`, `init`, `cut` and
 //! `send`.
 
-use rongta_escpos::{CutMode, EscPos};
+use rongta_escpos::{CutMode, EscPos, StatusReport};
 
 use crate::cli::Cli;
-use crate::target::{device_app, send};
+use crate::error::Outcome;
+use crate::json::{object, Json};
+use crate::output::{self, detail, note, out};
+use crate::safety::check_data;
+use crate::target::Target;
 
-pub(crate) fn status(cli: &Cli) -> Result<(), String> {
-    let (mut app, mut backend) = device_app(cli)?;
-    match app.query_status(&mut backend) {
+pub(crate) fn status(cli: &Cli, target: &Target) -> Outcome {
+    let mut device = target.device(cli)?;
+    let result = device.run(|app, backend| app.query_status(backend));
+    output::document(object! {
+        "printer" => device.app.selected_printer().map(|p| &p.port_name),
+        "answers" => device.app.status_raw.map(|raw| {
+            raw.iter()
+                .map(|byte| byte.map(|b| format!("{b:02X}")))
+                .collect::<Vec<_>>()
+        }),
+        "status" => result.as_ref().ok().map(status_json),
+    });
+    match result {
         Ok(report) => {
-            println!("{}", report.summary());
-            println!("{report:#?}");
+            out!("{}", report.summary());
+            out!("{report:#?}");
             Ok(())
         }
-        Err(e) => {
-            if let Some(raw) = app.status_raw {
+        Err(mut failure) => {
+            if let Some(raw) = device.app.status_raw {
                 let answers: Vec<String> = raw
                     .iter()
                     .map(|b| b.map_or_else(|| "--".to_string(), |b| format!("{b:02X}")))
                     .collect();
-                eprintln!("valid answers (registers 1-4): {}", answers.join(" "));
+                detail!("valid answers (registers 1-4): {}", answers.join(" "));
             }
-            Err(format!("cannot read the printer status: {e}"))
+            failure
+                .message
+                .insert_str(0, "cannot read the printer status: ");
+            Err(failure)
         }
     }
 }
 
-pub(crate) fn test(cli: &Cli) -> Result<(), String> {
+/// The status in fields that scripts can test.
+pub(crate) fn status_json(report: &StatusReport) -> Json {
+    let paper_out = report.paper.paper_end || report.offline.paper_end;
+    let error = report.offline.error
+        || report.error.cutter_error
+        || report.error.unrecoverable
+        || report.error.auto_recoverable
+        || report.error.recoverable;
+    object! {
+        "summary" => report.summary(),
+        "ready" => report.printer.online && !paper_out && !report.offline.cover_open && !error,
+        "online" => report.printer.online,
+        "paper_out" => paper_out,
+        "paper_near_end" => report.paper.near_end,
+        "cover_open" => report.offline.cover_open,
+        "cutter_error" => report.error.cutter_error,
+        "error" => error,
+        "waiting_for_recovery" => report.printer.waiting_recovery,
+        "feed_button_pressed" => report.offline.feeding_by_button || report.printer.feed_button,
+        "drawer_pin3_high" => report.printer.drawer_pin3_high,
+    }
+}
+
+pub(crate) fn test(cli: &Cli, target: &Target) -> Outcome {
     let mut esc = EscPos::new();
     esc.init()
         .align(rongta_escpos::Align::Center)
@@ -43,22 +83,28 @@ pub(crate) fn test(cli: &Cli) -> Result<(), String> {
         .line("ESC/POS test page")
         .feed(2)
         .cut(CutMode::Partial);
-    send(cli, esc.as_bytes())
+    send(cli, target, esc.as_bytes())
 }
 
-pub(crate) fn init(cli: &Cli) -> Result<(), String> {
+pub(crate) fn init(cli: &Cli, target: &Target) -> Outcome {
     let mut esc = EscPos::new();
     esc.init();
-    send(cli, esc.as_bytes())
+    send(cli, target, esc.as_bytes())
 }
 
-pub(crate) fn cut(cli: &Cli, feed: u8, mode: CutMode) -> Result<(), String> {
+pub(crate) fn cut(cli: &Cli, target: &Target, feed: u8, mode: CutMode) -> Outcome {
     let mut esc = EscPos::new();
     esc.feed(feed).cut(mode);
-    send(cli, esc.as_bytes())
+    send(cli, target, esc.as_bytes())
 }
 
-pub(crate) fn send_data(cli: &Cli, hex: Option<&str>, text: Option<&str>) -> Result<(), String> {
+pub(crate) fn send_raw(
+    cli: &Cli,
+    target: &Target,
+    hex: Option<&str>,
+    text: Option<&str>,
+    yes: bool,
+) -> Outcome {
     let data = match (hex, text) {
         (Some(hex), _) => rongta_app::parse_hex(hex)?,
         (None, Some(text)) => text.as_bytes().to_vec(),
@@ -67,5 +113,50 @@ pub(crate) fn send_data(cli: &Cli, hex: Option<&str>, text: Option<&str>) -> Res
     if data.is_empty() {
         return Err("nothing to send".into());
     }
-    send(cli, &data)
+    check_data(&data, yes)?;
+    send(cli, target, &data)
+}
+
+/// Send `data` to the chosen printer. Data from the user has to pass
+/// [`check_data`] first.
+pub(crate) fn send(cli: &Cli, target: &Target, data: &[u8]) -> Outcome {
+    let mut device = target.device(cli)?;
+    let printer = device.app.require_printer()?.port_name.clone();
+    device.run(|app, backend| app.write(backend, data))?;
+    output::document(object! { "printer" => &printer, "bytes_sent" => data.len() });
+    if target.is_simulated() {
+        note!("simulated: {} bytes for {printer}, nothing was printed", data.len());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rongta_app::sim::SimState;
+
+    #[test]
+    fn only_a_printer_without_a_problem_is_ready() {
+        use crate::cli::parse;
+        use crate::target::Accepts;
+
+        for (state, ready) in [
+            (SimState::Ok, true),
+            // It still prints.
+            (SimState::NearEnd, true),
+            (SimState::PaperOut, false),
+            (SimState::CoverOpen, false),
+            (SimState::Offline, false),
+            (SimState::CutterError, false),
+        ] {
+            let cli = parse(&["status", "--simulate", state.name()]).unwrap();
+            let target = Target::from_cli(&cli, "status", Accepts::ANSWERS).unwrap();
+            let mut device = target.device(&cli).unwrap();
+            let report = device
+                .run(|app, backend| app.query_status(backend))
+                .unwrap();
+            let json = status_json(&report).to_string();
+            assert!(json.contains(&format!("\"ready\":{ready}")), "{state}: {json}");
+        }
+    }
 }

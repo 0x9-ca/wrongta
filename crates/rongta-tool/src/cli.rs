@@ -2,59 +2,122 @@
 
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgMatches, Args, Parser, Subcommand};
+use rongta_app::net::NetAddress;
+use rongta_app::sim::SimState;
+use rongta_driver::queues::QueueInfo;
 use rongta_escpos::CutMode;
 
-use crate::select::Selector;
+use crate::error::{Outcome, EXIT_STATUS_HELP};
+use crate::queues::{find_queue, find_queue_on};
+use crate::target::Accepts;
 
 /// Largest accepted `--timeout` (one hour), in milliseconds.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+const TARGET: &str = "Which printer";
+const OUTPUT: &str = "Output and time limits";
+
+const AFTER_HELP: &str = concat!(
+    "\
+Which printer: without --port, --id or another choice, the only connected printer is used. With \
+several printers a command that needs one stops and lists them. A command that cannot use one of \
+these options refuses it and does nothing.\n\n",
+    "\
+--timeout is used by the commands that talk to the printer. The others ignore it."
+);
 
 #[derive(Parser)]
 #[command(
     name = "wrongta-tool",
     version,
     about = "Wrongta Printer Tool: configure and test Rongta receipt printers",
-    after_help = "--port, --id and --timeout are used by info, status, test, init, cut, send, \
-id and settings (--timeout only for device I/O: status, test, init, cut, send, settings \
-apply, settings set --apply). Every other command ignores them.\n\n\
-Exit status: 0 on success, 1 on error (message on stderr), 2 on a usage error."
+    after_help = format!("{AFTER_HELP}\n\n{EXIT_STATUS_HELP}"),
 )]
 pub(crate) struct Cli {
-    /// Target port name, exactly as listed (case-sensitive), e.g.
-    /// "RongtaUSB PORT:SN-ABC123". Only device and settings commands use it.
-    #[arg(long, global = true, conflicts_with = "id")]
+    /// The printer with this port name, exactly as `ports` lists it, e.g.
+    /// "RongtaUSB PORT:SN-ABC123". Not the Windows port (USB001).
+    #[arg(long, global = true, value_name = "NAME", conflicts_with = "id", help_heading = TARGET)]
     pub(crate) port: Option<String>,
-    /// Target device identity, e.g. "serial:ABC123", "instance:5&1&0" or a
-    /// port token such as "SN-ABC123" or "ID-5&1&0" (case-sensitive; quote
-    /// values with `&`). Only device and settings commands use it.
-    #[arg(long, global = true)]
+    /// The printer with this identity, as `list` shows it, e.g.
+    /// "serial:ABC123" or "instance:5&1&0". Port tokens such as "SN-ABC123"
+    /// or "ID-5&1&0" work as well. Letter case matters. Quote values with
+    /// `&`.
+    #[arg(long, global = true, value_name = "IDENTITY", help_heading = TARGET)]
     pub(crate) id: Option<String>,
-    /// I/O and device-lock timeout in milliseconds (1 to 3600000). Used by
-    /// the commands that talk to the printer; `status` may take several
-    /// times this long (4 registers; a timeout fails a register at once, an
-    /// invalid answer is retried once).
+    /// A printer on the network: IP address or host name, port 9100 unless
+    /// given. Not tested with an RP332. Print jobs of other programs are not
+    /// noticed.
+    #[arg(long, global = true, value_name = "ADDRESS[:PORT]", help_heading = TARGET)]
+    pub(crate) host: Option<NetAddress>,
+    /// Send through this Windows print queue instead of directly to the
+    /// printer.
+    // The positional QUEUE of other commands has the name `queue`.
+    #[arg(
+        long = "queue",
+        id = "target_queue",
+        global = true,
+        value_name = "NAME",
+        help_heading = TARGET,
+        hide = true
+    )]
+    pub(crate) queue: Option<String>,
+    /// Use one made-up printer in this state instead of a real one, to try
+    /// commands and scripts. Nothing is sent. Its identity is
+    /// "serial:DEMO0001", and `settings` keeps a real settings file for it.
     #[arg(
         long,
         global = true,
+        value_name = "STATE",
+        help_heading = TARGET,
+        value_parser = PossibleValuesParser::new(SimState::ALL.map(SimState::name))
+            .try_map(|name| name.parse::<SimState>())
+    )]
+    pub(crate) simulate: Option<SimState>,
+    /// Print one JSON document on stdout instead of text. It always has the
+    /// fields "ok", "notes", "warnings" and "error". Non-ASCII letters are
+    /// escaped, so every shell reads it correctly.
+    #[arg(long, global = true, help_heading = OUTPUT)]
+    pub(crate) json: bool,
+    /// Leave out messages that only confirm what was done. Results, warnings
+    /// and errors are still printed.
+    #[arg(long, short, global = true, help_heading = OUTPUT)]
+    pub(crate) quiet: bool,
+    /// Longest wait for the printer in milliseconds (1 to 3600000): until
+    /// another program lets go of it, for one answer, and for one write.
+    /// Large data gets one second more for every 16 KiB. `status` asks up to
+    /// four questions but gives up at the first one without an answer.
+    #[arg(
+        long,
+        global = true,
+        value_name = "MS",
+        help_heading = OUTPUT,
         default_value_t = 3000,
         value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS)
     )]
-    pub(crate) timeout: u64,
+    timeout: u64,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
 
 impl Cli {
-    pub(crate) fn selector(&self) -> Result<Selector<'_>, String> {
-        Selector::from_options(self.port.as_deref(), self.id.as_deref())
-    }
-
     pub(crate) fn timeout(&self) -> Duration {
         // The parser bounds the value to 1..=MAX_TIMEOUT_MS; rongta-usb
         // additionally saturates the conversion to Win32 milliseconds.
         Duration::from_millis(self.timeout.clamp(1, MAX_TIMEOUT_MS))
     }
+}
+
+/// The command in `matches` as the user typed it, e.g. `settings set`.
+pub(crate) fn command_name(matches: &ArgMatches) -> String {
+    let mut words = Vec::new();
+    let mut next = matches.subcommand();
+    while let Some((name, matches)) = next {
+        words.push(name);
+        next = matches.subcommand();
+    }
+    words.join(" ")
 }
 
 #[derive(Subcommand)]
@@ -63,7 +126,10 @@ pub(crate) enum Command {
     List,
     /// Show detailed information for one printer.
     Info,
-    /// Query printer status (DLE EOT 1-4); exits 1 unless all four answer.
+    /// Query printer status (DLE EOT 1-4).
+    ///
+    /// The exit status is 0 when all four registers answer, also when the
+    /// printer reports a problem such as missing paper.
     Status,
     /// Print a short ESC/POS test receipt and cut (not the printer's
     /// built-in self test, which only the GUI sends).
@@ -80,15 +146,23 @@ pub(crate) enum Command {
         mode: CutArg,
     },
     /// Send raw bytes: hex ("1b 40 0a") or text.
+    ///
+    /// The data is checked first. A command that is forbidden or incomplete
+    /// is refused. Commands that change the printer's settings or memory or
+    /// act at once need --yes or a yes on the terminal.
     Send {
-        /// Bytes as two-digit hex pairs; spaces and commas are ignored, no
-        /// "0x" prefixes (e.g. "1b 40 0a" or "1B400A").
+        /// Bytes with two hex digits each. Spaces and commas between them are
+        /// ignored; "0x" is not accepted (e.g. "1b 40 0a" or "1B400A").
         #[arg(long, conflicts_with = "text", required_unless_present = "text")]
         hex: Option<String>,
         /// Text sent as its raw UTF-8 bytes, without code-page conversion
         /// and without a trailing line feed.
         #[arg(long)]
         text: Option<String>,
+        /// Send commands that change the printer or act at once without
+        /// asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Show the printer's manufacturer, model and serial (parsed from its
     /// IEEE-1284 ID), VID/PID, device path and port.
@@ -99,24 +173,31 @@ pub(crate) enum Command {
         action: MonitorAction,
     },
     /// List the connected printers by port name (the `--port` selector)
-    /// with the USB port Windows gave each one and the Windows queues that
+    /// with the USB port Windows gave each one and the Rongta queues that
     /// print to it.
     Ports {
         #[command(subcommand)]
         action: Option<PortsAction>,
     },
-    /// Launch the graphical version of the tool (wrongta-gui next to this
-    /// program, else in %ProgramFiles%\Wrongta). Exits once it has started.
+    /// Launch the graphical version of the tool.
+    ///
+    /// This is wrongta-gui next to this program, else in
+    /// %ProgramFiles%\Wrongta. The command ends once it has started.
     Gui {
         /// Use simulated printers (no hardware needed). Saved settings and
         /// the Windows page still act on the real system.
         #[arg(long)]
         demo: bool,
     },
-    /// Copy the program files to %ProgramFiles%\Wrongta, install the driver,
-    /// and create one queue per connected RP332 on the USB port Windows
-    /// gave it (USB001, ...). No port monitor is installed (Windows, run
-    /// elevated). Asks before changing any Windows setting.
+    /// Install the program files, the driver and a print queue for every
+    /// connected printer (Windows, run as administrator).
+    ///
+    /// The program files go to %ProgramFiles%\Wrongta. Every connected RP332
+    /// gets one queue on the USB port Windows gave it (USB001, ...). No port
+    /// monitor is installed.
+    ///
+    /// This asks only before it sets IgnoreHWSerNum, moves an existing queue
+    /// or prints a receipt. Everything else is done without a question.
     Install {
         /// Also handle printers with this USB ID (VID:PID, for example
         /// 0FE6:8800; repeatable). Only Rongta's own ID 0FE6:811E is handled
@@ -139,14 +220,18 @@ pub(crate) enum Command {
         /// Name of the print queue.
         queue: String,
     },
-    /// Show or remove Windows' IgnoreHWSerNum flag for the connected
-    /// RP332 model (Windows, remove needs elevation).
+    /// Show or remove Windows' IgnoreHWSerNum flag for the RP332 models
+    /// (Windows, remove needs administrator rights).
+    ///
+    /// It is read from the registry, so no printer has to be connected.
     SerialFlag {
         #[command(subcommand)]
         action: SerialFlagAction,
     },
     /// Show or change the extra USB IDs an administrator allowed (Windows;
-    /// add and remove run elevated). Rongta's own ID 0FE6:811E needs no entry.
+    /// add and remove need administrator rights).
+    ///
+    /// Rongta's own ID 0FE6:811E needs no entry.
     UsbIds {
         #[command(subcommand)]
         action: Option<UsbIdsAction>,
@@ -160,26 +245,17 @@ pub(crate) enum Command {
     },
     /// List the installed Rongta print queues (Windows).
     Queues,
-    /// Show or change the Windows settings of a Rongta print queue: the 9
-    /// print ticket settings (cut, feed, buzzer, code page, font, Chinese
-    /// mode, left margin, alignment, inverse), which the queue alone keeps,
-    /// and its 2 printer properties (cash drawer, panel buttons). The
-    /// printer properties belong to the queue for every user: changing them
-    /// needs --all-users and an elevated run.
-    QueueSettings {
-        /// Exact queue name, as `queues` lists it.
-        queue: String,
-        /// SETTING=OPTION to select, e.g. buzzer=V1, cut_mode=NoCut or
-        /// drawer_kick=V0 (run without --set to list the options the queue
-        /// offers). Repeatable.
-        #[arg(long = "set", value_name = "SETTING=OPTION")]
-        set: Vec<String>,
-        /// The queue's default for every user instead of your own settings:
-        /// without --set it shows that default (no elevation needed), with
-        /// --set it changes it (run elevated).
-        #[arg(long)]
-        all_users: bool,
-    },
+    /// Show or change the Windows settings of Rongta print queues.
+    ///
+    /// These are the 9 print ticket settings (cut, feed, buzzer, code page,
+    /// font, Chinese mode, left margin, alignment, inverse), which the queue
+    /// alone keeps, and its 2 printer properties (cash drawer, panel
+    /// buttons). The printer properties belong to the queue for every user:
+    /// changing them needs --all-users and an elevated run.
+    ///
+    /// With several queues, every one is tried. The exit status is 0 only if
+    /// all of them took all settings.
+    QueueSettings(QueueSettingsArgs),
     /// Read, apply or persist printer settings.
     Settings {
         #[command(subcommand)]
@@ -190,6 +266,79 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: DriverAction,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct QueueSettingsArgs {
+    #[command(flatten)]
+    pub(crate) choice: QueueChoice,
+    /// SETTING=OPTION to select, e.g. buzzer=V1, cut_mode=NoCut or
+    /// drawer_kick=V0 (run without --set to list the options the queue
+    /// offers). Repeatable.
+    #[arg(long = "set", value_name = "SETTING=OPTION")]
+    pub(crate) set: Vec<String>,
+    /// The queue's default for every user instead of your own settings:
+    /// without --set it shows that default (no elevation needed), with --set
+    /// it changes it (run elevated).
+    #[arg(long)]
+    pub(crate) all_users: bool,
+}
+
+/// Which print queues a command works on.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct QueueChoice {
+    /// Name of the print queue, as `queues` lists it. Letter case only
+    /// matters when two names differ in nothing else.
+    queue: Option<String>,
+    /// The Rongta queue on this Windows port instead of a name.
+    #[arg(long, value_name = "USB001")]
+    usb_port: Option<String>,
+    /// Every Rongta queue of this PC, one after the other.
+    #[arg(long)]
+    all_queues: bool,
+}
+
+impl QueueChoice {
+    /// The names of the chosen queues as Windows writes them.
+    pub(crate) fn names(&self, queues: &[QueueInfo]) -> Outcome<Vec<String>> {
+        if let Some(name) = &self.queue {
+            return Ok(vec![find_queue(queues, name)?.name.clone()]);
+        }
+        if let Some(port) = &self.usb_port {
+            return Ok(vec![find_queue_on(queues, port)?.name.clone()]);
+        }
+        let all: Vec<String> = queues.iter().filter(|q| q.rongta).map(|q| q.name.clone()).collect();
+        if all.is_empty() {
+            return Err("no Rongta print queues installed".into());
+        }
+        Ok(all)
+    }
+}
+
+impl Command {
+    /// Which options for the choice of a printer this command can use. The
+    /// match has no default, so that a new command has to decide.
+    pub(crate) fn accepts(&self) -> Accepts {
+        match self {
+            Command::List | Command::Ports { .. } => Accepts::LIST,
+            Command::Info | Command::Id | Command::Settings { .. } => Accepts::PRINTER,
+            Command::Status => Accepts::ANSWERS,
+            Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
+                Accepts::DATA
+            }
+            Command::Monitor { .. }
+            | Command::Gui { .. }
+            | Command::Install { .. }
+            | Command::Identify { .. }
+            | Command::SerialFlag { .. }
+            | Command::UsbIds { .. }
+            | Command::Uninstall { .. }
+            | Command::Queues
+            | Command::QueueSettings(_)
+            | Command::Driver { .. } => Accepts::NONE,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -295,7 +444,8 @@ pub(crate) enum MonitorAction {
     /// Remove the port monitor registration and its DLL.
     Uninstall,
     /// Show whether a monitor named "RongtaUSB Printer Monitor" is
-    /// registered (always exits 0; the vendor's monitor has the same name).
+    /// registered. The exit status is 0 either way. The vendor's monitor has
+    /// the same name.
     Status,
 }
 
@@ -323,6 +473,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::Target;
     use clap::CommandFactory;
 
     #[test]
@@ -354,8 +505,45 @@ mod tests {
             } => assert_eq!(usb_id, (0x04B8, 0x0202)),
             _ => panic!("not usb-ids remove"),
         }
-        // The global --id (device identity) still works next to it.
-        assert!(parse(&["usb-ids", "add", "04B8:0202", "--id", "serial:1"]).is_ok());
+        // The global --id (device identity) is understood next to it and
+        // refused afterwards, with a message that says so.
+        let cli = parse(&["usb-ids", "add", "04B8:0202", "--id", "serial:1"]).unwrap();
+        assert_eq!(cli.command.accepts(), Accepts::NONE);
+    }
+
+    #[test]
+    fn commands_that_change_windows_take_no_printer() {
+        for args in [
+            &["uninstall"][..],
+            &["uninstall", "--monitor"],
+            &["install"],
+            &["usb-ids", "remove", "04B8:0202"],
+            &["serial-flag", "remove"],
+            &["monitor", "uninstall"],
+            &["queue-settings", "Till", "--set", "buzzer=V1"],
+        ] {
+            for option in [
+                ["--port", "P"],
+                ["--id", "x"],
+                ["--host", "10.0.0.5"],
+                ["--queue", "Till"],
+                ["--simulate", "ok"],
+            ] {
+                let cli = parse(&[args, &option].concat()).unwrap();
+                let failure = Target::from_cli(&cli, args[0], cli.command.accepts()).unwrap_err();
+                assert_eq!(failure.kind, crate::error::Kind::Usage, "{args:?} {option:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_is_named_as_it_was_typed() {
+        let name = |args: &[&str]| {
+            let words = std::iter::once("wrongta-tool").chain(args.iter().copied());
+            command_name(&Cli::command().try_get_matches_from(words).unwrap())
+        };
+        assert_eq!(name(&["--json", "settings", "set", "density", "3"]), "settings set");
+        assert_eq!(name(&["list"]), "list");
     }
 
     #[test]
@@ -399,7 +587,8 @@ mod tests {
             &["--id", "serial:1", "test", "--port", "P"][..],
         ] {
             if let Ok(cli) = parse(args) {
-                assert!(cli.selector().is_err(), "{args:?}");
+                let accepts = cli.command.accepts();
+                assert!(Target::from_cli(&cli, "test", accepts).is_err(), "{args:?}");
             }
         }
     }
@@ -457,12 +646,35 @@ mod tests {
                 name,
             ])
             .unwrap();
-            let Command::QueueSettings { queue, set, all_users } = cli.command else {
+            let Command::QueueSettings(args) = cli.command else {
                 panic!("expected queue-settings");
             };
-            assert_eq!(queue, name);
-            assert_eq!(set, ["buzzer=V1", "cut_mode=NoCut"]);
-            assert!(all_users);
+            assert_eq!(args.choice.queue.as_deref(), Some(name));
+            assert_eq!(args.set, ["buzzer=V1", "cut_mode=NoCut"]);
+            assert!(args.all_users);
         }
+    }
+
+    #[test]
+    fn queue_settings_need_exactly_one_choice_of_queues() {
+        let queues = ["Till", "Kitchen", "Office"].map(|name| QueueInfo {
+            name: name.into(),
+            ports: format!("USB00{}", name.len()),
+            rongta: name != "Office",
+        });
+        let names = |args: &[&str]| match parse(&[&["queue-settings"], args].concat()) {
+            Ok(cli) => match cli.command {
+                Command::QueueSettings(args) => args.choice.names(&queues).unwrap(),
+                _ => panic!("expected queue-settings"),
+            },
+            Err(_) => Vec::new(),
+        };
+        assert_eq!(names(&["till"]), ["Till"]);
+        assert_eq!(names(&["--usb-port", "usb007"]), ["Kitchen"]);
+        assert_eq!(names(&["--all-queues"]), ["Till", "Kitchen"]);
+        // clap refuses these.
+        assert!(names(&[]).is_empty());
+        assert!(names(&["Till", "--all-queues"]).is_empty());
+        assert!(names(&["Till", "--usb-port", "USB007"]).is_empty());
     }
 }

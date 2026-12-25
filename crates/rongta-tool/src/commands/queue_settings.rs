@@ -1,33 +1,193 @@
 //! `queues` and `queue-settings`.
 
-#[cfg(windows)]
-pub(crate) fn queues_command() -> Result<(), String> {
-    let queues = rongta_driver::install::list_queues()?;
+use rongta_app::printer_props::{self, PrinterProps};
+use rongta_app::queue::{self, QueueSettings, Scope};
+
+use crate::cli::QueueSettingsArgs;
+use crate::error::Outcome;
+use crate::json::{object, Json};
+use crate::output::{self, detail, out, warning};
+use crate::queues::rongta_queues;
+
+/// List the Rongta queues of this PC.
+pub(crate) fn queues() -> Outcome {
+    let queues = rongta_queues()?;
     if queues.is_empty() {
-        println!("no Rongta print queues installed");
+        out!("no Rongta print queues installed");
     }
-    for queue in queues {
-        println!("{queue}");
+    for queue in &queues {
+        out!("{}", queue.name);
     }
+    let list: Vec<Json> = queues
+        .iter()
+        .map(|q| object! { "name" => &q.name, "ports" => q.port_list().collect::<Vec<_>>() })
+        .collect();
+    output::document(object! { "queues" => list });
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub(crate) fn queues_command() -> Result<(), String> {
-    Err("listing Windows print queues is only possible on Windows".into())
+/// Show or change the settings of the chosen queues. Every queue is tried,
+/// also after one has failed.
+pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
+    let wanted = parse_queue_sets(&args.set, args.all_users)?;
+    let queues = rongta_queues()?;
+    let names = args.choice.names(&queues)?;
+    let scope = if args.all_users {
+        Scope::AllUsers
+    } else {
+        Scope::CurrentUser
+    };
+    let mut list = Vec::new();
+    let mut failed = Vec::new();
+    for name in &names {
+        if names.len() > 1 {
+            out!("queue {name:?}:");
+        }
+        let mut result = OneQueue::default();
+        let outcome = one_queue(name, &wanted, scope, &mut result);
+        list.push(result.json(name, outcome.as_ref().err()));
+        if let Err(e) = outcome {
+            failed.push(if names.len() > 1 { format!("{name:?}: {e}") } else { e });
+        }
+    }
+    output::document(object! { "all_users" => args.all_users, "queues" => list });
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n").into())
+    }
+}
+
+/// What is known about one queue after a command, as far as it came.
+#[derive(Default)]
+struct OneQueue {
+    ticket: Option<QueueSettings>,
+    props: Option<PrinterProps>,
+    /// (id, before, after) of settings that Windows changed on its own.
+    also_changed: Vec<Change>,
+    /// (id, asked, found) of settings that Windows did not take.
+    not_taken: Vec<Change>,
+}
+
+type Change = (String, String, String);
+
+fn one_queue(
+    name: &str,
+    wanted: &QueueSets<'_>,
+    scope: Scope,
+    result: &mut OneQueue,
+) -> Result<(), String> {
+    if wanted.ticket.is_empty() && wanted.props.is_empty() {
+        let settings = queue::read_scope(name, scope)?;
+        print_queue_settings(&settings, scope);
+        result.ticket = Some(settings);
+        let props = printer_props::read(name)
+            .map_err(|e| format!("the printer properties could not be read: {e}"))?;
+        print_printer_props(&props);
+        result.props = Some(props);
+        return Ok(());
+    }
+    if !wanted.props.is_empty() {
+        // Read before anything is written, so that a queue without these
+        // properties is not changed by half.
+        let props = printer_props::read(name)?;
+        if let Some((id, _)) = wanted.props.iter().find(|(id, _)| props.value(id).is_none()) {
+            return Err(format!("nothing was changed: the queue does not offer {id}"));
+        }
+    }
+    if !wanted.ticket.is_empty() {
+        let report = queue::write(name, scope, &wanted.ticket)?;
+        print_queue_settings(&report.after, scope);
+        result.wrote(report.also_changed, report.not_taken);
+        result.ticket = Some(report.after);
+    }
+    if !wanted.props.is_empty() {
+        let report = printer_props::write(name, &wanted.props).map_err(|e| {
+            if wanted.ticket.is_empty() {
+                e
+            } else {
+                format!("the print ticket settings were saved, the printer properties were not: {e}")
+            }
+        })?;
+        print_printer_props(&report.after);
+        result.wrote(report.also_changed, report.not_taken);
+        result.props = Some(report.after);
+    }
+    if result.not_taken.is_empty() {
+        Ok(())
+    } else {
+        Err("some settings did not take".into())
+    }
+}
+
+impl OneQueue {
+    /// Keep and print what a write reported.
+    fn wrote(&mut self, also_changed: Vec<Change>, not_taken: Vec<Change>) {
+        for (id, was, now) in &also_changed {
+            detail!("note: Windows also changed {id} from {was} to {now}");
+        }
+        for (id, want, got) in &not_taken {
+            warning!("{id} did not take: asked {want}, the queue has {got}");
+        }
+        self.also_changed.extend(also_changed);
+        self.not_taken.extend(not_taken);
+    }
+
+    fn json(&self, name: &str, error: Option<&String>) -> Json {
+        let changes = |list: &[Change], before: &'static str, after: &'static str| -> Vec<Json> {
+            list.iter()
+                .map(|(id, a, b)| {
+                    Json::Object(vec![("id", id.into()), (before, a.into()), (after, b.into())])
+                })
+                .collect()
+        };
+        object! {
+            "name" => name,
+            "settings" => self.ticket.as_ref().map(ticket_json),
+            "printer_properties" => self.props.as_ref().map(props_json),
+            "also_changed" => changes(&self.also_changed, "before", "after"),
+            "not_taken" => changes(&self.not_taken, "asked", "found"),
+            "error" => error,
+        }
+    }
+}
+
+fn ticket_json(settings: &QueueSettings) -> Vec<Json> {
+    settings
+        .features
+        .iter()
+        .map(|feature| {
+            let options: Vec<Json> = feature
+                .options
+                .iter()
+                .map(|o| object! { "option" => &o.name, "label" => &o.label })
+                .collect();
+            object! {
+                "id" => feature.id,
+                "label" => &feature.label,
+                "option" => settings.selected(feature.id),
+                "options" => options,
+            }
+        })
+        .collect()
+}
+
+fn props_json(props: &PrinterProps) -> Vec<Json> {
+    printer_props::defs()
+        .map(|def| object! { "id" => def.id, "label" => def.label, "option" => props.value(def.id) })
+        .collect()
 }
 
 /// The `SETTING=OPTION` pairs of `queue-settings --set`, split into print
 /// ticket settings and printer properties. Queue settings only, each once.
 /// The printer properties (cash drawer, panel buttons) take V0 or V1 and
 /// are the queue's for every user, so they need `all_users`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) struct QueueSets<'a> {
+struct QueueSets<'a> {
     ticket: Vec<(&'a str, &'a str)>,
     props: Vec<(&'a str, &'a str)>,
 }
 
-pub(crate) fn parse_queue_sets(sets: &[String], all_users: bool) -> Result<QueueSets<'_>, String> {
+fn parse_queue_sets(sets: &[String], all_users: bool) -> Result<QueueSets<'_>, String> {
     let mut out = QueueSets {
         ticket: Vec::new(),
         props: Vec::new(),
@@ -64,83 +224,27 @@ pub(crate) fn parse_queue_sets(sets: &[String], all_users: bool) -> Result<Queue
     Ok(out)
 }
 
-#[cfg(windows)]
-pub(crate) fn queue_settings_command(queue: &str, sets: &[String], all_users: bool) -> Result<(), String> {
-    use rongta_app::{printer_props, queue};
-    let wanted = parse_queue_sets(sets, all_users)?;
-    // Only queues of wrongta's own drivers, by exact name.
-    if !rongta_driver::install::list_queues()?
-        .iter()
-        .any(|q| q == queue)
-    {
-        return Err(format!(
-            "{queue} is not a Rongta print queue (see `wrongta-tool queues`)"
-        ));
-    }
-    let scope = if all_users {
-        queue::Scope::AllUsers
-    } else {
-        queue::Scope::CurrentUser
-    };
-    if wanted.ticket.is_empty() && wanted.props.is_empty() {
-        print_queue_settings(&queue::read_scope(queue, scope)?, scope);
-        print_printer_props(printer_props::read(queue));
-        return Ok(());
-    }
-    let mut not_taken = 0;
-    if !wanted.ticket.is_empty() {
-        let report = queue::write(queue, scope, &wanted.ticket)?;
-        print_queue_settings(&report.after, scope);
-        print_write_notes(&report.also_changed, &report.not_taken);
-        not_taken += report.not_taken.len();
-    }
-    if !wanted.props.is_empty() {
-        let report = printer_props::write(queue, &wanted.props)?;
-        print_printer_props(Ok(report.after.clone()));
-        print_write_notes(&report.also_changed, &report.not_taken);
-        not_taken += report.not_taken.len();
-    }
-    if not_taken == 0 {
-        Ok(())
-    } else {
-        Err("some settings did not take".into())
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn print_write_notes(also_changed: &[(String, String, String)], not_taken: &[(String, String, String)]) {
-    for (id, was, now) in also_changed {
-        eprintln!("note: Windows also changed {id} from {was} to {now}");
-    }
-    for (id, want, got) in not_taken {
-        eprintln!("warning: {id} did not take: asked {want}, the queue has {got}");
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn print_printer_props(props: Result<rongta_app::printer_props::PrinterProps, String>) {
-    use rongta_app::printer_props::{defs, value_label};
-    println!("printer properties (the queue's, for every user):");
-    match props {
-        Ok(props) => {
-            for def in defs() {
-                match props.value(def.id) {
-                    Some(v) => println!("  {:<13} {}: {} ({v})", def.id, def.label, value_label(v)),
-                    None => println!("  {:<13} {}: (not offered by this queue)", def.id, def.label),
-                }
-                println!("      options: V0=Off, V1=On (change with --all-users, elevated)");
-            }
+fn print_printer_props(props: &PrinterProps) {
+    out!("printer properties (the queue's, for every user):");
+    for def in printer_props::defs() {
+        match props.value(def.id) {
+            Some(v) => out!(
+                "  {:<13} {}: {} ({v})",
+                def.id,
+                def.label,
+                printer_props::value_label(v)
+            ),
+            None => out!("  {:<13} {}: (not offered by this queue)", def.id, def.label),
         }
-        Err(e) => println!("  could not read them: {e}"),
+        out!("      options: V0=Off, V1=On (change with --all-users, elevated)");
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn print_queue_settings(state: &rongta_app::queue::QueueSettings, scope: rongta_app::queue::Scope) {
-    println!("print ticket settings ({}):", queue_source(scope, state.level));
+fn print_queue_settings(state: &QueueSettings, scope: Scope) {
+    out!("print ticket settings ({}):", queue_source(scope, state.level));
     for feature in &state.features {
         let selected = state.selected(feature.id).unwrap_or("(not in the ticket)");
-        println!(
+        out!(
             "  {:<13} {}: {} ({})",
             feature.id,
             feature.label,
@@ -152,15 +256,13 @@ pub(crate) fn print_queue_settings(state: &rongta_app::queue::QueueSettings, sco
             .iter()
             .map(|o| format!("{}={}", o.name, o.label))
             .collect();
-        println!("      options: {}", options.join(", "));
+        out!("      options: {}", options.join(", "));
     }
 }
 
 /// Whose settings a `queue-settings` listing shows: the scope asked for and
 /// the `GetPrinter` level the devmode came from.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn queue_source(scope: rongta_app::queue::Scope, level: u32) -> &'static str {
-    use rongta_app::queue::Scope;
+fn queue_source(scope: Scope, level: u32) -> &'static str {
     match (scope, level) {
         (Scope::CurrentUser, 9) => "your own settings",
         (Scope::CurrentUser, 8) => {
@@ -172,12 +274,6 @@ pub(crate) fn queue_source(scope: rongta_app::queue::Scope, level: u32) -> &'sta
             "the queue's default for every user (no global default stored, GetPrinter level 2)"
         }
     }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn queue_settings_command(_queue: &str, sets: &[String], all_users: bool) -> Result<(), String> {
-    parse_queue_sets(sets, all_users)?;
-    Err("the Windows settings of a print queue exist only on Windows".into())
 }
 
 #[cfg(test)]
@@ -224,19 +320,18 @@ mod tests {
             "--all-users",
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::QueueSettings { all_users: true, .. }));
+        assert!(matches!(&cli.command, Command::QueueSettings(args) if args.all_users));
         // Without --set, --all-users shows the default for every user.
         let cli = Cli::try_parse_from(["wrongta-tool", "queue-settings", "Q", "--all-users"]).unwrap();
         assert!(matches!(
-            cli.command,
-            Command::QueueSettings { all_users: true, ref set, .. } if set.is_empty()
+            &cli.command,
+            Command::QueueSettings(args) if args.all_users && args.set.is_empty()
         ));
         assert!(parse_queue_sets(&[], true).unwrap().ticket.is_empty());
     }
 
     #[test]
     fn queue_listing_names_its_scope() {
-        use rongta_app::queue::Scope;
         assert_eq!(queue_source(Scope::CurrentUser, 9), "your own settings");
         assert!(queue_source(Scope::CurrentUser, 8).starts_with("you have no settings of your own"));
         assert!(queue_source(Scope::CurrentUser, 2).starts_with("you have no settings of your own"));

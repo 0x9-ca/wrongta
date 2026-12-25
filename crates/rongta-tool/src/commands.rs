@@ -12,20 +12,31 @@ mod uninstall;
 mod usb_ids;
 
 use crate::cli::{Cli, Command, PortsAction};
+use crate::error::Outcome;
+use crate::target::Target;
 
-pub(crate) fn run(cli: &Cli) -> Result<(), String> {
+/// Run the command, which the user typed as `name`. The result is the exit
+/// status.
+pub(crate) fn run(cli: &Cli, name: &str) -> Outcome<u8> {
+    let target = Target::from_cli(cli, name, cli.command.accepts())?;
+    dispatch(cli, &target).map(|()| 0)
+}
+
+fn dispatch(cli: &Cli, target: &Target) -> Outcome {
     match &cli.command {
-        Command::List => printers::list(),
-        Command::Info => printers::info(cli),
-        Command::Id => printers::id(cli),
+        Command::List => printers::list(target),
+        Command::Info => printers::info(target),
+        Command::Id => printers::id(target),
         Command::Ports { action } => match action {
-            None | Some(PortsAction::List) => printers::ports_command(),
+            None | Some(PortsAction::List) => printers::ports(target),
         },
-        Command::Status => device::status(cli),
-        Command::Test => device::test(cli),
-        Command::Init => device::init(cli),
-        Command::Cut { feed, mode } => device::cut(cli, *feed, (*mode).into()),
-        Command::Send { hex, text } => device::send_data(cli, hex.as_deref(), text.as_deref()),
+        Command::Status => device::status(cli, target),
+        Command::Test => device::test(cli, target),
+        Command::Init => device::init(cli, target),
+        Command::Cut { feed, mode } => device::cut(cli, target, *feed, (*mode).into()),
+        Command::Send { hex, text, yes } => {
+            device::send_raw(cli, target, hex.as_deref(), text.as_deref(), *yes)
+        }
         Command::Monitor { action } => uninstall::monitor_command(action),
         Command::Gui { demo } => gui::launch_gui(*demo),
         Command::Install {
@@ -40,17 +51,13 @@ pub(crate) fn run(cli: &Cli) -> Result<(), String> {
                 install::install_command(include_id, options)
             }
         }
-        Command::UsbIds { action } => usb_ids::usb_ids_command(action.as_ref()),
+        Command::UsbIds { action } => usb_ids::usb_ids(action.as_ref()),
         Command::Identify { queue } => identify::identify_command(queue),
-        Command::SerialFlag { action } => usb_ids::serial_flag_command(action),
+        Command::SerialFlag { action } => usb_ids::serial_flag(action),
         Command::Uninstall { monitor } => uninstall::uninstall_command(*monitor),
-        Command::Queues => queue_settings::queues_command(),
-        Command::QueueSettings {
-            queue,
-            set,
-            all_users,
-        } => queue_settings::queue_settings_command(queue, set, *all_users),
-        Command::Settings { action } => settings::settings_command(cli, action),
+        Command::Queues => queue_settings::queues(),
+        Command::QueueSettings(args) => queue_settings::queue_settings(args),
+        Command::Settings { action } => settings::settings_command(cli, target, action),
         Command::Driver { action } => driver::driver_command(action),
     }
 }

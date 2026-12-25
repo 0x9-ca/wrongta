@@ -1,11 +1,13 @@
 //! `gui`: start the graphical program.
 
+use crate::error::Outcome;
+
 /// Start the separate GUI executable.
 ///
 /// Only a copy next to this binary or (on Windows) in the install folder is
 /// started; on Windows a bare program name is never resolved through the
 /// search path.
-pub(crate) fn launch_gui(demo: bool) -> Result<(), String> {
+pub(crate) fn launch_gui(demo: bool) -> Outcome {
     let exe_name = if cfg!(windows) {
         "wrongta-gui.exe"
     } else {
@@ -31,7 +33,8 @@ pub(crate) fn launch_gui(demo: bool) -> Result<(), String> {
         None if cfg!(windows) => {
             return Err(format!(
                 "{exe_name} was not found next to wrongta-tool or in the install folder"
-            ))
+            )
+            .into())
         }
         None => std::path::PathBuf::from(exe_name),
     };

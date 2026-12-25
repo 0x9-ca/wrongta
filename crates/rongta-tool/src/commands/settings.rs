@@ -1,33 +1,35 @@
 //! `settings`: the saved settings of a printer.
 
-use rongta_app::{default_settings_dir, App, UsbBackend};
+use rongta_app::{default_settings_dir, App, Backend};
 use rongta_settings::Section;
 
 use crate::cli::{Cli, SettingsAction};
-use crate::select::select_index;
+use crate::error::Outcome;
+use crate::output::{out, warning};
+use crate::target::Target;
 
 /// Build an [`App`] for the settings commands.
 ///
 /// Load the user's INI profile for the selected printer or the default
 /// profile when no printer is connected. With several printers connected,
 /// the caller must select one with `--port` or `--id`.
-pub(crate) fn settings_app(cli: &Cli) -> Result<(App, UsbBackend), String> {
-    let selector = cli.selector()?;
+pub(crate) fn settings_app(cli: &Cli, target: &Target) -> Outcome<(App, Box<dyn Backend>)> {
+    let selector = target.selector();
     let mut app = App::new(default_settings_dir());
     app.timeout = cli.timeout();
-    let mut backend = UsbBackend;
-    if let Err(e) = app.refresh(&mut backend) {
+    let mut backend = target.backend()?;
+    if let Err(e) = app.refresh(backend.as_mut()) {
         if selector.is_explicit() {
-            return Err(e);
+            return Err(e.into());
         }
-        eprintln!("warning: {e}; using the default profile");
+        warning!("{e}; using the default profile");
     }
     if selector.is_explicit() || !app.printers.is_empty() {
-        let index = select_index(&app.printers, selector)?;
+        let index = target.choose(&app.printers)?;
         app.select(index);
     }
     for warning in &app.load_warnings {
-        eprintln!("warning: {warning}");
+        warning!("{warning}");
     }
     // The settings are this user's profile only: the legacy store
     // HKLM\SOFTWARE\wrongta\Ports is neither read nor written.
@@ -40,12 +42,12 @@ pub(crate) fn save_local(app: &mut App) -> Result<Option<String>, String> {
     match app.selected_printer().map(|p| p.port_name.clone()) {
         Some(port) => {
             app.save_settings()?;
-            println!("saved settings to {}", app.settings_path(&port).display());
+            out!("saved settings to {}", app.settings_path(&port).display());
             Ok(Some(port))
         }
         None => {
             app.save_default_settings()?;
-            println!(
+            out!(
                 "saved the default profile to {}",
                 app.default_profile_path().display()
             );
@@ -61,9 +63,9 @@ pub(crate) fn persist(app: &mut App) -> Result<(), String> {
 
 pub(crate) fn print_settings(app: &App) {
     for section in Section::ALL {
-        println!("[{}]", section.key());
+        out!("[{}]", section.key());
         for def in rongta_settings::defs_in(section) {
-            println!("  {:<28} {}", def.id, app.settings.display(def.id));
+            out!("  {:<28} {}", def.id, app.settings.display(def.id));
         }
     }
 }
@@ -133,23 +135,23 @@ pub(crate) fn set_one(
     if !queue {
         save_local(app)?;
     }
-    println!("{}", app.setting_label(id));
+    out!("{}", app.setting_label(id));
     if apply {
         send(app, &data)?;
         if queue {
-            println!(
+            out!(
                 "The tool sent the profile's mode settings and {id} to the printer. \
                  The Windows queue stores {id}, so this command did not save it."
             );
         } else {
-            println!("The tool sent the profile's mode settings, including {id}, to the printer.");
+            out!("The tool sent the profile's mode settings, including {id}, to the printer.");
         }
     }
     Ok(())
 }
 
-pub(crate) fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(), String> {
-    let (mut app, mut backend) = settings_app(cli)?;
+pub(crate) fn settings_command(cli: &Cli, target: &Target, action: &SettingsAction) -> Outcome {
+    let (mut app, mut backend) = settings_app(cli, target)?;
     match action {
         SettingsAction::List => {
             print_settings(&app);
@@ -157,17 +159,17 @@ pub(crate) fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(),
         }
         SettingsAction::Apply => {
             let port = app.require_printer()?.port_name.clone();
-            app.apply_settings(&mut backend)?;
-            println!("The tool sent the profile's mode settings to {port}.");
+            app.apply_settings(backend.as_mut())?;
+            out!("The tool sent the profile's mode settings to {port}.");
             Ok(())
         }
-        SettingsAction::Save => persist(&mut app),
+        SettingsAction::Save => Ok(persist(&mut app)?),
         SettingsAction::Load => {
             let port = app.require_printer()?.port_name.clone();
             if let Some(profile) = app.load_profile(&port) {
-                println!("profile: {}", profile.path.display());
+                out!("profile: {}", profile.path.display());
             } else {
-                println!(
+                out!(
                     "profile: none saved for {port} (using {})",
                     app.default_profile_path().display()
                 );
@@ -178,7 +180,7 @@ pub(crate) fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(),
         SettingsAction::Export { file } => {
             std::fs::write(file, app.settings.to_ini())
                 .map_err(|e| format!("cannot write {file}: {e}"))?;
-            println!("wrote {file}");
+            out!("wrote {file}");
             Ok(())
         }
         SettingsAction::Import { file } => {
@@ -187,24 +189,24 @@ pub(crate) fn settings_command(cli: &Cli, action: &SettingsAction) -> Result<(),
             let (settings, notes) = rongta_settings::PrinterSettings::from_ini_with_notes(&text)
                 .map_err(|e| format!("cannot import {file}: {e}"))?;
             for note in notes {
-                eprintln!("warning: {note}");
+                warning!("{note}");
             }
             app.settings = settings;
             app.dirty = true;
-            println!("imported {file}");
-            persist(&mut app)
+            out!("imported {file}");
+            Ok(persist(&mut app)?)
         }
         SettingsAction::Set {
             setting: id,
             value,
             apply,
-        } => set_one(&mut app, id, value, *apply, |app, data| {
-            app.write(&mut backend, data)
-        }),
+        } => Ok(set_one(&mut app, id, value, *apply, |app, data| {
+            app.write(backend.as_mut(), data)
+        })?),
         SettingsAction::Reset => {
             app.reset_settings();
-            println!("settings reset to defaults");
-            persist(&mut app)
+            out!("settings reset to defaults");
+            Ok(persist(&mut app)?)
         }
     }
 }

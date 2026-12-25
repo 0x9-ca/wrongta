@@ -1,8 +1,10 @@
 //! `driver`: the generated Windows driver data.
 
 use crate::cli::DriverAction;
+use crate::error::Outcome;
+use crate::output::{self, out};
 
-pub(crate) fn driver_command(action: &DriverAction) -> Result<(), String> {
+pub(crate) fn driver_command(action: &DriverAction) -> Outcome {
     match action {
         DriverAction::Gpd { paper, dpi, file } => {
             let variant = rongta_driver::DRIVER_VARIANTS
@@ -15,22 +17,22 @@ pub(crate) fn driver_command(action: &DriverAction) -> Result<(), String> {
             match file {
                 Some(path) => {
                     std::fs::write(path, gpd).map_err(|e| format!("cannot write {path}: {e}"))?;
-                    println!("wrote {path}");
+                    out!("wrote {path}");
                 }
-                None => print!("{gpd}"),
+                None => output::raw(gpd.as_bytes()),
             }
             Ok(())
         }
         DriverAction::Models => {
             for model in rongta_driver::MODELS {
-                println!(
+                out!(
                     "{:<10} {:>3} mm  {} dpi",
                     model.name, model.paper_width_mm, model.dpi
                 );
             }
-            println!();
+            out!("");
             for variant in rongta_driver::DRIVER_VARIANTS {
-                println!(
+                out!(
                     "{:<32} {:>3} mm  {} dpi  {} dots",
                     variant.name, variant.paper_width_mm, variant.dpi, variant.max_dots
                 );

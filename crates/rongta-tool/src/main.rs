@@ -7,8 +7,8 @@
 //! PDF417 and page mode were not carried over; barcode, QR, logo and
 //! formatted-text printing are only in `wrongta-gui`.
 //!
-//! Exit status: 0 on success, 1 on any error (`error: ...` on stderr), 2 for
-//! a command-line usage error (from clap).
+//! Exit status: see [`error::EXIT_STATUS_HELP`]. Errors are `error: ...` on
+//! stderr, and results are on stdout.
 //!
 //! Examples:
 //!
@@ -48,14 +48,20 @@
 mod ask;
 mod cli;
 mod commands;
+mod error;
+mod json;
+mod output;
+mod queues;
+mod safety;
 mod select;
 mod target;
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 
 use cli::Cli;
+use error::{Failure, Kind};
 
 fn main() -> ExitCode {
     // Before anything else: `install` runs elevated.
@@ -66,12 +72,30 @@ fn main() -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
-    let cli = Cli::parse();
-    match commands::run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    let parsed = Cli::command()
+        .try_get_matches()
+        .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, cli::command_name(&matches))));
+    let (cli, name) = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => return refused_command_line(&e),
+    };
+    output::set_up(cli.json, cli.quiet);
+    ExitCode::from(output::finish(commands::run(&cli, &name)))
+}
+
+/// `--help`, `--version` or a command line that clap does not understand.
+fn refused_command_line(e: &clap::Error) -> ExitCode {
+    // clap writes help to stdout and errors to stderr. It ignores a closed
+    // pipe.
+    let _ = e.print();
+    if !e.use_stderr() {
+        return ExitCode::SUCCESS;
     }
+    // The rest of the line may be unusable, but a script that asked for JSON
+    // still gets a document.
+    if std::env::args_os().any(|arg| arg == "--json") {
+        output::set_up(true, false);
+        output::usage_document(&Failure::new(Kind::Usage, e.to_string()));
+    }
+    ExitCode::from(Kind::Usage.exit_code())
 }

@@ -12,8 +12,15 @@ use super::identify::identify_queue;
 use crate::{
     ask::{confirm, interactive},
     select,
-    target::enumerate_printers,
+    target::usb_printers,
 };
+#[cfg(any(windows, test))]
+use crate::output::warning;
+#[cfg(windows)]
+use crate::output::out;
+use crate::error::Outcome;
+#[cfg(windows)]
+use crate::error::require_admin;
 
 /// The driver-add choice: [`DEFAULT_DRIVER_ADD`] with the hidden option
 /// applied.
@@ -24,11 +31,12 @@ pub(crate) fn driver_add_options(ui_plugin: bool) -> DriverAddOptions {
 }
 
 #[cfg(windows)]
-pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Result<(), String> {
+pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Outcome {
     use rongta_driver::serials::{check_serials, explain};
     use rongta_driver::usbflags;
+    require_admin()?;
     if !include_ids.is_empty() {
-        let mut ids = rongta_driver::usb_opt_in::opted_in_ids();
+        let mut ids = super::usb_ids::list_to_change(rongta_usb::read_opted_in_usb_ids())?;
         for id in include_ids {
             if !ids.contains(id) {
                 ids.push(*id);
@@ -36,7 +44,7 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
         }
         rongta_driver::usb_opt_in::set_opted_in_ids(&ids)?;
     }
-    let mut printers = enumerate_printers()?;
+    let mut printers = usb_printers()?;
     // Skip every printer in a group whose port names collide when case is ignored.
     let colliding: Vec<String> = (0..printers.len())
         .filter(|&i| select::case_collision(&printers, i).is_some())
@@ -50,7 +58,7 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
         .iter()
         .filter(|p| !rongta_usb::usb_ids::is_handled(p.vid, p.pid, &opted_in))
     {
-        println!(
+        out!(
             "skipped {:04X}:{:04X} at {}: not Rongta's own model, allow it with \
              wrongta-tool usb-ids add {:04X}:{:04X} if it is a known receipt printer",
             p.vid, p.pid, p.instance, p.vid, p.pid
@@ -63,15 +71,15 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
     // only on yes.
     let checks = check_serials(&printers);
     for check in &checks {
-        print!("{}", explain(check));
+        out!("{}", explain(check).trim_end());
         let Some(revision) = check.revision else {
-            println!("The USB revision of these printers is unknown or differs, so the flag is not offered.");
+            out!("The USB revision of these printers is unknown or differs, so the flag is not offered.");
             continue;
         };
         let set = usbflags::ignore_serial_is_set(check.vid, check.pid, revision)
             .map_err(|e| format!("cannot read the USB flags: {e}"))?;
         if set {
-            println!(
+            out!(
                 "IgnoreHWSerNum is already set for {:04X}:{:04X}. If Windows still shows the old \
                  instances, unplug and replug the printers.",
                 check.vid, check.pid
@@ -85,30 +93,30 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
         )) {
             usbflags::set_ignore_serial(check.vid, check.pid, revision)
                 .map_err(|e| format!("cannot set IgnoreHWSerNum: {e}"))?;
-            println!(
+            out!(
                 "IgnoreHWSerNum set for {:04X}:{:04X}. Unplug and replug these printers (or \
                  restart Windows), then run install again. Nothing else was installed.",
                 check.vid, check.pid
             );
             return Ok(());
         } else {
-            println!("Left unchanged. The queues will follow the USB sockets.");
+            out!("Left unchanged. The queues will follow the USB sockets.");
         }
     }
 
     if interactive() && !printers.is_empty() {
         if let Err(e) = offer_local_queue_moves(&printers) {
-            eprintln!("Warning: Windows could not determine which queues to offer ({e}).");
+            warning!("Windows could not determine which queues to offer ({e}).");
         }
     }
 
     let report = rongta_driver::install::install_all_with(&printers, options);
-    print!("{}", report.summary());
+    out!("{}", report.summary().trim_end());
     // With socket-bound queues, let the user check which printer each
     // queue reaches. Every print is asked for first.
     if !checks.is_empty() {
         let queues = rongta_app::spooler::local_queues().unwrap_or_else(|e| {
-            eprintln!("Warning: Windows could not list the queues for identification ({e}).");
+            warning!("Windows could not list the queues for identification ({e}).");
             Vec::new()
         });
         for printer in printers.iter().filter(|p| {
@@ -130,7 +138,8 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
         return Err(format!(
             "no queue was created for {}: their port names differ only in letter case",
             colliding.join(", ")
-        ));
+        )
+        .into());
     }
     if report.ok() {
         Ok(())
@@ -141,16 +150,16 @@ pub(crate) fn install_command(include_ids: &[(u16, u16)], options: DriverAddOpti
 
 /// `install --check-only`: the installer's checks, read-only.
 #[cfg(windows)]
-pub(crate) fn check_only_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Result<(), String> {
+pub(crate) fn check_only_command(include_ids: &[(u16, u16)], options: DriverAddOptions) -> Outcome {
     if !include_ids.is_empty() {
-        println!(
+        out!(
             "CHECK include-id: SKIPPED --check-only stores no USB IDs; the allowed IDs come from \
              usb-ids"
         );
     }
-    let printers = enumerate_printers()?;
+    let printers = usb_printers()?;
     let (report, passed) = rongta_driver::install::check_only(&printers, options);
-    print!("{report}");
+    out!("{}", report.trim_end());
     if passed {
         Ok(())
     } else {
@@ -159,12 +168,12 @@ pub(crate) fn check_only_command(include_ids: &[(u16, u16)], options: DriverAddO
 }
 
 #[cfg(not(windows))]
-pub(crate) fn check_only_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Result<(), String> {
+pub(crate) fn check_only_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Outcome {
     Err("the install checks are only possible on Windows".into())
 }
 
 #[cfg(not(windows))]
-pub(crate) fn install_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Result<(), String> {
+pub(crate) fn install_command(_include_ids: &[(u16, u16)], _options: DriverAddOptions) -> Outcome {
     Err("installing the Windows printer driver is only possible on Windows".into())
 }
 
@@ -208,7 +217,7 @@ pub(crate) fn offer_queue_moves(
         let listed = match lists_port(port) {
             Ok(listed) => listed,
             Err(e) => {
-                eprintln!("Warning: {e}");
+                warning!("{e}");
                 continue;
             }
         };
@@ -243,7 +252,7 @@ pub(crate) fn offer_queue_moves(
                     Ok(()) => queue.ports = port.to_owned(),
                     Err(e) => {
                         failed.insert(queue.name.clone());
-                        eprintln!("Warning: The queue move failed. {e}");
+                        warning!("The queue move failed. {e}");
                     }
                 }
                 break;
@@ -263,7 +272,7 @@ pub(crate) fn move_confirmed_queue(name: &str, expected: &str, printer: &UsbPrin
         .usb_port
         .as_deref()
         .ok_or("The printer has no USB port.")?;
-    if !enumerate_printers()?.contains(printer)
+    if !usb_printers()?.contains(printer)
         || !list_unmatched_usb_queues()?.iter().any(|q| q.name == name && q.ports == expected)
         || list_local_queues_with_drivers()?.iter().any(|(q, _)| q.uses_port(port))
     {
