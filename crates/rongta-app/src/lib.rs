@@ -15,6 +15,7 @@ use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
     OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
 };
+use rongta_settings::ini::NO_SETTINGS;
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
 use rongta_usb::{DeviceId, DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
@@ -1956,7 +1957,8 @@ pub enum ProfileState {
     /// The file holds no setting at all, as after a power failure during a
     /// save of version 0.4.0 or earlier.
     Empty,
-    /// Some lines could not be used. Those settings have their default.
+    /// Something in the file could not be used, or a newer version of Wrongta
+    /// wrote it. The settings that are missing have their default.
     Partial,
     /// The file exists but nothing could be read. Every setting has its
     /// default, and a save is refused while this lasts.
@@ -1979,7 +1981,9 @@ pub struct Profile {
     pub settings: PrinterSettings,
     /// The file it was read from.
     pub path: PathBuf,
-    /// Lines of the file that could not be used (they keep their default).
+    /// What could not be used, mostly one line of the file each. Those
+    /// settings have their default. With more than 100, the last one gives
+    /// the number of the others.
     pub warnings: Vec<String>,
     /// Lines that were skipped on purpose because the Windows queue keeps
     /// those settings now. Nothing is wrong with the file.
@@ -2000,9 +2004,8 @@ impl Profile {
                 "The settings file {path} is empty, so the default settings are used."
             )),
             ProfileState::Partial => Some(format!(
-                "{} line(s) of {path} could not be loaded, so those settings show their \
-                 defaults. Saving replaces the file and keeps a copy of it.",
-                self.warnings.len()
+                "Not everything in {path} could be loaded. The settings that are missing show \
+                 their defaults. Saving replaces the file and keeps a copy of it."
             )),
             ProfileState::Unreadable => Some(format!(
                 "The settings file {path} could not be read, so all settings show their \
@@ -2041,17 +2044,11 @@ impl DecodedProfile {
                  settings after it are missing"
             ));
         }
-        let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
-        // The lenient decoder lists the keys it skips on purpose before the
-        // problems. The strict decoder accepts those keys and stops at the
-        // first problem.
-        let first_problem = match PrinterSettings::from_ini_with_notes(&text) {
-            Ok(_) => messages.len(),
-            Err(e) => messages.iter().position(|m| *m == e).unwrap_or(0),
-        };
-        let unusable = messages.split_off(first_problem).into_iter();
+        let loaded = PrinterSettings::load_ini(&text);
+        // A file without settings is reported as empty, below.
+        let unusable = loaded.problems.into_iter().filter(|p| p != NO_SETTINGS);
         problems.extend(unusable.map(|p| {
-            if p.starts_with("line ") {
+            if is_about_a_value(&p) {
                 format!("{p}; that value was not loaded")
             } else {
                 p
@@ -2068,12 +2065,23 @@ impl DecodedProfile {
             ProfileState::Empty
         };
         DecodedProfile {
-            settings,
+            settings: loaded.settings,
             problems,
-            notes: messages,
+            notes: loaded.notes,
             state,
         }
     }
+}
+
+/// Whether a problem of [`rongta_settings::ini::load`] is about the value on
+/// one line, and not about a section header, the format of the file or the
+/// number of further problems.
+fn is_about_a_value(problem: &str) -> bool {
+    let what = problem
+        .strip_prefix("line ")
+        .and_then(|rest| rest.split_once(": "))
+        .map(|(_, what)| what);
+    what.is_some_and(|w| !w.starts_with("unknown section") && !w.starts_with("expected [section]"))
 }
 
 fn is_ini_comment(line: &str) -> bool {
@@ -3445,6 +3453,33 @@ mod tests {
         assert!(now.notes.is_empty());
         app.reload_settings().unwrap();
         assert_eq!(app.settings, now.settings);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn only_a_line_with_a_value_is_said_to_have_one() {
+        let bad = "nothing\n".repeat(150);
+        let text = format!("; rongta-settings format 9\n[nowhere]\n[base\ndensity=99\n{bad}");
+        let decoded = DecodedProfile::new(text.as_bytes());
+        let has_suffix = |p: &String| p.ends_with("; that value was not loaded");
+        let [newer, unknown, open, value, .., rest] = &decoded.problems[..] else {
+            panic!("{:?}", decoded.problems);
+        };
+        assert!(newer.contains("newer Wrongta version") && !has_suffix(newer), "{newer}");
+        assert!(unknown.contains("[nowhere]") && !has_suffix(unknown), "{unknown}");
+        assert!(open.starts_with("line 3: ") && !has_suffix(open), "{open}");
+        assert!(value.contains("density") && has_suffix(value), "{value}");
+        assert_eq!(rest, "and 54 more");
+
+        // A newer format alone: the values are there, but a page must not
+        // write the file.
+        let newer = "; rongta-settings format 9\n[base]\ndensity=3\n\n";
+        let (app, _, _) = app_with_profile("newer-format", newer.as_bytes());
+        assert_eq!(app.settings.get_u32("density"), 3);
+        let text = app.profile_problem().unwrap().problem().unwrap();
+        assert!(!text.contains("line"), "{text}");
+        let err = save_port_setting(&app.settings_dir, PORT_A1, "density", "4").unwrap_err();
+        assert!(err.contains("newer Wrongta version"), "{err}");
         let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
