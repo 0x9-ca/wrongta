@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use image::error::LimitErrorKind;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{
@@ -35,8 +36,9 @@ pub const SUPPORTED_FORMATS: &str = "PNG, JPEG or BMP";
 /// Largest image (in pixels per side) that is decoded at all.
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 /// Most pixels that are decoded, enough for the photos of a 64 megapixel
-/// camera. While a progressive JPEG is decoded it needs up to 9 bytes for
-/// each pixel, so 576 MiB at this limit.
+/// camera. A progressive JPEG needs the most memory while it is decoded: 9
+/// bytes for each pixel, so 576 MiB at this limit, or 11 bytes and 704 MiB
+/// with the four colours of a printing press (CMYK).
 pub const MAX_SOURCE_PIXELS: u64 = 64 * 1024 * 1024;
 /// Largest JPEG file. The decoder reads the whole file into memory before it
 /// looks at the contents.
@@ -80,6 +82,10 @@ pub(crate) fn decode_file(path: &Path) -> Result<DynamicImage, String> {
         return Err("it is not a regular file".into());
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if !is_on_disk(&file) {
+        return Err("it is not a regular file".into());
+    }
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     // The contents decide, not the extension.
     let mut reader = ImageReader::new(BufReader::new(file))
@@ -102,8 +108,11 @@ pub(crate) fn decode_file(path: &Path) -> Result<DynamicImage, String> {
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(decode_error)?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
-        return Err(too_large());
+    // Images with 16 bits per sample reach the memory limit first.
+    let pixel_bytes = u64::from(decoder.color_type().bytes_per_pixel());
+    let max_pixels = MAX_SOURCE_PIXELS.min(MAX_DECODE_ALLOC / pixel_bytes);
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(too_large(max_pixels));
     }
     // Damaged metadata is no reason to refuse the picture.
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
@@ -117,17 +126,29 @@ pub(crate) fn decode_file(path: &Path) -> Result<DynamicImage, String> {
     Ok(img)
 }
 
-fn too_large() -> String {
+/// Whether an open file is on a disk or a network share. The metadata that
+/// Windows returns for a pipe are not specified and could pass for a file's.
+#[cfg(windows)]
+fn is_on_disk(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+    // SAFETY: the file owns a live handle, and the call only reads its type.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
+fn too_large(max_pixels: u64) -> String {
     format!(
         "it is too large; reduce it to at most {MAX_SOURCE_DIMENSION} pixels per side and {} \
          million pixels in all",
-        MAX_SOURCE_PIXELS / 1_000_000
+        max_pixels / 1_000_000
     )
 }
 
 fn decode_error(e: ImageError) -> String {
     match e {
-        ImageError::Limits(_) => too_large(),
+        ImageError::Limits(e) if e.kind() == LimitErrorKind::DimensionError => {
+            too_large(MAX_SOURCE_PIXELS)
+        }
         e => e.to_string(),
     }
 }
@@ -635,6 +656,25 @@ mod tests {
         file
     }
 
+    /// A PNG with 16 bits per colour whose header claims another size.
+    fn deep_png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut file = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb16(1, 1)
+            .write_to(&mut file, ImageFormat::Png)
+            .unwrap();
+        let mut file = file.into_inner();
+        file[16..20].copy_from_slice(&width.to_be_bytes());
+        file[20..24].copy_from_slice(&height.to_be_bytes());
+        // CRC-32 of the header chunk.
+        let crc = !file[12..29].iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                crc >> 1 ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
+        });
+        file[29..33].copy_from_slice(&crc.to_be_bytes());
+        file
+    }
+
     #[test]
     fn oversized_images_are_refused_before_decoding() {
         let dir = TestDir::new("limits");
@@ -646,6 +686,11 @@ mod tests {
         }
         std::fs::write(&path, jpeg_claiming(8, 8)).unwrap();
         assert!(load(&path).is_ok());
+        // The message names the lower limit for 16 bits per sample.
+        std::fs::write(&path, deep_png_claiming(7000, 7000)).unwrap();
+        let error = load(&path).unwrap_err();
+        assert!(error.contains("and 44 million pixels"), "{error}");
+        std::fs::write(&path, jpeg_claiming(8, 8)).unwrap();
         // A sparse file, so that nothing of this size is written.
         let file = File::options().write(true).open(&path).unwrap();
         file.set_len(MAX_JPEG_FILE + 1).unwrap();
