@@ -10,7 +10,7 @@ use rongta_escpos::decode::{decode, Kind};
 use rongta_escpos::sheets::Sheet;
 use rongta_settings::SettingValue;
 
-use super::testing::{demo_gui, sim};
+use super::testing::{demo_gui, sim, without_twin};
 use super::{RongtaGui, Tab};
 use crate::pages::testing::{dropped, TestDir, User, Widget};
 use crate::pages::PageAction;
@@ -142,6 +142,32 @@ impl Window {
         let log = self.gui.app.log.iter();
         log.map(|entry| format!("{}\n", entry.message)).collect()
     }
+}
+
+/// The settings of a printer are saved under a name made from its serial
+/// number. A second printer with the same one takes that name away.
+#[test]
+fn saved_settings_are_offered_when_a_printer_gets_another_name() {
+    let mut window = Window::new("window_renamed");
+    let both = window.gui.app.printers.clone();
+    let address = SettingValue::Text("192.0.2.50".into());
+    window.gui.printers_read("Refresh", without_twin(&both));
+    window.gui.select_printer(1);
+    window
+        .gui
+        .edit_setting("network_ip", address.clone())
+        .unwrap();
+    assert!(window.gui.save_settings());
+    window.open("Settings", "");
+    assert!(!window.shows("Use them"));
+
+    window.gui.printers_read("Refresh", both);
+    assert_ne!(window.gui.app.settings.get("network_ip"), Some(&address));
+    assert!(window.shows("other settings are shown for it"));
+    window.click("Use them");
+    assert_eq!(window.gui.app.settings.get("network_ip"), Some(&address));
+    assert!(window.gui.app.has_unsaved_changes());
+    std::fs::remove_dir_all(&window.gui.app.settings_dir).unwrap();
 }
 
 fn cuts(data: &[u8]) -> usize {
