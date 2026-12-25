@@ -149,6 +149,7 @@ fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<Strin
     }
     for pointer in pointers {
         let mut last = Vec::new();
+        let mut still = 0;
         for _ in 0..100 {
             let wheel = if last.is_empty() { 0.0 } else { STEP };
             let mut shown = draw(gui, &ctx, size, pointer, wheel);
@@ -175,7 +176,10 @@ fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<Strin
                 });
                 entry.1 |= seen || wide || is_text;
             }
-            if places == last {
+            // A picture that scrolls on its own takes a few turns in which no
+            // control moves.
+            still = if places == last { still + 1 } else { 0 };
+            if still == 6 {
                 break;
             }
             last = places;
