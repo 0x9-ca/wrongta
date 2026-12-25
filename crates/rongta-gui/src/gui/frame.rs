@@ -210,13 +210,9 @@ impl RongtaGui {
                     .accessible_name("Page");
             });
             self.page_choice(ui, true);
-            in_row(ui, 190.0, |ui, width| self.printer_choice(ui, width));
+            in_row(ui, 170.0, |ui, width| self.printer_choice(ui, width));
             self.refresh_button(ui);
-            ui.allocate_ui_with_layout(
-                egui::vec2(170.0, ui.spacing().interact_size.y),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| self.text_size_control(ui),
-            );
+            in_row(ui, 165.0, |ui, _| self.text_size_control(ui));
             self.demo_control(ui);
             if !self.jobs.is_idle() {
                 ui.spinner();
@@ -417,6 +413,10 @@ impl RongtaGui {
         let Some(error) = self.app.last_error.clone() else {
             return;
         };
+        if std::mem::take(&mut self.error_is_new) && height.is_none() {
+            // The button that failed can be a long way below this.
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Dismiss").clicked() {
                 self.app.last_error = None;

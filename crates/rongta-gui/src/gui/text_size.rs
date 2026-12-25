@@ -256,31 +256,53 @@ impl RongtaGui {
         }
     }
 
-    /// The top bar's "Text size: N% [-] [+]" (drawn right to left).
+    /// "Text size: N% [-] [+]", in a row of either direction.
     pub(super) fn text_size_control(&mut self, ui: &mut egui::Ui) {
         let windows = self.windows_text_size.unwrap_or(100);
         let current = self.text_size.unwrap_or(windows);
-        if ui
-            .add_enabled(current < TEXT_SIZE_MAX, egui::Button::new("+").small())
-            .accessible_name("Larger text")
-            .on_hover_text("Larger text (Ctrl+plus)")
-            .clicked()
-        {
-            self.text_size_key(TextSizeKey::Larger);
+        let label = |ui: &mut egui::Ui| {
+            ui.label(format!("Text size: {current}%"))
+                .on_hover_text(format!(
+                    "Remembered when the program restarts. Ctrl+0 returns to the Windows Text \
+                     size ({windows}%). A change of the Windows Text size applies on top of this \
+                     value."
+                ));
+        };
+        let mut buttons = [
+            (
+                "-",
+                "Smaller text",
+                "Ctrl+minus",
+                current > TEXT_SIZE_MIN,
+                TextSizeKey::Smaller,
+            ),
+            (
+                "+",
+                "Larger text",
+                "Ctrl+plus",
+                current < TEXT_SIZE_MAX,
+                TextSizeKey::Larger,
+            ),
+        ];
+        let from_the_right = ui.layout().prefer_right_to_left();
+        if from_the_right {
+            buttons.reverse();
+        } else {
+            label(ui);
         }
-        if ui
-            .add_enabled(current > TEXT_SIZE_MIN, egui::Button::new("-").small())
-            .accessible_name("Smaller text")
-            .on_hover_text("Smaller text (Ctrl+minus)")
-            .clicked()
-        {
-            self.text_size_key(TextSizeKey::Smaller);
+        for (sign, name, shortcut, enabled, key) in buttons {
+            if ui
+                .add_enabled(enabled, egui::Button::new(sign).small())
+                .accessible_name(name)
+                .on_hover_text(format!("{name} ({shortcut})"))
+                .clicked()
+            {
+                self.text_size_key(key);
+            }
         }
-        ui.label(format!("Text size: {current}%"))
-            .on_hover_text(format!(
-                "Remembered when the program restarts. Ctrl+0 returns to the Windows Text size \
-             ({windows}%). A change of the Windows Text size applies on top of this value."
-            ));
+        if from_the_right {
+            label(ui);
+        }
     }
 }
 

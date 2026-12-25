@@ -155,6 +155,7 @@ impl RongtaGui {
         }
         self.app.log.push(LogEntry::error(message.clone()));
         self.app.last_error = Some(message);
+        self.error_is_new = true;
     }
 
     pub(super) fn report_success(&mut self, message: impl Into<String>) {

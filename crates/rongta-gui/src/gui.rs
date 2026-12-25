@@ -250,6 +250,8 @@ pub struct RongtaGui {
     refresh_again: bool,
     /// The printer that unsaved changes belong to, while it is not connected.
     missing: Option<EditOwner>,
+    /// The last error has not been drawn yet.
+    error_is_new: bool,
     /// The last status query of the selected printer failed.
     status_failed: bool,
     /// The user agreed to close the window and lose the unsaved changes.
@@ -358,6 +360,7 @@ impl RongtaGui {
             start_port: None,
             refresh_again: false,
             missing: None,
+            error_is_new: false,
             status_failed: false,
             close_confirmed: false,
             elevated: None,

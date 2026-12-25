@@ -374,3 +374,29 @@ fn a_small_window_has_lists_in_place_of_the_tabs_and_the_printer_list() {
         assert_eq!(lists, usize::from(compact));
     }
 }
+
+/// In a small window the messages scroll with the page, so an error would
+/// stay out of sight of the button that caused it.
+#[test]
+fn a_new_error_is_scrolled_into_view() {
+    for size in [(300.0, 187.0), (450.0, 280.0), (900.0, 560.0)] {
+        let mut gui = full_gui("new_error");
+        gui.open(Place::Settings(Section::Paper, Part::All));
+        let ctx = egui::Context::default();
+        let turn = |gui: &mut RongtaGui, wheel: f32| {
+            let mut shown = Vec::new();
+            for wheel in [wheel, wheel, wheel, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                shown = draw(gui, &ctx, size.into(), (0.6, 0.75), wheel);
+            }
+            shown
+        };
+        // The same error again is new as well.
+        for _ in 0..2 {
+            turn(&mut gui, 300.0);
+            gui.report_error("Feed and cut failed: the printer is off.");
+            let shown = turn(&mut gui, 0.0);
+            let button = shown.iter().find(|c| c.name == "Dismiss").unwrap();
+            assert!(button.seen.height() > 10.0, "{size:?}: {:?}", button.rect);
+        }
+    }
+}

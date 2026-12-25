@@ -229,7 +229,7 @@ impl RongtaGui {
         };
         if compact {
             let name = pages.iter().find(|(_, index)| *index == now);
-            super::frame::in_row(ui, 150.0, |ui, width| {
+            super::frame::in_row(ui, 175.0, |ui, width| {
                 egui::ComboBox::from_id_salt("part_of_tab")
                     .selected_text(name.map_or("", |(name, _)| name))
                     .width(width)
