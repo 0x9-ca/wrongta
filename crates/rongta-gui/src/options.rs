@@ -28,7 +28,7 @@ Usage: wrongta-gui [--demo] [--port NAME]
   --demo        use simulated printers (no hardware needed); saving and the
                 Windows page still change the real system
   --port NAME   start with this printer selected. NAME is its port as
-                \"wrongta-tool list\" shows it, its Windows port such as
+                \"wrongta-tool ports\" shows it, its Windows port such as
                 USB001, or the name of its Windows printer
   --self-check  render every page and dialog headlessly once and exit
                 (exit status 0; a rendering failure panics, exit status 101)
@@ -180,5 +180,7 @@ mod tests {
             assert!(HELP.contains(option), "{option}");
         }
         assert!(HELP.lines().all(|line| line.len() < 80));
+        // `list` shows the Windows port and the queues, but not this name.
+        assert!(HELP.contains("its port as\n                \"wrongta-tool ports\" shows it"));
     }
 }
