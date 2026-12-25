@@ -5,7 +5,7 @@ use rongta_settings::{
     TextFormat,
 };
 
-use super::Profile;
+use super::{visible, Profile};
 use crate::cli::group_name;
 use crate::error::{Failure, Outcome};
 use crate::json::{object, Json};
@@ -35,13 +35,7 @@ fn shown(settings: &PrinterSettings, def: &SettingDef) -> String {
     if def.in_queue() {
         return IN_QUEUE.into();
     }
-    let text = settings.display(def.id);
-    let spaces = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
-    if text.is_empty() || spaces {
-        format!("{text:?}")
-    } else {
-        text
-    }
+    visible(&settings.display(def.id))
 }
 
 fn value_json(settings: &PrinterSettings, def: &SettingDef, with_secrets: bool) -> Json {

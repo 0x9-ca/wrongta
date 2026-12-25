@@ -304,10 +304,22 @@ fn report_saved(saved: &SavedProfile, default: bool) {
     });
 }
 
+/// A value in a line of text. Nobody would see that it is empty or has spaces
+/// at its ends.
+fn visible(value: &str) -> String {
+    let spaces = value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace);
+    if value.is_empty() || spaces {
+        format!("{value:?}")
+    } else {
+        value.into()
+    }
+}
+
 /// Print a list of differences, or say that there are none.
 fn print_changes(changes: &[SettingChange]) {
     for change in changes {
-        out!("  {:<28} {} -> {}", change.id, change.before, change.after);
+        let (before, after) = (visible(&change.before), visible(&change.after));
+        out!("  {:<28} {before} -> {after}", change.id);
     }
     if changes.is_empty() {
         note!("no differences");

@@ -107,7 +107,7 @@ fn without_a_printer_no_saved_value_is_lost() {
 #[test]
 fn several_values_are_saved_together_or_not_at_all() {
     let tool = Tool::new();
-    tool.ok(&demo(&[
+    let out = tool.ok(&demo(&[
         "set",
         "paper_width",
         "58",
@@ -116,7 +116,11 @@ fn several_values_are_saved_together_or_not_at_all() {
         "density",
         "4",
     ]));
+    // `get` is exact, and the others make the spaces visible.
     assert_eq!(tool.ok(&demo(&["get", "wifi_ssid"])), " my shop \n");
+    assert!(out.contains(": \" my shop \"\n"), "{out}");
+    let out = tool.ok(&demo(&["diff"]));
+    assert!(out.contains("(empty) -> \" my shop \"\n"), "{out}");
     let before = text(&tool.settings().join(DEMO_FILE));
     tool.fails(
         &demo(&["set", "paper_width", "80", "density", "99"]),

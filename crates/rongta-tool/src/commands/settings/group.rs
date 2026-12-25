@@ -6,7 +6,7 @@
 
 use rongta_settings::ConfigGroup;
 
-use super::Profile;
+use super::{visible, Profile};
 use crate::ask::consent_by_name;
 use crate::cli::{group_name, SendOptions};
 use crate::error::{Failure, Outcome};
@@ -44,7 +44,7 @@ pub(super) fn send(
 
     out!("{} values for {printer}:", group.label());
     for id in group.ids() {
-        out!("  {:<28} {}", id, app.settings.display(id));
+        out!("  {:<28} {}", id, visible(&app.settings.display(id)));
     }
     out!("bytes:");
     for frame in &frames {

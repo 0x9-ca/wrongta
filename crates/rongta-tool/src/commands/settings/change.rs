@@ -3,7 +3,7 @@
 use rongta_settings::{parse_value, Apply, QueueStore, SettingDef, SettingValue};
 
 use super::show::{find, group_of, purpose};
-use super::Profile;
+use super::{visible, Profile};
 use crate::cli::{group_name, SendOptions};
 use crate::error::{Failure, Outcome};
 use crate::json::{object, Json};
@@ -18,16 +18,16 @@ pub(super) struct Changes {
 
 impl Changes {
     pub(super) fn parse(words: &[String], apply: bool) -> Outcome<Self> {
-        if !words.len().is_multiple_of(2) {
+        let (words, rest) = words.as_chunks::<2>();
+        if let Some(id) = rest.first() {
             return Err(Failure::usage(format!(
-                "{} has no value: give pairs of a setting and its value. Quote a value with spaces",
-                words.last().map_or("", |id| id)
+                "{id} has no value: give pairs of a setting and its value. Quote a value with spaces"
             )));
         }
         let mut pairs: Vec<(&SettingDef, SettingValue)> = Vec::new();
-        for pair in words.chunks_exact(2) {
-            let def = find(&pair[0])?;
-            let value = parse_value(def.id, &pair[1])?;
+        for [id, value] in words {
+            let def = find(id)?;
+            let value = parse_value(def.id, value)?;
             if pairs.iter().any(|(known, _)| known.id == def.id) {
                 return Err(Failure::usage(format!("{} is given twice", def.id)));
             }
@@ -97,14 +97,13 @@ pub(super) fn set(profile: &mut Profile, changes: &Changes, options: &SendOption
     }
     let mut list = Vec::new();
     for (def, _) in &changes.pairs {
-        out!("{}", profile.device.app.setting_label(def.id));
+        let text = profile.device.app.settings.display(def.id);
+        out!("{}: {}", def.label, visible(&text));
         // Without this a user would expect the printer to follow.
         if def.apply != Apply::EscPos {
             note!("note: {}: {}", def.id, purpose(def));
         }
-        list.push(
-            object! { "id" => def.id, "text" => profile.device.app.settings.display(def.id) },
-        );
+        list.push(object! { "id" => def.id, "text" => text });
     }
     output::document(object! { "settings" => list });
 
