@@ -41,7 +41,7 @@ fn ace_grants_untrusted_write(ace_type: u8, ace_flags: u8, mask: u32, sid: Optio
 }
 
 #[cfg(windows)]
-pub(crate) use win::checked_tool;
+pub(crate) use win::{checked_tool, Installed};
 #[cfg(windows)]
 pub use win::launch_gui;
 

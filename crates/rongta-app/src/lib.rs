@@ -5,10 +5,9 @@
 //! [`Backend`] trait. The GUI is a thin view over the same object the CLI
 //! uses, and tests drive it with [`MockBackend`].
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
@@ -35,6 +34,12 @@ pub trait Connection {
     fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String>;
     fn device_path(&self) -> &str;
 
+    /// Read what follows an answer returned by [`Connection::query`]. Empty
+    /// when nothing arrives within `timeout`. The default never has more.
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
     /// Set the timeout used for writes. The default does nothing.
     fn set_timeout(&mut self, _timeout: Duration) {}
 
@@ -51,6 +56,13 @@ pub trait Connection {
     /// Connections that wait for stale input must limit the drain to this timeout.
     fn drain_input_with_timeout(&mut self, _timeout: Duration) -> Result<usize, String> {
         self.drain_input()
+    }
+
+    /// Check again that no print job uses the printer. Windows jobs do not
+    /// take the device lock, so one can start after the connection was
+    /// opened. The default does nothing.
+    fn check_idle(&mut self) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -90,8 +102,11 @@ pub trait Backend {
 /// Wrongta programs. Windows printing does not take this lock, so
 /// the backend blocks access during active jobs. While a job waits for
 /// the printer to recover, only real-time status requests can proceed.
-/// A job that starts after the check can still interleave with commands.
-/// The backend verifies the selected device's identity while the handle is open.
+/// The queue is checked before the device is opened, for a quick answer, and
+/// again as the last step, because verifying the identity in between can take
+/// seconds. A job that starts after the last check can still interleave with
+/// commands. The backend verifies the selected device's identity while the
+/// handle is open.
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
@@ -131,6 +146,9 @@ struct UsbConnection {
     // Field order matters: the handle is closed before the lock is released.
     conn: rongta_usb::Connection,
     _lock: DeviceLock,
+    /// The record of the device as it was when the handle was opened.
+    printer: UsbPrinter,
+    status_only: bool,
 }
 
 impl Connection for UsbConnection {
@@ -158,6 +176,15 @@ impl Connection for UsbConnection {
         self.conn.device_path()
     }
 
+    fn read_more(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; ANSWER_BUFFER_LEN];
+        match self.conn.read(&mut buf, timeout) {
+            Ok(n) => Ok(buf[..n.min(buf.len())].to_vec()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn set_timeout(&mut self, timeout: Duration) {
         self.conn.set_timeout(timeout);
     }
@@ -183,6 +210,10 @@ impl Connection for UsbConnection {
             }
         }
         Ok(total)
+    }
+
+    fn check_idle(&mut self) -> Result<(), String> {
+        spooler::check_idle(&self.printer, self.status_only)
     }
 }
 
@@ -222,25 +253,57 @@ impl UsbBackend {
         let lock = DeviceLock::for_printer(printer, timeout).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 format!(
-                    "{port} is busy because another Wrongta program is using it. Try again when it \
-                     has finished."
+                    "{port} is busy because another Wrongta program is using it, possibly in \
+                     another signed-in user's session. Try again when it has finished."
                 )
             } else {
                 format!("cannot lock {port}: {e}")
             }
         })?;
-        spooler::check_idle(printer, status_only)?;
-        let mut conn = rongta_usb::Connection::open_printer(printer)
-            .map_err(|e| format!("cannot open {port}: {e}"))?;
+        let (mut conn, printer) = open_in_order(
+            printer,
+            |printer| spooler::check_idle(printer, status_only),
+            || {
+                rongta_usb::Connection::open_printer(printer)
+                    .map_err(|e| format!("cannot open {port}: {e}"))
+            },
+            || {
+                rongta_usb::enumerate()
+                    .map_err(|e| format!("cannot verify the identity of {port}: {e}"))
+            },
+        )?;
         conn.set_timeout(timeout);
-        // Check after opening: the handle now pins the device, so a device
-        // that still answers with the expected identity at this path is the
-        // one the handle refers to.
-        let current = rongta_usb::enumerate()
-            .map_err(|e| format!("cannot verify the identity of {port}: {e}"))?;
-        check_identity(printer, &current)?;
-        Ok(Box::new(UsbConnection { conn, _lock: lock }))
+        Ok(Box::new(UsbConnection {
+            conn,
+            _lock: lock,
+            printer,
+            status_only,
+        }))
     }
+}
+
+/// The steps of [`UsbBackend::open_checked`] once the device lock is held.
+/// Returns the connection and the current record of the device.
+fn open_in_order<C>(
+    printer: &UsbPrinter,
+    check_idle: impl Fn(&UsbPrinter) -> Result<(), String>,
+    open: impl FnOnce() -> Result<C, String>,
+    enumerate: impl FnOnce() -> Result<Vec<UsbPrinter>, String>,
+) -> Result<(C, UsbPrinter), String> {
+    check_idle(printer)?;
+    let conn = open()?;
+    // Check after opening: the handle now pins the device, so a device
+    // that still answers with the expected identity at this path is the
+    // one the handle refers to.
+    let mut now = same_device(printer, &enumerate()?)?.clone();
+    // Windows can have given the printer another USB port, and with it
+    // another queue, since the last refresh. Reading the number can also
+    // fail for a moment, and then the cached one is the best there is.
+    if now.usb_port.is_none() {
+        now.usb_port.clone_from(&printer.usb_port);
+    }
+    check_idle(&now)?;
+    Ok((conn, now))
 }
 
 /// Check that the device enumerated at `expected.path` still has the
@@ -251,6 +314,14 @@ impl UsbBackend {
 /// same path. Writing to it would send settings meant for one printer to
 /// another.
 pub fn check_identity(expected: &UsbPrinter, current: &[UsbPrinter]) -> Result<(), String> {
+    same_device(expected, current).map(drop)
+}
+
+/// The record in `current` of the device that [`check_identity`] accepts.
+fn same_device<'a>(
+    expected: &UsbPrinter,
+    current: &'a [UsbPrinter],
+) -> Result<&'a UsbPrinter, String> {
     let key = rongta_usb::normalize_device_key(&expected.path);
     let found = current
         .iter()
@@ -267,15 +338,27 @@ pub fn check_identity(expected: &UsbPrinter, current: &[UsbPrinter]) -> Result<(
             found.port_name, expected.port_name
         ));
     }
-    Ok(())
+    Ok(found)
 }
 
 /// One line in the activity log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Two entries are equal when kind and message are; the time is not compared.
+#[derive(Debug, Clone)]
 pub struct LogEntry {
     pub kind: LogKind,
     pub message: String,
+    /// When the entry was made.
+    pub time: SystemTime,
 }
+
+impl PartialEq for LogEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
+}
+
+impl Eq for LogEntry {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogKind {
@@ -287,36 +370,82 @@ pub enum LogKind {
 }
 
 impl LogEntry {
-    pub fn info(message: impl Into<String>) -> Self {
+    fn new(kind: LogKind, message: String) -> Self {
         LogEntry {
-            kind: LogKind::Info,
-            message: message.into(),
+            kind,
+            message,
+            time: SystemTime::now(),
         }
+    }
+    pub fn info(message: impl Into<String>) -> Self {
+        Self::new(LogKind::Info, message.into())
     }
     pub fn success(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Success,
-            message: message.into(),
-        }
+        Self::new(LogKind::Success, message.into())
     }
     pub fn error(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Error,
-            message: message.into(),
-        }
+        Self::new(LogKind::Error, message.into())
     }
     pub fn sent(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Sent,
-            message: message.into(),
-        }
+        Self::new(LogKind::Sent, message.into())
     }
     pub fn received(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Received,
-            message: message.into(),
-        }
+        Self::new(LogKind::Received, message.into())
     }
+
+    /// The time of day as text, see [`time_text`].
+    pub fn time_text(&self) -> String {
+        time_text(self.time)
+    }
+}
+
+/// The time of day of `time` as `14:03:27`, in the user's time zone on
+/// Windows and as UTC (`14:03:27 UTC`) elsewhere.
+pub fn time_text(time: SystemTime) -> String {
+    #[cfg(windows)]
+    if let Some(text) = local_time_text(time) {
+        return text;
+    }
+    utc_time_text(time)
+}
+
+/// `time` in 100 ns units since 1601-01-01 UTC, the FILETIME of Windows.
+#[cfg(any(windows, test))]
+fn filetime_ticks(time: SystemTime) -> Option<u64> {
+    const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let secs = since.as_secs().checked_add(UNIX_EPOCH_SECS)?;
+    secs.checked_mul(10_000_000)?
+        .checked_add(u64::from(since.subsec_nanos() / 100))
+}
+
+#[cfg(windows)]
+fn local_time_text(time: SystemTime) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    let ticks = filetime_ticks(time)?;
+    let filetime = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: All pointers are to live structures of the declared types. A
+    // null time zone means the one Windows currently uses.
+    let ok = unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    ok.then(|| format!("{:02}:{:02}:{:02}", local.wHour, local.wMinute, local.wSecond))
+}
+
+fn utc_time_text(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (hours, minutes) = (secs / 3600 % 24, secs / 60 % 60);
+    format!("{hours:02}:{minutes:02}:{:02} UTC", secs % 60)
 }
 
 /// Formatting for a quick text/logo test page.
@@ -350,6 +479,26 @@ impl Default for TestPage {
 }
 
 impl TestPage {
+    /// Refuse text that would not print as written. [`TestPage::encode`]
+    /// sends the bytes of the text, and the printer reads everything but
+    /// ASCII in its own code page.
+    pub fn check(&self) -> Result<(), String> {
+        let text = [&self.title, &self.subtitle, &self.body];
+        let printable = |c: &char| matches!(c, ' '..='~' | '\t' | '\r' | '\n');
+        match text.iter().flat_map(|t| t.chars()).find(|c| !printable(c)) {
+            None => Ok(()),
+            Some(c) if c.is_control() => Err(format!(
+                "The test page cannot print the control character U+{:04X}. Remove it from the \
+                 text.",
+                u32::from(c)
+            )),
+            Some(c) => Err(format!(
+                "The test page can only print plain ASCII characters, so {c:?} would come out as \
+                 something else. Replace it in the text."
+            )),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut esc = EscPos::new();
         esc.init();
@@ -381,6 +530,8 @@ pub struct App {
     pub selected: Option<usize>,
     pub status: Option<StatusReport>,
     pub status_raw: Option<[Option<u8>; 4]>,
+    /// When [`App::status_raw`] was read.
+    pub status_at: Option<SystemTime>,
     pub settings: PrinterSettings,
     pub settings_dir: PathBuf,
     pub log: Vec<LogEntry>,
@@ -389,8 +540,31 @@ pub struct App {
     pub dirty: bool,
     pub test_page: TestPage,
     /// Problems found when the current settings were loaded (values of a
-    /// saved profile that were skipped). Front ends should show them.
+    /// saved profile that were skipped). Front ends should show them. See
+    /// [`App::profile_problem`] for what they mean for the next save.
     pub load_warnings: Vec<String>,
+    /// The profile file the settings were loaded from or last saved to.
+    loaded: Option<Profile>,
+    /// The settings replace the whole profile on purpose (an import or a
+    /// reset), so a save takes over nothing from the file.
+    replace_all: bool,
+    /// The port whose unsaved settings are kept while it is disconnected.
+    edited_port: Option<String>,
+}
+
+/// What a save did ([`App::save_profile`], [`App::save_default_profile`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProfile {
+    /// The file that now holds the settings.
+    pub path: PathBuf,
+    /// A copy of the earlier file (`<name>.bak-N`), kept because it held
+    /// something the settings do not carry: lines that could not be loaded,
+    /// or a file that was not the one loaded. Front ends should name it.
+    pub copy: Option<PathBuf>,
+    /// Settings that another program had changed in the file since it was
+    /// loaded and this program had not. The changed values were kept and are
+    /// now in [`App::settings`].
+    pub taken_over: Vec<&'static str>,
 }
 
 impl App {
@@ -401,6 +575,7 @@ impl App {
             selected: None,
             status: None,
             status_raw: None,
+            status_at: None,
             settings: PrinterSettings::default(),
             settings_dir: settings_dir.into(),
             log: vec![LogEntry::info("Ready")],
@@ -409,6 +584,9 @@ impl App {
             dirty: false,
             test_page: TestPage::default(),
             load_warnings: Vec::new(),
+            loaded: None,
+            replace_all: false,
+            edited_port: None,
         }
     }
 
@@ -451,37 +629,89 @@ impl App {
     /// The current selection is kept by port name, and its settings
     /// (including unsaved edits) are left untouched. When the selected
     /// printer is gone the selection is cleared instead of moving to another
-    /// printer. Without a previous selection a printer is selected
-    /// automatically only when it is the only one connected and there are
-    /// no unsaved edits; with several printers the caller must choose.
+    /// printer. If it had unsaved edits, it is selected again with those
+    /// edits as soon as a later refresh finds it. Otherwise, without a
+    /// previous selection, a printer is selected automatically only when it
+    /// is the only one connected and there are no unsaved edits; with
+    /// several printers the caller must choose.
+    ///
+    /// A printer can get another port name while it stays connected: its
+    /// serial number stops identifying it when a second printer with the
+    /// same one is connected. It stays selected and keeps unsaved edits.
+    ///
+    /// When the printers cannot be listed and none was selected, the default
+    /// profile is loaded before the error is returned, so a caller that goes
+    /// on without a printer works on the saved default settings.
     pub fn refresh(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
-        let previous = self.selected_printer().map(|p| p.port_name.clone());
-        self.printers = backend.printers()?;
+        let previous = self.selected_printer().cloned();
+        self.printers = match backend.printers() {
+            Ok(printers) => printers,
+            Err(e) => {
+                if previous.is_none() && !self.dirty {
+                    self.settings = self.default_settings_or_defaults();
+                }
+                return Err(e);
+            }
+        };
         let count = self.printers.len();
         self.log.push(LogEntry::info(format!(
             "Found {count} printer{}",
             if count == 1 { "" } else { "s" }
         )));
         match previous {
-            Some(name) => match self.printers.iter().position(|p| p.port_name == name) {
+            Some(old) => match self.position_of_device(&old) {
                 // Same printer: keep its settings and any unsaved edits.
-                Some(index) => self.selected = Some(index),
+                Some(index) => {
+                    self.selected = Some(index);
+                    let now = &self.printers[index];
+                    if now.usb_port != old.usb_port || !same_path(now, &old) {
+                        // It was reconnected since the status was read.
+                        self.clear_status();
+                    }
+                    let name = self.printers[index].port_name.clone();
+                    if name != old.port_name {
+                        self.log.push(LogEntry::info(format!(
+                            "{} is now identified as {name}",
+                            old.port_name
+                        )));
+                        if !self.dirty {
+                            self.load_selected();
+                        }
+                    }
+                }
                 None => {
+                    let name = old.port_name;
                     self.selected = None;
-                    self.status = None;
-                    self.status_raw = None;
+                    self.clear_status();
                     self.log
                         .push(LogEntry::info(format!("{name} is no longer connected")));
                     if self.dirty {
                         self.log
                             .push(LogEntry::info("Unsaved setting changes were kept"));
+                        self.edited_port = Some(name);
                     } else {
                         self.settings = self.default_settings_or_defaults();
                     }
                 }
             },
             None => {
-                if count == 1 && !self.dirty {
+                if !self.dirty {
+                    self.edited_port = None;
+                }
+                let returned = self
+                    .edited_port
+                    .as_deref()
+                    .and_then(|port| self.position_of(port));
+                if let Some(index) = returned {
+                    // Its edits are still in memory, so nothing is loaded.
+                    self.selected = Some(index);
+                    self.clear_status();
+                    self.edited_port = None;
+                    self.log.push(LogEntry::info(format!(
+                        "{} is connected again with its unsaved setting changes",
+                        self.printers[index].port_name
+                    )));
+                } else if count == 1 && !self.dirty {
                     self.select(0);
                 } else {
                     self.selected = None;
@@ -499,6 +729,27 @@ impl App {
         Ok(())
     }
 
+    fn position_of(&self, port: &str) -> Option<usize> {
+        self.printers.iter().position(|p| p.port_name == port)
+    }
+
+    /// The position of `old` in the current list: by port name, else the
+    /// printer at the same USB connection with the same serial number.
+    fn position_of_device(&self, old: &UsbPrinter) -> Option<usize> {
+        self.position_of(&old.port_name).or_else(|| {
+            let serial = old.serial_id()?;
+            self.printers
+                .iter()
+                .position(|p| same_path(p, old) && p.serial_id().as_ref() == Some(&serial))
+        })
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.status_raw = None;
+        self.status_at = None;
+    }
+
     /// Select a printer and load its stored settings.
     ///
     /// Selecting the printer that is already selected does nothing, so its
@@ -510,20 +761,66 @@ impl App {
             return;
         }
         self.selected = Some(index);
-        self.status = None;
-        self.status_raw = None;
-        let port = self.printers[index].port_name.clone();
+        self.clear_status();
+        self.load_selected();
+    }
+
+    /// Load the saved settings of the selected printer again and drop
+    /// unsaved edits.
+    pub fn reload_settings(&mut self) -> Result<(), String> {
+        self.require_printer()?;
+        self.load_selected();
+        Ok(())
+    }
+
+    /// Load the profile of the selected printer, else the default profile,
+    /// else the built-in defaults.
+    fn load_selected(&mut self) {
         let profile = self
-            .load_profile(&port)
-            .or_else(|| self.load_default_profile());
+            .selected_printer()
+            .and_then(|p| self.load_profile(&p.port_name));
         self.settings = match profile {
             Some(profile) => self.take_profile(profile),
-            None => {
-                self.load_warnings.clear();
-                PrinterSettings::default()
-            }
+            None => self.default_settings_or_defaults(),
         };
+        self.edited_port = None;
         self.dirty = false;
+        if let Some(other) = self.other_identity_profile() {
+            self.log.push(LogEntry::info(format!(
+                "No settings are saved for {}. {} holds settings saved under another name of this \
+                 printer, or of another printer with the same serial number. They were not loaded.",
+                self.selected_printer().map_or("", |p| &p.port_name),
+                other.path.display()
+            )));
+        }
+    }
+
+    /// A profile saved for the selected printer under its other name, when
+    /// it has none under the current one: a printer is named after its serial
+    /// number, but after its USB connection while another printer with the
+    /// same serial number is connected. It can belong to that other printer,
+    /// so it is not loaded unless the user says so
+    /// ([`App::use_profile`]).
+    pub fn other_identity_profile(&self) -> Option<Profile> {
+        let printer = self.selected_printer()?;
+        if self.load_profile(&printer.port_name).is_some() {
+            return None;
+        }
+        let names = [printer.serial_id(), Some(printer.instance_id())];
+        names
+            .into_iter()
+            .flatten()
+            .map(|id| id.port_name())
+            .filter(|name| *name != printer.port_name)
+            .filter_map(|name| read_profile(&self.settings_dir.join(settings_file_name(&name))))
+            .find(|p| matches!(p.state, ProfileState::Complete | ProfileState::Partial))
+    }
+
+    /// Use the settings of `profile`, read from another file, as unsaved
+    /// changes.
+    pub fn use_profile(&mut self, profile: Profile) {
+        self.settings = self.take_profile(profile);
+        self.dirty = true;
     }
 
     /// Use a loaded profile: record (and log) its warnings and return its
@@ -532,8 +829,34 @@ impl App {
         for warning in &profile.warnings {
             self.log.push(LogEntry::error(warning.clone()));
         }
-        self.load_warnings = profile.warnings;
-        profile.settings
+        for note in &profile.notes {
+            self.log.push(LogEntry::info(note.clone()));
+        }
+        self.load_warnings.clone_from(&profile.warnings);
+        self.replace_all = false;
+        let settings = profile.settings.clone();
+        self.loaded = Some(profile);
+        settings
+    }
+
+    /// The profile the current settings came from, when it was not loaded
+    /// whole ([`Profile::state`], [`Profile::problem`]). `None` after a
+    /// successful save, or once [`App::load_warnings`] was cleared.
+    ///
+    /// Nothing is lost when a front end saves all the same: the file is
+    /// copied first, and a save is refused while a file cannot be read. But
+    /// the settings then hold defaults in place of the values that were not
+    /// loaded, so a front end should say so first.
+    pub fn profile_problem(&self) -> Option<&Profile> {
+        self.loaded
+            .as_ref()
+            .filter(|p| p.state != ProfileState::Complete && !self.load_warnings.is_empty())
+    }
+
+    /// The file the current settings were loaded from or last saved to;
+    /// `None` for the built-in defaults.
+    pub fn settings_source(&self) -> Option<&Path> {
+        self.loaded.as_ref().map(|p| p.path.as_path())
     }
 
     /// Like [`App::select`], but refuses to discard unsaved edits.
@@ -575,62 +898,166 @@ impl App {
         read_profile(&self.default_profile_path())
     }
 
-    pub fn load_default_settings(&self) -> Option<PrinterSettings> {
-        self.load_default_profile().map(|p| p.settings)
-    }
-
     /// The default profile, or the built-in defaults; records its warnings.
     fn default_settings_or_defaults(&mut self) -> PrinterSettings {
         match self.load_default_profile() {
             Some(profile) => self.take_profile(profile),
             None => {
                 self.load_warnings.clear();
+                self.loaded = None;
+                self.replace_all = false;
                 PrinterSettings::default()
             }
         }
     }
 
-    /// Port registry values (edited on the property page) that should be
-    /// laid over this user's saved settings of `port`: those that changed
-    /// since this user last saved the port's settings (see
-    /// [`registry_overrides`]). Without a saved profile of its own, every
-    /// stored value is used.
-    pub fn registry_overrides(&self, port: &str, current: &RegistryValues) -> RegistryValues {
-        port_registry_overrides(&self.settings_dir, port, current)
-    }
-
-    /// Remember the port registry values as they are after this user saved
-    /// the settings of `port`, so later loads can tell the user's own
-    /// changes from changes made on the property page.
-    pub fn record_registry_snapshot(
-        &self,
-        port: &str,
-        current: &RegistryValues,
-    ) -> Result<(), String> {
-        save_registry_snapshot(&self.settings_dir, port, current)
-    }
-
+    /// [`App::save_default_profile`] without its report.
     pub fn save_default_settings(&mut self) -> Result<(), String> {
-        let path = self.default_profile_path();
-        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
+        self.save_default_profile().map(drop)
+    }
+
+    /// Store the current settings as the default profile, used for printers
+    /// without a profile of their own. Does not count as saving the settings
+    /// of a selected printer.
+    pub fn save_default_profile(&mut self) -> Result<SavedProfile, String> {
+        // The edits of a disconnected printer are still to be saved for it.
+        let own = self.selected_printer().is_none() && self.edited_port.is_none();
+        let saved = self.store(self.default_profile_path(), own)?;
         self.log.push(LogEntry::success(format!(
             "Saved default profile to {}",
-            path.display()
+            saved.path.display()
         )));
-        Ok(())
+        Ok(saved)
+    }
+
+    /// [`App::save_profile`] without its report.
+    pub fn save_settings(&mut self) -> Result<(), String> {
+        self.save_profile().map(drop)
     }
 
     /// Persist the current settings for the selected printer.
-    pub fn save_settings(&mut self) -> Result<(), String> {
+    ///
+    /// No earlier value is lost without a trace:
+    /// * the new file replaces the old one only after it was written whole;
+    /// * a file that was not loaded whole, or that is not the one that was
+    ///   loaded, is copied first ([`SavedProfile::copy`]);
+    /// * a setting that another program changed in the file since it was
+    ///   loaded keeps that value unless it was changed here as well
+    ///   ([`SavedProfile::taken_over`]), except after an import or a reset
+    ///   ([`App::replace_settings`], [`App::reset_settings`]), where the
+    ///   file is copied instead;
+    /// * a file that exists but cannot be read is not replaced (an error);
+    /// * settings that are defaults only because the default profile, or the
+    ///   file of an earlier version, could not be read are not saved under
+    ///   the printer's name (an error, except after an import or a reset).
+    pub fn save_profile(&mut self) -> Result<SavedProfile, String> {
         let port = self.require_printer()?.port_name.clone();
-        let path = self.settings_path(&port);
-        write_settings_file(&self.settings_dir, &path, self.settings.to_ini())?;
-        self.dirty = false;
+        let saved = self.store(self.settings_path(&port), true)?;
         self.log.push(LogEntry::success(format!(
             "Saved settings to {}",
-            path.display()
+            saved.path.display()
         )));
-        Ok(())
+        Ok(saved)
+    }
+
+    /// Write the settings to `path`. `own` says that this is the file the
+    /// settings belong to, not another printer's or the default profile.
+    fn store(&mut self, path: PathBuf, own: bool) -> Result<SavedProfile, String> {
+        let mut settings = self.settings.clone();
+        let mut taken_over = Vec::new();
+        let mut text = String::new();
+        if let Some(source) = self
+            .loaded
+            .as_ref()
+            .filter(|p| own && !self.replace_all && p.path != path)
+            .filter(|p| p.state == ProfileState::Unreadable)
+        {
+            // The new file would be used from then on, so nobody would see
+            // again that the values of the other one are missing in it.
+            return Err(format!(
+                "nothing was saved, because {} would then hold default values in place of those in \
+                 {}, which could not be read. Close the program that uses that file, or move it to \
+                 another folder, then load the settings again",
+                path.display(),
+                source.path.display()
+            ));
+        }
+        let loaded = self.loaded.as_ref().filter(|p| own && p.path == path);
+        let copy = user_files::update(&self.settings_dir, &path, |old| {
+            let keep_old = match old {
+                None => false,
+                Some(old) => match loaded {
+                    Some(loaded)
+                        if loaded.state != ProfileState::Unreadable && loaded.raw == old =>
+                    {
+                        loaded.state == ProfileState::Partial
+                    }
+                    _ => {
+                        let now = DecodedProfile::new(old);
+                        match loaded {
+                            Some(loaded)
+                                if !self.replace_all
+                                    && loaded.state == ProfileState::Complete
+                                    && now.state == ProfileState::Complete =>
+                            {
+                                taken_over =
+                                    take_over(&mut settings, &loaded.settings, &now.settings);
+                                false
+                            }
+                            _ => {
+                                now.state != ProfileState::Empty
+                                    && old != settings.to_ini().as_bytes()
+                            }
+                        }
+                    }
+                },
+            };
+            text = settings.to_ini();
+            Ok(user_files::Replacement {
+                text: text.clone(),
+                keep_old,
+            })
+        })?;
+        if let Some(copy) = &copy {
+            self.log.push(LogEntry::info(format!(
+                "Kept the earlier settings file as {} because it held values that were not loaded",
+                copy.display()
+            )));
+        }
+        if !taken_over.is_empty() {
+            self.log.push(LogEntry::info(format!(
+                "Another program had changed {} since the settings were loaded. Its values were kept",
+                taken_over.join(", ")
+            )));
+        }
+        if own {
+            self.settings = settings.clone();
+            self.loaded = Some(Profile {
+                settings,
+                path: path.clone(),
+                warnings: Vec::new(),
+                notes: Vec::new(),
+                state: ProfileState::Complete,
+                raw: text.into_bytes(),
+            });
+            self.load_warnings.clear();
+            self.replace_all = false;
+            self.edited_port = None;
+            self.dirty = false;
+        }
+        Ok(SavedProfile {
+            path,
+            copy,
+            taken_over,
+        })
+    }
+
+    /// Replace all settings, for example with an imported file. Not saved
+    /// yet.
+    pub fn replace_settings(&mut self, settings: PrinterSettings) {
+        self.settings = settings;
+        self.replace_all = true;
+        self.dirty = true;
     }
 
     pub fn set_setting(&mut self, id: &str, value: SettingValue) -> Result<(), String> {
@@ -639,9 +1066,23 @@ impl App {
         Ok(())
     }
 
+    /// Set every setting to its built-in default. Not saved yet.
     pub fn reset_settings(&mut self) {
-        self.settings.reset();
-        self.dirty = true;
+        self.replace_settings(PrinterSettings::default());
+    }
+
+    /// A message for users who come from Wrongta 0.3.0 or earlier and whose
+    /// saved settings are still in the old folder (see
+    /// [`old_profile_folder`]). `None` when there is nothing to say.
+    pub fn old_profiles_notice(&self) -> Option<String> {
+        let old = old_profile_folder(&self.settings_dir)?;
+        Some(format!(
+            "There are no saved settings in {new} yet, but {old} holds settings of Wrongta 0.3.0 or \
+             earlier, which are no longer read. To keep them, copy the .ini files from {old} to {new} \
+             and start Wrongta again.",
+            new = self.settings_dir.display(),
+            old = old.display()
+        ))
     }
 
     /// Settings grouped by section, ready for the GUI.
@@ -662,14 +1103,102 @@ impl App {
         backend.open_with_timeout(&printer, self.timeout)
     }
 
+    /// Send `data` to the selected printer in one write.
+    ///
+    /// Refused before the printer is opened: no data at all, and data that
+    /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
+    /// searched for further on, where it can be part of an image.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
-        // 1F 77 is Wi-Fi on other models and "76 mm paper mode" on the RP332.
-        rongta_escpos::rp332::check_frame(data).map_err(|e| e.to_string())?;
+        check_data(data)?;
         let mut conn = self.open(backend)?;
-        conn.write_all(data)
-            .map_err(|e| format!("write failed: {e}"))?;
+        // The timeout covers the whole write, and once the printer's buffer
+        // is full a tall image is accepted only as fast as it prints. Data
+        // below 16 KiB keeps exactly the configured timeout.
+        let extra = Duration::from_secs((data.len() / (16 * 1024)) as u64);
+        if !extra.is_zero() {
+            conn.set_timeout(self.timeout.saturating_add(extra));
+        }
+        conn.write_all(data).map_err(|e| {
+            if extra.is_zero() {
+                format!("write failed: {e}")
+            } else {
+                format!(
+                    "write failed: {}. The printer may still be waiting for image data. Switch it \
+                     off and on before anything else is printed.",
+                    e.trim_end_matches('.')
+                )
+            }
+        })?;
         self.log.push(LogEntry::sent(format_hex(data)));
         Ok(())
+    }
+
+    /// Send `data` (checked like in [`App::write`]) and return what the
+    /// printer answers, at most 4 KiB. The first part must arrive within
+    /// `wait`. Reading ends when nothing follows for 200 ms.
+    ///
+    /// Many commands have no answer, and a printer can take an unknown one
+    /// for text and print it.
+    pub fn query_raw(
+        &mut self,
+        backend: &mut dyn Backend,
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<Vec<u8>, String> {
+        const MOST: usize = 4096;
+        const PAUSE: Duration = Duration::from_millis(200);
+        check_data(data)?;
+        let mut conn = self.open(backend)?;
+        conn.drain_input()?;
+        let mut answer = conn
+            .query(data, wait)
+            .map_err(|e| format!("query failed: {e}"))?;
+        self.log.push(LogEntry::sent(format_hex(data)));
+        if answer.is_empty() {
+            return Err("The printer sent no answer.".into());
+        }
+        while answer.len() < MOST {
+            match conn.read_more(PAUSE) {
+                Ok(more) if more.is_empty() => break,
+                Ok(more) => answer.extend(more),
+                Err(e) => {
+                    // What has arrived is still worth showing.
+                    self.log.push(LogEntry::error(format!("reading stopped: {e}")));
+                    break;
+                }
+            }
+        }
+        answer.truncate(MOST);
+        self.log.push(LogEntry::received(hex_text(&answer)));
+        Ok(answer)
+    }
+
+    /// Open the cash drawer at `pin` 2 or 5 of the drawer connector. Pin 2
+    /// gets exactly the pulse of the driver's cash drawer setting. No
+    /// `ESC @`, so the printer's modes stay as they are.
+    ///
+    /// The command and pin 5 come from the ESC/POS specification. Neither
+    /// pin was tested on the RP332 with this function.
+    pub fn open_drawer(&mut self, backend: &mut dyn Backend, pin: u8) -> Result<(), String> {
+        if !matches!(pin, 2 | 5) {
+            return Err(format!("a cash drawer is connected to pin 2 or 5, not {pin}"));
+        }
+        // ESC p counts in units of 2 ms: 50 ms on, 510 ms off.
+        let mut esc = EscPos::new();
+        esc.kick_drawer(pin, 0x19, 0xFF);
+        self.write(backend, esc.as_bytes())
+    }
+
+    /// Beep with the bytes of the driver's buzzer setting `kind`. Not tested
+    /// on the RP332 with this function.
+    pub fn beep(&mut self, backend: &mut dyn Backend, kind: Beep) -> Result<(), String> {
+        let value = match kind {
+            Beep::Short => 1,
+            Beep::Long => 2,
+        };
+        let data = rongta_settings::escpos_command("buzzer", value, &self.settings)
+            .ok_or("the buzzer command is not available")?;
+        self.write(backend, &data)
     }
 
     /// Replace all stored logos on the selected printer.
@@ -719,6 +1248,10 @@ impl App {
                 "{NOT_READY} The printer is offline."
             )));
         }
+        // The answer can take seconds, in which a print job can start. Its
+        // data would end up in the images.
+        conn.check_idle()
+            .map_err(|cause| StoredLogoError::NotSent(format!("{NOT_READY} {cause}")))?;
 
         // Allow a longer write timeout because Rongta's RP80 command set says
         // the printer stays busy while storing images and may restart afterward.
@@ -759,11 +1292,13 @@ impl App {
         self.write(backend, &data)
     }
 
+    /// Send UTF-8 text unchanged, without a line feed.
     pub fn send_text(&mut self, backend: &mut dyn Backend, text: &str) -> Result<(), String> {
         self.write(backend, text.as_bytes())
     }
 
     pub fn print_test(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
+        self.test_page.check()?;
         let data = self.test_page.encode();
         self.write(backend, &data)
     }
@@ -817,8 +1352,16 @@ impl App {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            conn.write_all(f)
-                .map_err(|e| format!("write failed: {e}"))?;
+            conn.write_all(f).map_err(|e| match i {
+                0 => format!("write failed: {e}"),
+                _ => format!(
+                    "Frame {} of {} failed after {i} were sent: {}. The group is only partly \
+                     applied. Apply it again.",
+                    i + 1,
+                    frames.len(),
+                    e.trim_end_matches('.')
+                ),
+            })?;
             self.log.push(LogEntry::sent(format_hex(f)));
         }
         Ok(())
@@ -843,8 +1386,9 @@ impl App {
         self.write(backend, esc.as_bytes())
     }
 
-    /// Ask for the cutter count and mileage (`1F 1B 1F 19 00 02`). The
-    /// reply layout was not traced, so the raw answer is logged as hex.
+    /// Ask for the cutter count and mileage (`1F 1B 1F 19 00 02`). Returns
+    /// the raw answer and logs it as hex, with its values when
+    /// [`parse_cutter_counter`] finds any.
     pub fn query_cutter_counter(&mut self, backend: &mut dyn Backend) -> Result<Vec<u8>, String> {
         let frame = rongta_escpos::rp332::cutter_counter_query();
         let mut conn = self.open(backend)?;
@@ -853,7 +1397,16 @@ impl App {
             .query(&frame, self.timeout)
             .map_err(|e| format!("query failed: {e}"))?;
         self.log.push(LogEntry::sent(format_hex(&frame)));
-        self.log.push(LogEntry::received(format_hex(&reply)));
+        if reply.is_empty() {
+            return Err("The printer sent no cutter count.".into());
+        }
+        self.log.push(LogEntry::received(hex_text(&reply)));
+        if let Some((cuts, metres)) = parse_cutter_counter(&reply) {
+            self.log.push(LogEntry::info(format!(
+                "Cutter count: {cuts} cuts, {metres:.2} m of paper. The meaning of the answer is \
+                 not confirmed on the RP332, so compare it with the self-test page."
+            )));
+        }
         Ok(reply)
     }
 
@@ -861,9 +1414,12 @@ impl App {
     ///
     /// Each request is sent after discarding pending input, and its answer
     /// must be exactly one byte with the fixed bit pattern of a `DLE EOT`
-    /// answer; anything else is retried once. The raw bytes that were
-    /// received are kept in [`App::status_raw`]. The decoded report is
-    /// stored and returned only when all four registers answered.
+    /// answer; anything else is retried once, and the next register is read
+    /// all the same. A timeout or another I/O error ends the query: all four
+    /// answers look alike, so a late one would be taken for the answer of
+    /// the next register. The raw bytes that were received are kept in
+    /// [`App::status_raw`]. The decoded report is stored and returned only
+    /// when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
         let mut conn = backend.open_for_status(self.require_printer()?, self.timeout)?;
         let mut report = StatusReport::default();
@@ -882,14 +1438,18 @@ impl App {
                         _ => report.paper = PaperStatus::parse(byte).unwrap_or_default(),
                     }
                 }
-                Err(e) => {
-                    let msg = format!("status request {request} failed: {e}");
+                Err(failure) => {
+                    let msg = format!("status request {request} failed: {failure}");
                     self.log.push(LogEntry::error(msg.clone()));
                     failures.push(msg);
+                    if matches!(failure, StatusFailure::Io(_)) {
+                        break;
+                    }
                 }
             }
         }
         self.status_raw = Some(raw);
+        self.status_at = Some(SystemTime::now());
         if !failures.is_empty() {
             self.status = None;
             let msg = failures.join("; ");
@@ -929,19 +1489,57 @@ impl App {
     }
 }
 
+/// The two beeps of the driver's buzzer setting, see [`App::beep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beep {
+    Short,
+    Long,
+}
+
+/// Refuse data that [`App::write`] must not send.
+fn check_data(data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Err("There is nothing to send.".into());
+    }
+    let mut command = data;
+    while let Some(rest) = command.strip_prefix(b"\x1B@") {
+        command = rest;
+    }
+    // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
+    rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())
+}
+
+/// Sent bytes as hex for the log, with the prefix `TX`.
 pub fn format_hex(data: &[u8]) -> String {
-    let mut out = String::from("TX ");
-    for (i, b) in data.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(&format!("{b:02X}"));
-        if out.len() > 160 {
-            out.push_str(" ...");
-            break;
-        }
+    format!("TX {}", hex_text(data))
+}
+
+/// Bytes as hex for the log, `1B 40 0A`. Longer data ends with ` ...` after
+/// the first 53 bytes.
+pub fn hex_text(data: &[u8]) -> String {
+    const MOST: usize = 53;
+    let mut out = data
+        .iter()
+        .take(MOST)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if data.len() > MOST {
+        out.push_str(" ...");
     }
     out
+}
+
+/// The number of cuts and the paper mileage in metres in an answer to the
+/// cutter counter query. `None` when the answer has no such values.
+///
+/// The layout (cuts in bytes 6 to 9, metres as a 32-bit float in bytes 10 to
+/// 13, both big-endian) was read from the code of Rongta's PrinterTool
+/// V2.59.0. It has not been compared with a real answer.
+pub fn parse_cutter_counter(reply: &[u8]) -> Option<(u32, f32)> {
+    let cuts = u32::from_be_bytes(*reply.get(6..)?.first_chunk()?);
+    let metres = f32::from_be_bytes(*reply.get(10..)?.first_chunk()?);
+    (metres.is_finite() && metres >= 0.0).then_some((cuts, metres))
 }
 
 /// How often one status register is requested before giving up on an
@@ -1044,26 +1642,44 @@ fn wait_for_logo_status(
     })
 }
 
+/// Why a status register was not read.
+enum StatusFailure {
+    /// Nothing arrived, so an answer can still come.
+    Io(String),
+    /// Something else than a status answer arrived.
+    Invalid(String),
+}
+
+impl std::fmt::Display for StatusFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(message) | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Send `DLE EOT request` and return the validated answer byte.
 fn query_status_register(
     conn: &mut dyn Connection,
     request: u8,
     timeout: Duration,
-) -> Result<u8, String> {
+) -> Result<u8, StatusFailure> {
     let mut esc = EscPos::new();
     esc.status_request(request);
     let mut last = String::new();
     for _ in 0..STATUS_ATTEMPTS {
         // A late answer to an earlier, timed-out request or an automatic
         // status packet would otherwise be read as this request's answer.
-        conn.drain_input()?;
-        let answer = conn.query(esc.as_bytes(), timeout)?;
+        conn.drain_input().map_err(StatusFailure::Io)?;
+        let answer = conn
+            .query(esc.as_bytes(), timeout)
+            .map_err(StatusFailure::Io)?;
         match validate_status_answer(&answer) {
             Ok(byte) => return Ok(byte),
             Err(e) => last = e,
         }
     }
-    Err(last)
+    Err(StatusFailure::Invalid(last))
 }
 
 /// A `DLE EOT` answer is exactly one byte with the fixed status bits.
@@ -1091,30 +1707,37 @@ fn hex_list(data: &[u8]) -> String {
 /// Parse whitespace/comma separated hex bytes, e.g. `"1b 40,0a"` or
 /// `"1B400A"`.
 ///
-/// Only ASCII hex digits are accepted (no signs, no `0x` prefixes); every
-/// byte is two digits.
+/// Only ASCII hex digits are accepted (no signs, no `0x` prefixes). Every
+/// byte is two digits, and a separator cannot stand inside a byte: `"1B 4 1"`
+/// is an error and not `1B 41`, which would be another command.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    let mut digits = Vec::with_capacity(s.len());
+    let separator = |c: char| c.is_whitespace() || c == ',';
     for (pos, c) in s.chars().enumerate() {
-        if c.is_whitespace() || c == ',' {
-            continue;
+        // Accepts only ASCII 0-9, a-f and A-F.
+        if !separator(c) && !c.is_ascii_hexdigit() {
+            return Err(format!("invalid hex digit {c:?} at position {}", pos + 1));
         }
-        // `to_digit(16)` accepts only ASCII 0-9, a-f and A-F.
-        let digit = c
-            .to_digit(16)
-            .ok_or_else(|| format!("invalid hex digit {c:?} at position {}", pos + 1))?;
-        // A hex digit is < 16, so it fits in a u8.
-        digits.push(digit as u8);
     }
-    if digits.len() % 2 != 0 {
-        return Err("hex input must have an even number of digits".into());
+    // A hex digit is < 16, so it fits in a u8.
+    let value = |digit: u8| char::from(digit).to_digit(16).unwrap_or(0) as u8;
+    let mut bytes = Vec::with_capacity(s.len() / 2);
+    let mut position = 1;
+    for group in s.split(separator) {
+        let (pairs, rest) = group.as_bytes().as_chunks::<2>();
+        if let [last] = rest {
+            let shown: String = group.chars().take(12).collect();
+            let more = if shown.len() < group.len() { "..." } else { "" };
+            return Err(format!(
+                "\"{shown}{more}\" at position {position} has an odd number of digits; write every \
+                 byte with two digits, such as 0{}",
+                char::from(*last)
+            ));
+        }
+        bytes.extend(pairs.iter().map(|[hi, lo]| (value(*hi) << 4) | value(*lo)));
+        // The group and the separator after it, both counted in characters.
+        position += group.len() + 1;
     }
-    Ok(digits
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[hi, lo]| (hi << 4) | lo)
-        .collect())
+    Ok(bytes)
 }
 
 /// Longest readable part of a settings file name.
@@ -1188,6 +1811,26 @@ fn legacy_settings_file_name(port: &str) -> Option<String> {
     unambiguous.then(|| format!("{}.ini", legacy_safe_name(port)))
 }
 
+/// How much of a saved profile file was loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileState {
+    /// Every setting in the file was loaded.
+    Complete,
+    /// The file holds no setting at all, as after a power failure during a
+    /// save of version 0.4.0 or earlier.
+    Empty,
+    /// Some lines could not be used. Those settings have their default.
+    Partial,
+    /// The file exists but nothing could be read. Every setting has its
+    /// default, and a save is refused while this lasts.
+    Unreadable,
+}
+
+/// Whether two records describe the same USB connection.
+fn same_path(a: &UsbPrinter, b: &UsbPrinter) -> bool {
+    rongta_usb::normalize_device_key(&a.path) == rongta_usb::normalize_device_key(&b.path)
+}
+
 /// A saved settings profile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -1196,37 +1839,278 @@ pub struct Profile {
     pub path: PathBuf,
     /// Lines of the file that could not be used (they keep their default).
     pub warnings: Vec<String>,
+    /// Lines that were skipped on purpose because the Windows queue keeps
+    /// those settings now. Nothing is wrong with the file.
+    pub notes: Vec<String>,
+    pub state: ProfileState,
+    /// The content the settings were decoded from.
+    raw: Vec<u8>,
+}
+
+impl Profile {
+    /// What happened to the file and what a save does, for the user. `None`
+    /// when it was loaded whole.
+    pub fn problem(&self) -> Option<String> {
+        let path = self.path.display();
+        match self.state {
+            ProfileState::Complete => None,
+            ProfileState::Empty => Some(format!(
+                "The settings file {path} is empty, so the default settings are used."
+            )),
+            ProfileState::Partial => Some(format!(
+                "{} line(s) of {path} could not be loaded, so those settings show their \
+                 defaults. Saving replaces the file and keeps a copy of it.",
+                self.warnings.len()
+            )),
+            ProfileState::Unreadable => Some(format!(
+                "The settings file {path} could not be read, so all settings show their \
+                 defaults. It is not replaced while it cannot be read. Close the program that \
+                 uses it, or move it to another folder, then load the settings again."
+            )),
+        }
+    }
+}
+
+/// The settings in the bytes of a profile file.
+struct DecodedProfile {
+    settings: PrinterSettings,
+    problems: Vec<String>,
+    notes: Vec<String>,
+    state: ProfileState,
+}
+
+impl DecodedProfile {
+    fn new(raw: &[u8]) -> Self {
+        // A power failure can leave a file of NUL bytes.
+        let blank = raw.iter().all(|b| *b == 0 || b.is_ascii_whitespace());
+        let (mut text, mut problems) = if blank {
+            Default::default()
+        } else {
+            profile_text(raw)
+        };
+        let cut_off = cut_off_line(&text);
+        if let Some(line) = cut_off {
+            if !text.ends_with('\n') {
+                // The end of this value is missing too.
+                text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+            }
+            problems.push(format!(
+                "line {line}: the file ends here, probably because a save was interrupted, and the \
+                 settings after it are missing"
+            ));
+        }
+        let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
+        // The lenient decoder lists the keys it skips on purpose before the
+        // problems. The strict decoder accepts those keys and stops at the
+        // first problem.
+        let first_problem = match PrinterSettings::from_ini_with_notes(&text) {
+            Ok(_) => messages.len(),
+            Err(e) => messages.iter().position(|m| *m == e).unwrap_or(0),
+        };
+        let unusable = messages.split_off(first_problem).into_iter();
+        problems.extend(unusable.map(|p| {
+            if p.starts_with("line ") {
+                format!("{p}; that value was not loaded")
+            } else {
+                p
+            }
+        }));
+        let has_setting = text
+            .lines()
+            .any(|line| ini_key(line).is_some());
+        let state = if !problems.is_empty() {
+            ProfileState::Partial
+        } else if has_setting {
+            ProfileState::Complete
+        } else {
+            ProfileState::Empty
+        };
+        DecodedProfile {
+            settings,
+            problems,
+            notes: messages,
+            state,
+        }
+    }
+}
+
+fn is_ini_comment(line: &str) -> bool {
+    line.trim_start().starts_with([';', '#'])
+}
+
+/// The key of a `key=value` line.
+fn ini_key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once('=')?;
+    (!is_ini_comment(line)).then(|| key.trim())
+}
+
+/// The last line of a file that a save left unfinished. Until version 0.4.0
+/// a save wrote into the file itself, so a full disk or a crash could cut it
+/// off, and the missing settings would silently have their defaults. A save
+/// writes every setting and ends with an empty line. A file that somebody
+/// shortened on purpose usually has that line, or no format comment.
+fn cut_off_line(text: &str) -> Option<usize> {
+    let written_by_save = text.starts_with(rongta_settings::ini::FORMAT_MARKER);
+    let finished = ["\n\n", "\n\r\n"].iter().any(|end| text.ends_with(end));
+    if !written_by_save || finished {
+        return None;
+    }
+    let keys: Vec<&str> = text.lines().filter_map(ini_key).collect();
+    let missing = |d: &rongta_settings::SettingDef| {
+        !d.in_queue() && !keys.iter().any(|key| key.eq_ignore_ascii_case(d.id))
+    };
+    // Without any key the file is reported as empty.
+    (!keys.is_empty() && rongta_settings::SETTING_DEFS.iter().any(missing))
+        .then(|| text.lines().count())
+}
+
+/// The text of a profile file: UTF-8, or UTF-16 with a byte order mark as
+/// Windows PowerShell and Notepad's "Unicode" write it. Lines that hold
+/// other bytes, such as an accented letter in a file saved as ANSI, are left
+/// out and reported, so only those values are not loaded.
+fn profile_text(raw: &[u8]) -> (String, Vec<String>) {
+    fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+        let (units, rest) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = units.iter().map(|u| unit(*u)).collect();
+        let mut text = String::from_utf16_lossy(&units);
+        if !rest.is_empty() {
+            // Half a character: the file was cut off.
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        let valid = rest.is_empty() && String::from_utf16(&units).is_ok();
+        (text, valid)
+    }
+    let (text, valid) = match raw {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => {
+            let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+            match std::str::from_utf8(raw) {
+                Ok(text) => (text.to_string(), true),
+                Err(_) => (String::from_utf8_lossy(raw).into_owned(), false),
+            }
+        }
+    };
+    if valid {
+        return (text, Vec::new());
+    }
+    let mut problems = Vec::new();
+    let mut lines = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if !line.contains(char::REPLACEMENT_CHARACTER) {
+            lines.push(line);
+            continue;
+        }
+        // An empty line keeps the line numbers of later messages right.
+        lines.push("");
+        if !is_ini_comment(line) {
+            let what = ini_key(line).and_then(def).map_or("the line", |def| def.id);
+            problems.push(format!(
+                "line {}: {what} holds a character that is not saved as UTF-8; that value was not \
+                 loaded",
+                index + 1
+            ));
+        }
+    }
+    (lines.join("\n"), problems)
+}
+
+/// Give `settings` the values of `theirs` that differ from `base` where
+/// `settings` still has the value of `base`. Returns the settings changed.
+fn take_over(
+    settings: &mut PrinterSettings,
+    base: &PrinterSettings,
+    theirs: &PrinterSettings,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    for def in rongta_settings::SETTING_DEFS {
+        let Some(value) = theirs.get(def.id) else {
+            continue;
+        };
+        if settings.get(def.id) == base.get(def.id)
+            && settings.get(def.id) != Some(value)
+            && settings.set(def.id, value.clone()).is_ok()
+        {
+            changed.push(def.id);
+        }
+    }
+    changed
 }
 
 /// Read a profile file. `None` when it does not exist; a file that cannot
 /// be read gives the defaults and a warning, and values that no longer
 /// validate are skipped with a warning each (see
-/// [`PrinterSettings::from_ini_lenient`]), so an old profile is never
-/// silently replaced by the defaults.
+/// [`PrinterSettings::from_ini_lenient`]). [`Profile::state`] says which, so
+/// an old profile is never silently replaced by the defaults.
 pub fn read_profile(path: &Path) -> Option<Profile> {
-    let (settings, warnings) = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let (settings, problems) = PrinterSettings::from_ini_lenient(&text);
-            let warnings = problems
-                .into_iter()
-                .map(|p| format!("{}: {p}; that value was not loaded", path.display()))
-                .collect();
-            (settings, warnings)
-        }
+    let raw = match user_files::read(path) {
+        Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => (
-            PrinterSettings::default(),
-            vec![format!(
-                "cannot read {}: {e}; using the default settings",
-                path.display()
-            )],
-        ),
+        Err(e) => {
+            return Some(Profile {
+                settings: PrinterSettings::default(),
+                path: path.to_path_buf(),
+                warnings: vec![format!(
+                    "cannot read {}: {e}; using the default settings",
+                    path.display()
+                )],
+                notes: Vec::new(),
+                state: ProfileState::Unreadable,
+                raw: Vec::new(),
+            })
+        }
     };
+    let decoded = DecodedProfile::new(&raw);
+    let warnings = if decoded.state == ProfileState::Empty {
+        vec![format!(
+            "{} holds no settings; using the default settings",
+            path.display()
+        )]
+    } else {
+        decoded
+            .problems
+            .into_iter()
+            .map(|p| format!("{}: {p}", path.display()))
+            .collect()
+    };
+    let notes = decoded
+        .notes
+        .into_iter()
+        .map(|n| format!("{}: {n}", path.display()))
+        .collect();
     Some(Profile {
-        settings,
+        settings: decoded.settings,
         path: path.to_path_buf(),
         warnings,
+        notes,
+        state: decoded.state,
+        raw,
     })
+}
+
+/// The folder in which Wrongta 0.3.0 and earlier kept their profiles
+/// (`%APPDATA%\Rongta`), when it still holds some and `settings_dir`, the
+/// current folder next to it, holds none. The old folder is never read for
+/// settings: Rongta's own programs may use it too.
+pub fn old_profile_folder(settings_dir: &Path) -> Option<PathBuf> {
+    fn has_profile(dir: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name == "default.ini"
+                    || (name.starts_with(&FILE_PORT_PREFIX.to_ascii_lowercase())
+                        && name.ends_with(".ini"))
+            })
+        })
+    }
+    let name = settings_dir.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("wrongta") {
+        return None;
+    }
+    // "Wrongta" becomes "Rongta" and "wrongta" becomes "rongta".
+    let old = if name.starts_with('W') { "Rongta" } else { "rongta" };
+    let old = settings_dir.with_file_name(old);
+    (!has_profile(settings_dir) && has_profile(&old)).then_some(old)
 }
 
 /// Load the saved profile of `port` from `settings_dir`.
@@ -1269,31 +2153,54 @@ pub fn load_port_settings(settings_dir: &Path, port: &str) -> Option<PrinterSett
     load_port_profile(settings_dir, port, None).map(|p| p.settings)
 }
 
-/// The settings shown for `port` by a page outside the app (the printer
-/// property page): its saved profile, else the default profile, else the
-/// built-in defaults, with the warnings of the file that was read.
-pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSettings, Vec<String>) {
-    match load_port_profile(settings_dir, port, None)
+/// The profile shown for `port` by a page outside the app (the printer
+/// property page): its saved profile, else the default profile, else `None`
+/// for the built-in defaults. Pass the connected `printer` when it is known,
+/// or a profile saved under its v0.2.0 name is not found.
+pub fn port_profile_or_default(
+    settings_dir: &Path,
+    port: &str,
+    printer: Option<&UsbPrinter>,
+) -> Option<Profile> {
+    load_port_profile(settings_dir, port, printer)
         .or_else(|| read_profile(&settings_dir.join("default.ini")))
-    {
+}
+
+/// The settings of [`port_profile_or_default`] without a known printer,
+/// with the warnings of the file that was read.
+pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSettings, Vec<String>) {
+    match port_profile_or_default(settings_dir, port, None) {
         Some(profile) => (profile.settings, profile.warnings),
         None => (PrinterSettings::default(), Vec::new()),
     }
 }
 
+/// [`save_port_setting_for`] without a known printer.
+pub fn save_port_setting(
+    settings_dir: &Path,
+    port: &str,
+    id: &str,
+    text: &str,
+) -> Result<PathBuf, String> {
+    save_port_setting_for(settings_dir, port, None, id, text)
+}
+
 /// Store one setting of `port` in this user's profile, the same file the
 /// app saves (`settings_file_name(port)` in `settings_dir`). The rest of
-/// the profile is kept: it starts from [`port_settings_or_defaults`].
+/// the profile is kept: it starts from [`port_profile_or_default`]. Pass the
+/// connected `printer` when it is known: without it the values of a profile
+/// saved under its v0.2.0 name are not found, and the new file then hides
+/// that profile from the app.
 ///
 /// Refused, with nothing written: an invalid port name or value, a secret
 /// setting (never stored from outside the app), a setting kept in the
 /// Windows queue or an action, and a profile that could not be read whole
-/// (rewriting it would drop the values that were not loaded). Ordinary saves
-/// rename a temporary file over the old one. Reduced rights require a direct write.
+/// (rewriting it would drop the values that were not loaded).
 /// Returns the path written.
-pub fn save_port_setting(
+pub fn save_port_setting_for(
     settings_dir: &Path,
     port: &str,
+    printer: Option<&UsbPrinter>,
     id: &str,
     text: &str,
 ) -> Result<PathBuf, String> {
@@ -1320,105 +2227,48 @@ pub fn save_port_setting(
         ));
     }
     let value = rongta_settings::parse_value(id, text)?;
-    let (mut settings, warnings) = port_settings_or_defaults(settings_dir, port);
-    if let Some(first) = warnings.first() {
-        return Err(format!(
-            "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
-        ));
+    let profile = port_profile_or_default(settings_dir, port, printer);
+    if let Some(first) = profile.as_ref().and_then(|p| p.warnings.first()) {
+        return Err(not_read_whole(first));
     }
-    settings.set(id, value)?;
+    let loaded = profile.map(|p| p.settings).unwrap_or_default();
     let path = settings_dir.join(settings_file_name(port));
-    let tmp = settings_dir.join(format!(
-        "{}.tmp-{}",
-        settings_file_name(port),
-        std::process::id()
-    ));
-    user_files::write(
-        settings_dir,
-        &path,
-        &settings.to_ini(),
-        user_files::WriteMode::Replace {
-            temporary: &tmp,
-            remove_on_failure: true,
-        },
-    )?;
+    user_files::update(settings_dir, &path, |old| {
+        change_one_setting(old, loaded, id, value)
+    })?;
     Ok(path)
 }
 
-/// Port registry values: setting id -> canonical text.
-pub type RegistryValues = BTreeMap<String, String>;
-
-/// File (next to the port's settings file) that holds the port registry
-/// values as they were when this user last saved the port's settings.
-pub fn registry_snapshot_path(settings_dir: &Path, port: &str) -> PathBuf {
-    settings_dir.join(format!("{}.lastsync", settings_file_name(port)))
+fn not_read_whole(first: &str) -> String {
+    format!(
+        "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
+    )
 }
 
-/// Read the registry snapshot of `port` (`None` when there is none or it
-/// cannot be read).
-pub fn load_registry_snapshot(settings_dir: &Path, port: &str) -> Option<RegistryValues> {
-    let text = std::fs::read_to_string(registry_snapshot_path(settings_dir, port)).ok()?;
-    let mut values = RegistryValues::new();
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let (id, value) = line.split_once('=')?;
-        values.insert(id.to_string(), value.to_string());
-    }
-    Some(values)
-}
-
-/// Store the registry snapshot of `port`. Values with line breaks cannot
-/// be stored (canonical registry values never have any) and are left out.
-pub fn save_registry_snapshot(
-    settings_dir: &Path,
-    port: &str,
-    values: &RegistryValues,
-) -> Result<(), String> {
-    let text: String = values
-        .iter()
-        .filter(|(id, value)| !id.contains(['=', '\n', '\r']) && !value.contains(['\n', '\r']))
-        .map(|(id, value)| format!("{id}={value}\n"))
-        .collect();
-    let path = registry_snapshot_path(settings_dir, port);
-    write_settings_file(settings_dir, &path, text)
-}
-
-fn write_settings_file(dir: &Path, path: &Path, text: String) -> Result<(), String> {
-    user_files::write(dir, path, &text, user_files::WriteMode::Direct).map_err(String::from)
-}
-
-/// [`registry_overrides`] for `port` with the snapshot saved in
-/// `settings_dir`. The snapshot only counts while the port has a profile
-/// file of its own (it describes what that file was saved against).
-pub fn port_registry_overrides(
-    settings_dir: &Path,
-    port: &str,
-    current: &RegistryValues,
-) -> RegistryValues {
-    let own_profile = settings_dir.join(settings_file_name(port)).is_file();
-    let snapshot = own_profile
-        .then(|| load_registry_snapshot(settings_dir, port))
-        .flatten();
-    registry_overrides(current, snapshot.as_ref())
-}
-
-/// Port registry values to lay over a user's saved settings.
-///
-/// The registry is edited by administrators on the printer's property page;
-/// a user without administrator rights can change their own settings but
-/// not the registry. So a registry value wins only when it changed since
-/// the user last saved (it differs from `snapshot`), or when there is no
-/// snapshot (the user never saved this port, or did so with an earlier
-/// version). A value the user changed and could not write to the registry
-/// therefore stays the user's value instead of reverting on the next load.
-pub fn registry_overrides(
-    current: &RegistryValues,
-    snapshot: Option<&RegistryValues>,
-) -> RegistryValues {
-    current
-        .iter()
-        .filter(|(id, value)| snapshot.is_none_or(|s| s.get(*id) != Some(*value)))
-        .map(|(id, value)| (id.clone(), value.clone()))
-        .collect()
+/// The new content of a profile file in which only `id` changes. Starts from
+/// `old`, the file as it is at the time of the write, because the app may
+/// have saved it since `loaded` was read; `loaded` is for a new file.
+fn change_one_setting(
+    old: Option<&[u8]>,
+    loaded: PrinterSettings,
+    id: &str,
+    value: SettingValue,
+) -> Result<user_files::Replacement, String> {
+    let mut settings = match old {
+        None => loaded,
+        Some(old) => {
+            let now = DecodedProfile::new(old);
+            if now.state != ProfileState::Complete {
+                return Err(not_read_whole("the file has just been changed"));
+            }
+            now.settings
+        }
+    };
+    settings.set(id, value)?;
+    Ok(user_files::Replacement {
+        text: settings.to_ini(),
+        keep_old: false,
+    })
 }
 
 /// 64-bit FNV-1a: stable across Rust versions and platforms, which matters
@@ -1433,22 +2283,25 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Settings directory for the current user.
 pub fn default_settings_dir() -> PathBuf {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
     #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Path::new(&appdata).join("Wrongta");
-        }
-    }
+    return settings_dir_from([(var("APPDATA"), "Wrongta")]);
     #[cfg(not(windows))]
-    {
-        if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-            return Path::new(&config).join("wrongta");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(".config").join("wrongta");
-        }
-    }
-    PathBuf::from("wrongta")
+    return settings_dir_from([
+        (var("XDG_CONFIG_HOME"), "wrongta"),
+        (var("HOME"), ".config/wrongta"),
+    ]);
+}
+
+/// The settings folder below the first usable base folder. An empty or
+/// relative base is ignored, as the XDG specification asks: it would put the
+/// settings below the folder the program was started in, where the next
+/// start does not find them.
+fn settings_dir_from<const N: usize>(bases: [(Option<PathBuf>, &str); N]) -> PathBuf {
+    bases
+        .into_iter()
+        .find_map(|(base, name)| Some(base.filter(|b| b.is_absolute())?.join(name)))
+        .unwrap_or_else(|| PathBuf::from("wrongta"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,6 +2324,12 @@ struct MockDevice {
     pending: usize,
     drains: usize,
     timeouts: Vec<Duration>,
+    /// Successful writes before the next one fails.
+    writes_until_failure: Option<usize>,
+    /// A print job starts after the connection was opened.
+    late_job: bool,
+    /// Results of the reads that follow an answer.
+    more: std::collections::VecDeque<Result<Vec<u8>, String>>,
 }
 
 /// Backend used by tests: a fixed printer list and an in-memory device.
@@ -1516,7 +2375,7 @@ impl Connection for MockConnection {
         if dev.busy_after_write {
             dev.busy = true;
         }
-        if dev.fail_write {
+        if dev.fail_write || dev.writes_until_failure.is_some_and(|n| dev.writes > n) {
             return Err("The device disconnected.".into());
         }
         dev.written.extend_from_slice(data);
@@ -1537,6 +2396,10 @@ impl Connection for MockConnection {
     fn device_path(&self) -> &str {
         "mock"
     }
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        let next = self.device.borrow_mut().more.pop_front();
+        next.unwrap_or_else(|| Ok(Vec::new()))
+    }
     fn set_timeout(&mut self, timeout: Duration) {
         self.device.borrow_mut().timeouts.push(timeout);
     }
@@ -1544,6 +2407,12 @@ impl Connection for MockConnection {
         let mut dev = self.device.borrow_mut();
         dev.drains += 1;
         Ok(std::mem::take(&mut dev.pending))
+    }
+    fn check_idle(&mut self) -> Result<(), String> {
+        if self.device.borrow().late_job {
+            return Err("The print queue is busy.".into());
+        }
+        Ok(())
     }
 }
 
@@ -2045,7 +2914,7 @@ mod tests {
         let mut app = App::new(temp_dir("default"));
         app.set_setting("density", SettingValue::Number(5)).unwrap();
         app.save_default_settings().unwrap();
-        app.dirty = false;
+        assert!(!app.has_unsaved_changes());
         let mut backend = MockBackend::new(vec![printer("A1")]);
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.settings.get_u32("density"), 5);
@@ -2126,7 +2995,7 @@ mod tests {
     #[test]
     fn settings_live_in_the_wrongta_folder() {
         // %APPDATA%\Wrongta on Windows, wrongta elsewhere. The old Rongta
-        // folder is never read: the app update moves the profiles once.
+        // folder is never read, see old_profile_folder.
         let dir = default_settings_dir();
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.eq_ignore_ascii_case("wrongta"), "{}", dir.display());
@@ -2223,39 +3092,573 @@ mod tests {
     }
 
     #[test]
-    fn registry_values_win_only_when_changed_since_the_last_save() {
-        let values = |pairs: &[(&str, &str)]| -> RegistryValues {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
+    fn the_settings_folder_ignores_relative_variables() {
+        let base = std::env::temp_dir();
+        assert!(base.is_absolute());
+        let dir = |first: Option<&str>, second: Option<&Path>| {
+            settings_dir_from([
+                (first.map(PathBuf::from), "a"),
+                (second.map(PathBuf::from), "b"),
+            ])
         };
-        let current = values(&[("density", "5"), ("speed", "2")]);
-        // Never saved: the registry wins.
-        assert_eq!(registry_overrides(&current, None), current);
-        // Saved while the registry held these values: the user's own
-        // profile wins (a non-administrator's edit is not reverted).
-        assert!(registry_overrides(&current, Some(&current)).is_empty());
-        // Changed on the property page since: that value wins.
-        let snapshot = values(&[("density", "5"), ("speed", "1")]);
-        assert_eq!(
-            registry_overrides(&current, Some(&snapshot)),
-            values(&[("speed", "2")])
-        );
+        assert_eq!(dir(base.to_str(), None), base.join("a"));
+        for ignored in [None, Some(""), Some("relative")] {
+            assert_eq!(dir(ignored, Some(&base)), base.join("b"));
+            assert!(dir(ignored, None).is_relative());
+        }
+    }
 
-        let (mut app, _) = app_with_one("snapshot");
-        let port = app.selected_printer().unwrap().port_name.clone();
-        app.set_setting("density", SettingValue::Number(3)).unwrap();
-        // No profile of its own yet: everything from the registry.
-        assert_eq!(app.registry_overrides(&port, &current), current);
-        app.save_settings().unwrap();
-        app.record_registry_snapshot(&port, &current).unwrap();
-        assert_eq!(
-            load_registry_snapshot(&app.settings_dir, &port),
-            Some(current.clone())
-        );
-        assert!(app.registry_overrides(&port, &current).is_empty());
+    const PORT_A1: &str = "RongtaUSB PORT:SN-A1";
+
+    /// An app with printer A1 selected whose profile file held `content`.
+    fn app_with_profile(tag: &str, content: &[u8]) -> (App, MockBackend, PathBuf) {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(settings_file_name(PORT_A1));
+        std::fs::write(&file, content).unwrap();
+        let mut app = App::new(dir);
+        let mut backend = MockBackend::new(vec![printer("A1")]);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, Some(0));
+        (app, backend, file)
+    }
+
+    fn text_of(id: &str, settings: &PrinterSettings) -> String {
+        settings.get_str(id).to_string()
+    }
+
+    /// A profile as the app writes it, with values worth keeping.
+    fn precious_profile() -> String {
+        let mut settings = PrinterSettings::default();
+        settings.set_text("wifi_ssid", "shop").unwrap();
+        settings.set_text("wifi_key", "secret-key").unwrap();
+        settings.set_text("network_ip", "10.1.2.3").unwrap();
+        settings.set("density", SettingValue::Number(3)).unwrap();
+        settings.to_ini()
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        let units = std::iter::once(0xFEFF).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// The files next to the profiles that saves could leave behind.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_ordinary_save_keeps_no_copy() {
+        let (mut app, _, file) = app_with_profile("plain", precious_profile().as_bytes());
+        assert!(app.profile_problem().is_none());
+        assert_eq!(app.settings_source(), Some(file.as_path()));
+        for density in [4, 5] {
+            app.set_setting("density", SettingValue::Number(density)).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert_eq!(saved, SavedProfile { path: file.clone(), copy: None, taken_over: vec![] });
+        }
+        app.reset_settings();
+        assert_eq!(app.save_profile().unwrap().copy, None);
+        assert_eq!(names(&app.settings_dir), [settings_file_name(PORT_A1)]);
         let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_damaged_line_costs_one_value_and_the_file_is_copied() {
+        let good = precious_profile();
+        // Saved as ANSI: the accented letter is one byte that is not UTF-8.
+        let ansi: Vec<u8> = good
+            .replace("wifi_ssid=shop", "wifi_ssid=K\u{fc}che")
+            .chars()
+            .map(|c| u32::from(c) as u8)
+            .collect();
+        let line = 1 + good.lines().position(|l| l.starts_with("wifi_ssid=")).unwrap();
+        let (mut app, _, file) = app_with_profile("ansi", &ansi);
+        assert_eq!(text_of("network_ip", &app.settings), "10.1.2.3");
+        assert_eq!(text_of("wifi_key", &app.settings), "secret-key");
+        assert_eq!(app.settings.get_u32("density"), 3);
+        assert_eq!(text_of("wifi_ssid", &app.settings), "");
+        let problem = app.profile_problem().unwrap();
+        assert_eq!(problem.state, ProfileState::Partial);
+        assert_eq!(problem.path, file);
+        assert!(problem.problem().unwrap().contains("keeps a copy"));
+        assert_eq!(app.load_warnings.len(), 1);
+        let place = format!("line {line}: wifi_ssid");
+        assert!(app.load_warnings[0].contains(&place), "{:?}", app.load_warnings);
+
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        let saved = app.save_profile().unwrap();
+        let copy = saved.copy.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), ansi);
+        assert!(app.log.iter().any(|e| e.message.contains(&copy.display().to_string())));
+        assert!(app.profile_problem().is_none());
+        let now = read_profile(&file).unwrap();
+        assert_eq!(now.state, ProfileState::Complete);
+        assert_eq!(text_of("network_ip", &now.settings), "10.1.2.3");
+        assert_eq!(now.settings.get_u32("density"), 7);
+        // The next save has nothing left to rescue.
+        app.set_setting("density", SettingValue::Number(8)).unwrap();
+        assert_eq!(app.save_profile().unwrap().copy, None);
+        assert_eq!(names(&app.settings_dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn utf16_and_byte_order_marks_are_read() {
+        let good = precious_profile();
+        let mut with_mark = b"\xEF\xBB\xBF".to_vec();
+        with_mark.extend_from_slice(good.as_bytes());
+        let little = utf16le(&good);
+        let big: Vec<u8> = little.as_chunks::<2>().0.iter().flat_map(|[a, b]| [*b, *a]).collect();
+        let want = PrinterSettings::from_ini(&good).unwrap();
+        for raw in [with_mark, little.clone(), big] {
+            let decoded = DecodedProfile::new(&raw);
+            assert_eq!(decoded.state, ProfileState::Complete, "{:?}", decoded.problems);
+            assert_eq!(decoded.settings, want);
+        }
+        // Cut in the middle of a character: the last line is not trusted.
+        let cut = utf16le("; x\n[communication]\nwifi_ssid=shop\nnetwork_ip=10.1.2.3");
+        let decoded = DecodedProfile::new(&cut[..cut.len() - 1]);
+        assert_eq!(decoded.state, ProfileState::Partial);
+        assert_eq!(text_of("wifi_ssid", &decoded.settings), "shop");
+        let cut = utf16le("[communication]\nwifi_ssid=shop");
+        let decoded = DecodedProfile::new(&cut[..cut.len() - 1]);
+        assert_eq!(decoded.state, ProfileState::Partial);
+        assert_eq!(text_of("wifi_ssid", &decoded.settings), "");
+    }
+
+    #[test]
+    fn a_save_that_was_cut_off_is_recognized() {
+        let whole = precious_profile();
+        assert!(whole.ends_with("\n\n"), "cut_off_line relies on this end");
+        let first_value = whole.find('=').unwrap();
+        let mut unnoticed = Vec::new();
+        for end in first_value + 1..whole.len() {
+            let decoded = DecodedProfile::new(&whole.as_bytes()[..end]);
+            // Only the last line breaks are missing.
+            let all_there = whole[end..].trim().is_empty();
+            if decoded.state == ProfileState::Complete && !all_there {
+                unnoticed.push(&whole[..end]);
+            }
+            // The value at the cut is never taken for the whole one.
+            for id in ["wifi_ssid", "wifi_key", "network_ip"] {
+                let value = text_of(id, &decoded.settings);
+                let default = text_of(id, &PrinterSettings::default());
+                let saved = text_of(id, &PrinterSettings::from_ini(&whole).unwrap());
+                assert!(all_there || value == default || value == saved, "{id}={value}");
+            }
+        }
+        // A cut exactly between two sections looks like a finished file.
+        assert!(unnoticed.iter().all(|t| t.ends_with("\n\n")), "{unnoticed:?}");
+        // Files that people wrote or shortened are not cut off.
+        let marker = rongta_settings::ini::FORMAT_MARKER;
+        for text in [
+            "[base]\ndensity=3".to_string(),
+            format!("{marker}\n[base]\ndensity=3\n\n"),
+            format!("{marker}\r\n[base]\r\ndensity=3\r\n\r\n"),
+            whole.trim_end().to_string(),
+        ] {
+            let decoded = DecodedProfile::new(text.as_bytes());
+            assert_eq!(decoded.state, ProfileState::Complete, "{text}: {:?}", decoded.problems);
+            assert_eq!(decoded.settings.get_u32("density"), 3);
+        }
+
+        let half = &whole.as_bytes()[..whole.len() / 2];
+        let (mut app, _, _) = app_with_profile("cut-off", half);
+        assert!(app.load_warnings[0].contains("the file ends here"), "{:?}", app.load_warnings);
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), half);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn skipped_queue_keys_are_notes_and_not_problems() {
+        // Profiles of 0.3.0 and earlier carry settings the queue keeps now.
+        let old = "[base]\ndensity=3\nfeed_lines=4\ncut_mode=0\n";
+        let decoded = DecodedProfile::new(old.as_bytes());
+        assert_eq!(decoded.notes.len(), 2, "{:?}", decoded.notes);
+        assert!(decoded.problems.is_empty(), "{:?}", decoded.problems);
+        assert_eq!(decoded.state, ProfileState::Complete);
+        let mixed = format!("{old}no_such_setting=1\nserial_baud=none\n");
+        let decoded = DecodedProfile::new(mixed.as_bytes());
+        assert_eq!((decoded.notes.len(), decoded.problems.len()), (2, 2));
+        assert_eq!(decoded.state, ProfileState::Partial);
+
+        let (mut app, _, file) = app_with_profile("notes", old.as_bytes());
+        assert!(app.load_warnings.is_empty());
+        assert_eq!(app.log.iter().filter(|e| e.message.contains("feed_lines")).count(), 1);
+        // The property page may edit such a profile too.
+        save_port_setting(&app.settings_dir, PORT_A1, "serial_baud", "9600").unwrap();
+        let now = read_profile(&file).unwrap();
+        assert_eq!(now.settings.get_u32("density"), 3);
+        assert!(now.notes.is_empty());
+        app.reload_settings().unwrap();
+        assert_eq!(app.settings, now.settings);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn an_empty_profile_is_reported_and_replaced() {
+        for content in [&b""[..], b"\0\0\0\0", b" \r\n", b"; rongta-settings format 2\n\n[base]\n"] {
+            let (mut app, _, _) = app_with_profile("empty", content);
+            assert_eq!(app.profile_problem().unwrap().state, ProfileState::Empty);
+            assert_eq!(app.load_warnings.len(), 1);
+            // The page leaves the repair to the app.
+            save_port_setting(&app.settings_dir, PORT_A1, "density", "3").unwrap_err();
+            assert_eq!(app.save_profile().unwrap().copy, None);
+            assert!(app.profile_problem().is_none());
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_read_is_not_replaced() {
+        let (mut app, mut backend, file) = app_with_profile("unreadable", b"");
+        // Larger than any profile.
+        let large = vec![b'#'; user_files::MAX_FILE_BYTES as usize + 1];
+        std::fs::write(&file, &large).unwrap();
+        app.reload_settings().unwrap();
+        assert_eq!(app.settings, PrinterSettings::default());
+        let problem = app.profile_problem().unwrap();
+        assert_eq!(problem.state, ProfileState::Unreadable);
+        assert!(problem.problem().unwrap().contains("not replaced"));
+        app.set_setting("density", SettingValue::Number(3)).unwrap();
+        let error = app.save_profile().unwrap_err();
+        assert!(error.contains(&file.display().to_string()), "{error}");
+        assert!(app.has_unsaved_changes());
+        app.reset_settings();
+        app.save_profile().unwrap_err();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), large.len() as u64);
+        assert_eq!(names(&app.settings_dir), [settings_file_name(PORT_A1)]);
+
+        // It can be read again by the time of the save: the values that were
+        // never shown are kept in a copy.
+        app.refresh(&mut backend).unwrap();
+        std::fs::write(&file, precious_profile()).unwrap();
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), precious_profile());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_page_save_starts_from_the_file_as_it_is_when_it_is_written() {
+        let change = |old: Option<&[u8]>| {
+            let loaded = PrinterSettings::default();
+            change_one_setting(old, loaded, "density", SettingValue::Number(7))
+        };
+        // The app saved these values after the page had read the file.
+        let new = change(Some(precious_profile().as_bytes())).unwrap();
+        let settings = PrinterSettings::from_ini(&new.text).unwrap();
+        assert_eq!(text_of("wifi_ssid", &settings), "shop");
+        assert_eq!(settings.get_u32("density"), 7);
+        assert!(change(None).is_ok());
+        // Damaged since.
+        for old in [&b""[..], b"[base]\ndensity=x\n"] {
+            let error = change(Some(old)).err().unwrap();
+            assert!(error.contains("just been changed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_profile_that_appeared_since_loading_is_copied() {
+        let (mut app, _) = app_with_one("appeared");
+        std::fs::create_dir_all(&app.settings_dir).unwrap();
+        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
+        app.reload_settings().unwrap();
+        // Saved on the property page, starting from the default profile.
+        let file = save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
+        let page = std::fs::read(&file).unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), page);
+        assert_eq!(read_profile(&file).unwrap().settings, app.settings);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_save_does_not_hide_a_profile_that_was_not_read() {
+        // The settings of a printer without its own profile come from the
+        // default profile, or from a file with the name v0.2.0 used.
+        for source in ["default.ini", "RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"] {
+            let dir = temp_dir("hidden");
+            std::fs::create_dir_all(dir.join(source)).unwrap();
+            let p = printer_at(Some("NEW1"), "5&2a5d1e1&0&2");
+            let own = dir.join(settings_file_name(&p.port_name));
+            let mut app = App::new(&dir);
+            app.refresh(&mut MockBackend::new(vec![p])).unwrap();
+            assert_eq!(app.profile_problem().unwrap().state, ProfileState::Unreadable);
+            app.set_setting("density", SettingValue::Number(3)).unwrap();
+            let error = app.save_profile().unwrap_err();
+            assert!(error.contains(source), "{error}");
+            assert!(app.has_unsaved_changes() && !own.exists());
+            // Settings chosen as a whole hide nothing by accident.
+            app.reset_settings();
+            app.save_profile().unwrap();
+            assert!(own.exists());
+            // The file can be read again: its values are the base.
+            std::fs::remove_file(&own).unwrap();
+            std::fs::remove_dir(dir.join(source)).unwrap();
+            std::fs::write(dir.join(source), precious_profile()).unwrap();
+            app.reload_settings().unwrap();
+            app.set_setting("density", SettingValue::Number(9)).unwrap();
+            app.save_profile().unwrap();
+            assert_eq!(text_of("wifi_ssid", &read_profile(&own).unwrap().settings), "shop");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_change_by_another_program_is_not_undone() {
+        let (mut app, _, file) = app_with_profile("merge", precious_profile().as_bytes());
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        app.set_setting("network_mask", SettingValue::Text("255.0.0.0".into())).unwrap();
+        // Meanwhile on the property page, one setting changed in both.
+        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, "density", "1").unwrap();
+        let saved = app.save_profile().unwrap();
+        assert_eq!(saved.taken_over, ["network_ip"]);
+        assert_eq!(saved.copy, None);
+        for settings in [&app.settings, &read_profile(&file).unwrap().settings] {
+            assert_eq!(text_of("network_ip", settings), "10.9.9.9");
+            assert_eq!(text_of("network_mask", settings), "255.0.0.0");
+            assert_eq!(text_of("wifi_ssid", settings), "shop");
+            assert_eq!(settings.get_u32("density"), 9);
+        }
+        // A reset replaces everything on purpose, so the change goes into
+        // the copy instead.
+        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.8.8.8").unwrap();
+        app.reset_settings();
+        let saved = app.save_profile().unwrap();
+        assert!(saved.taken_over.is_empty());
+        let copy = read_profile(&saved.copy.unwrap()).unwrap();
+        assert_eq!(text_of("network_ip", &copy.settings), "10.8.8.8");
+        assert_eq!(read_profile(&file).unwrap().settings, PrinterSettings::default());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn the_default_profile_is_copied_when_it_was_not_the_one_loaded() {
+        let (mut app, _, _) = app_with_profile("default-copy", precious_profile().as_bytes());
+        let default = app.default_profile_path();
+        std::fs::write(&default, "[base]\ndensity=1\n").unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        let copy = app.save_default_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), b"[base]\ndensity=1\n");
+        // The printer's own profile is still unsaved.
+        assert!(app.has_unsaved_changes());
+        // The same settings again: nothing would be lost.
+        assert_eq!(app.save_default_profile().unwrap().copy, None);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_failed_enumeration_loads_the_default_profile() {
+        struct Broken;
+        impl Backend for Broken {
+            fn printers(&mut self) -> Result<Vec<UsbPrinter>, String> {
+                Err("cannot enumerate printers".into())
+            }
+            fn open(&mut self, _: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
+                unreachable!()
+            }
+        }
+        let (mut app, _, _) = app_with_profile("enumeration", b"[base]\ndensity=4\n");
+        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
+        // The selected printer and its edits stay.
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        app.refresh(&mut Broken).unwrap_err();
+        assert_eq!(app.selected, Some(0));
+        assert_eq!(app.settings.get_u32("density"), 9);
+
+        let mut app = App::new(&app.settings_dir);
+        app.refresh(&mut Broken).unwrap_err();
+        assert_eq!(text_of("wifi_ssid", &app.settings), "shop");
+        app.set_setting("density", SettingValue::Number(5)).unwrap();
+        app.save_default_settings().unwrap();
+        let saved = app.load_default_profile().unwrap().settings;
+        assert_eq!(text_of("network_ip", &saved), "10.1.2.3");
+        assert_eq!(saved.get_u32("density"), 5);
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_page_save_starts_from_a_v0_2_0_profile_of_the_printer() {
+        let dir = temp_dir("page-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = printer_at(Some("NEW1"), "5&2a5d1e1&0&2");
+        std::fs::write(dir.join("RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"), precious_profile()).unwrap();
+        let shown = port_profile_or_default(&dir, &p.port_name, Some(&p)).unwrap();
+        assert_eq!(text_of("wifi_ssid", &shown.settings), "shop");
+        save_port_setting_for(&dir, &p.port_name, Some(&p), "density", "7").unwrap();
+        let mut app = App::new(&dir);
+        app.refresh(&mut MockBackend::new(vec![p])).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        assert_eq!(text_of("wifi_ssid", &app.settings), "shop");
+        assert_eq!(text_of("network_ip", &app.settings), "10.1.2.3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_of_0_3_0_are_mentioned_but_not_read() {
+        let root = temp_dir("old-folder");
+        let (old, new) = (root.join("Rongta"), root.join("Wrongta"));
+        std::fs::create_dir_all(&old).unwrap();
+        let app = App::new(&new);
+        // Rongta's own programs can have files there.
+        std::fs::write(old.join("PrinterTool.ini"), "x").unwrap();
+        assert_eq!(app.old_profiles_notice(), None);
+        std::fs::write(old.join("RongtaUSB_PORT_SN-A1.ini"), precious_profile()).unwrap();
+        let notice = app.old_profiles_notice().unwrap();
+        assert!(notice.contains(&old.display().to_string()), "{notice}");
+        assert!(notice.contains(&new.display().to_string()), "{notice}");
+        assert!(app.load_profile(PORT_A1).is_none());
+        // Settings saved in the new folder end the notice.
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("default.ini"), "").unwrap();
+        assert_eq!(app.old_profiles_notice(), None);
+        // A folder with another name has no old one next to it.
+        assert_eq!(old_profile_folder(&root.join("Other")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_returning_printer_gets_its_unsaved_edits_back() {
+        for others in [vec![], vec![printer("B2")]] {
+            let (mut app, mut backend) = app_with_one("returns");
+            app.set_setting("density", SettingValue::Number(7)).unwrap();
+            // Gone, with another printer (or none) in the list.
+            backend.printers = others.clone();
+            app.refresh(&mut backend).unwrap();
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected, None);
+            assert!(app.has_unsaved_changes());
+            assert!(app.save_settings().is_err());
+            // Back again.
+            backend.printers.push(printer("A1"));
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+            assert_eq!(app.settings.get_u32("density"), 7);
+            app.save_settings().unwrap();
+            assert_eq!(app.load_settings_for(PORT_A1).unwrap().get_u32("density"), 7);
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+        // Edits that were dropped by selecting another printer stay dropped.
+        let (mut app, mut backend) = app_with_one("dropped");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        backend.printers = vec![printer("B2")];
+        app.refresh(&mut backend).unwrap();
+        app.select(0);
+        backend.printers = vec![printer("A1"), printer("B2")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, "RongtaUSB PORT:SN-B2");
+        assert!(!app.has_unsaved_changes());
+    }
+
+    /// Twins as `rongta_usb::enumerate` lists them: named after their USB
+    /// connection because the serial number does not tell them apart.
+    fn twin(instance: &str) -> UsbPrinter {
+        let mut printer = printer_at(Some("A1"), instance);
+        printer.id = printer.instance_id();
+        printer.port_name = printer.id.port_name();
+        printer.serial_conflict = true;
+        printer
+    }
+
+    #[test]
+    fn a_second_printer_with_the_same_serial_does_not_take_the_selection() {
+        let first = || printer_at(Some("A1"), "5&1&0&1");
+        for edited in [false, true] {
+            let dir = temp_dir("twin");
+            let mut app = App::new(&dir);
+            let mut backend = MockBackend::new(vec![first()]);
+            app.refresh(&mut backend).unwrap();
+            app.set_setting("density", SettingValue::Number(3)).unwrap();
+            app.save_settings().unwrap();
+            if edited {
+                app.set_setting("density", SettingValue::Number(9)).unwrap();
+            }
+            // The twin is listed first.
+            backend.printers = vec![twin("5&1&0&2"), twin("5&1&0&1")];
+            app.log.clear();
+            app.refresh(&mut backend).unwrap();
+            let now = app.selected_printer().unwrap().clone();
+            assert_eq!(now.instance, "5&1&0&1");
+            assert!(app.log.iter().any(|e| e.message.contains("is now identified as")));
+            assert!(!app.log.iter().any(|e| e.message.contains("no longer connected")));
+            assert_eq!(app.has_unsaved_changes(), edited);
+            if edited {
+                assert_eq!(app.settings.get_u32("density"), 9);
+                app.save_settings().unwrap();
+                assert_eq!(app.load_settings_for(&now.port_name).unwrap().get_u32("density"), 9);
+                assert!(app.other_identity_profile().is_none());
+            } else {
+                // The other name's profile can be the twin's: only offered.
+                assert_eq!(app.settings, PrinterSettings::default());
+                let other = app.other_identity_profile().unwrap();
+                assert_eq!(other.path, dir.join("RongtaUSB_PORT_SN-A1.ini"));
+                assert!(app.log.iter().any(|e| e.message.contains("They were not loaded")));
+                // A file without any values is not offered.
+                let text = std::fs::read(&other.path).unwrap();
+                std::fs::write(&other.path, "").unwrap();
+                assert!(app.other_identity_profile().is_none());
+                std::fs::write(&other.path, text).unwrap();
+                app.use_profile(other);
+                assert!(app.has_unsaved_changes());
+                assert_eq!(app.settings.get_u32("density"), 3);
+                app.save_settings().unwrap();
+                assert!(app.other_identity_profile().is_none());
+            }
+            // The profile under the serial number is still there, and is used
+            // again once the twin is gone.
+            backend.printers = vec![first()];
+            app.refresh(&mut backend).unwrap();
+            assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+            assert_eq!(app.settings.get_u32("density"), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_default_profile_does_not_save_the_edits_of_a_disconnected_printer() {
+        let (mut app, mut backend) = app_with_one("default-disconnected");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        backend.printers.clear();
+        app.refresh(&mut backend).unwrap();
+        app.save_default_settings().unwrap();
+        assert!(app.has_unsaved_changes());
+        backend.printers = vec![printer("A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        assert!(app.has_unsaved_changes());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_reconnected_printer_has_no_old_status() {
+        let (mut app, mut backend) = app_with_one("reconnected");
+        let query = |app: &mut App, backend: &mut MockBackend| {
+            for _ in 0..4 {
+                backend.answer(&[HEALTHY]);
+            }
+            app.query_status(backend).unwrap();
+        };
+        query(&mut app, &mut backend);
+        app.refresh(&mut backend).unwrap();
+        assert!(app.status.is_some() && app.status_raw.is_some());
+        // The same serial number at another socket.
+        backend.printers = vec![printer_at(Some("A1"), "9&9&0&9")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, Some(0));
+        assert!(app.status.is_none() && app.status_raw.is_none());
+        query(&mut app, &mut backend);
+        backend.printers[0].usb_port = Some("USB004".into());
+        app.refresh(&mut backend).unwrap();
+        assert!(app.status.is_none());
     }
 
     #[test]
@@ -2384,6 +3787,19 @@ mod tests {
     }
 
     #[test]
+    fn query_status_stops_at_a_timeout() {
+        let (mut app, mut backend) = app_with_one("status-timeout");
+        backend.answer(&[HEALTHY]);
+        let err = app.query_status(&mut backend).unwrap_err();
+        assert_eq!(err, "status request 2 failed: timed out reading from printer");
+        // Nothing else is asked, so a late answer cannot be misfiled.
+        assert_eq!(backend.written(), [16, 4, 1, 16, 4, 2]);
+        assert_eq!(app.status_raw, Some([Some(HEALTHY), None, None, None]));
+        assert_eq!(app.status, None);
+        assert!(app.status_at.is_some());
+    }
+
+    #[test]
     fn status_answer_validation() {
         assert_eq!(validate_status_answer(&[0x12]), Ok(0x12));
         assert!(validate_status_answer(&[]).is_err());
@@ -2397,8 +3813,143 @@ mod tests {
         assert_eq!(parse_hex("1b 40,0a").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert_eq!(parse_hex("1B400A").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert_eq!(parse_hex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(parse_hex(" 1B40  0A\n").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert!(parse_hex("1b4").is_err());
         assert!(parse_hex("zz").is_err());
+        // Digits are never joined across a separator.
+        for text in ["1B 4 1", "1 2 3 4", "0,1,2,3", "1B400 A", "1b 4 0"] {
+            assert!(parse_hex(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            parse_hex("1B, 4 1").unwrap_err(),
+            "\"4\" at position 5 has an odd number of digits; write every byte with two digits, \
+             such as 04"
+        );
+        let long = parse_hex(&"a".repeat(10_001)).unwrap_err();
+        assert!(long.contains("\"aaaaaaaaaaaa...\" at position 1"), "{long}");
+    }
+
+    #[test]
+    fn hex_text_marks_only_what_it_cuts() {
+        assert_eq!(hex_text(&[]), "");
+        assert_eq!(format_hex(&[0x1B, 0x40]), "TX 1B 40");
+        assert_eq!(hex_text(&[0xAB; 53]), ["AB"; 53].join(" "));
+        assert_eq!(hex_text(&[0xAB; 54]), ["AB"; 53].join(" ") + " ...");
+    }
+
+    #[test]
+    fn nothing_to_send_is_an_error() {
+        let (mut app, mut backend) = app_with_one("empty-send");
+        for hex in ["", " , "] {
+            assert!(app.send_hex(&mut backend, hex).is_err());
+        }
+        assert!(app.send_text(&mut backend, "").is_err());
+        assert_eq!(backend.opened, 0);
+    }
+
+    #[test]
+    fn the_test_page_refuses_text_it_would_garble() {
+        let (mut app, mut backend) = app_with_one("test-page");
+        for (text, named) in [("Caf\u{e9}", "'\u{e9}'"), ("5 \u{20ac}", "'\u{20ac}'"), ("\x1F\x77", "U+001F")] {
+            app.test_page.body = text.into();
+            let err = app.print_test(&mut backend).unwrap_err();
+            assert!(err.contains(named), "{err}");
+        }
+        assert_eq!(backend.opened, 0);
+        app.test_page = TestPage::default();
+        app.print_test(&mut backend).unwrap();
+        assert_eq!(backend.written(), TestPage::default().encode());
+    }
+
+    #[test]
+    fn cutter_answers_are_decoded_and_logged() {
+        let mut reply = vec![0u8; 14];
+        reply[6..10].copy_from_slice(&1234u32.to_be_bytes());
+        reply[10..].copy_from_slice(&56.78f32.to_be_bytes());
+        assert_eq!(parse_cutter_counter(&reply), Some((1234, 56.78)));
+        assert_eq!(parse_cutter_counter(&reply[..13]), None);
+        let mut odd = reply.clone();
+        for metres in [f32::NAN, f32::INFINITY, -1.0] {
+            odd[10..].copy_from_slice(&metres.to_be_bytes());
+            assert_eq!(parse_cutter_counter(&odd), None);
+        }
+
+        let (mut app, mut backend) = app_with_one("cutter");
+        backend.answer(&reply);
+        assert_eq!(app.query_cutter_counter(&mut backend).unwrap(), reply);
+        let last: Vec<&str> = app.log.iter().rev().take(3).map(|e| &*e.message).collect();
+        assert!(last[0].starts_with("Cutter count: 1234 cuts, 56.78 m"), "{last:?}");
+        assert_eq!(last[1], hex_text(&reply));
+        assert_eq!(last[2], "TX 1F 1B 1F 19 00 02");
+        // An empty answer is not a success.
+        backend.answer(&[]);
+        assert!(app.query_cutter_counter(&mut backend).is_err());
+        assert_eq!(app.log.last().unwrap().message, "TX 1F 1B 1F 19 00 02");
+    }
+
+    #[test]
+    fn raw_queries_collect_the_whole_answer() {
+        let (mut app, mut backend) = app_with_one("raw-query");
+        let ask = |app: &mut App, backend: &mut MockBackend| {
+            app.query_raw(backend, &[0x1D, 0x49, 65], Duration::from_millis(500))
+        };
+        backend.answer(b"_V1");
+        backend.device.borrow_mut().more.extend([Ok(b".0".to_vec()), Ok(vec![0])]);
+        assert_eq!(ask(&mut app, &mut backend).unwrap(), b"_V1.0\0");
+        assert_eq!(app.log.last().unwrap(), &LogEntry::received("5F 56 31 2E 30 00"));
+        assert_eq!(backend.device.borrow().drains, 1);
+        // A failure later on keeps what arrived.
+        backend.answer(b"_V");
+        backend.device.borrow_mut().more.push_back(Err("unplugged".into()));
+        assert_eq!(ask(&mut app, &mut backend).unwrap(), b"_V");
+        // An endless answer ends.
+        backend.answer(&[0; 64]);
+        backend.device.borrow_mut().more.extend((0..100).map(|_| Ok(vec![0; 64])));
+        assert_eq!(ask(&mut app, &mut backend).unwrap().len(), 4096);
+        backend.device.borrow_mut().more.clear();
+        assert!(ask(&mut app, &mut backend).unwrap_err().contains("timed out"));
+        let opened = backend.opened;
+        for refused in [&[][..], &[0x1F, 0x77, 1], &[0x1B, 0x40, 0x1F, 0x77]] {
+            assert!(app.query_raw(&mut backend, refused, Duration::ZERO).is_err());
+        }
+        assert_eq!(backend.opened, opened);
+    }
+
+    #[test]
+    fn drawer_and_beep_send_what_the_driver_sends() {
+        let (mut app, mut backend) = app_with_one("drawer");
+        let driver = |id: &str, value| {
+            rongta_settings::escpos_command(id, value, &PrinterSettings::default()).unwrap()
+        };
+        app.open_drawer(&mut backend, 2).unwrap();
+        assert_eq!(backend.written(), driver("drawer_kick", 1));
+        backend.device.borrow_mut().written.clear();
+        app.open_drawer(&mut backend, 5).unwrap();
+        assert_eq!(backend.written(), [0x1B, 0x70, 1, 0x19, 0xFF]);
+        assert!(app.open_drawer(&mut backend, 0).is_err());
+        backend.device.borrow_mut().written.clear();
+        app.beep(&mut backend, Beep::Short).unwrap();
+        app.beep(&mut backend, Beep::Long).unwrap();
+        assert_eq!(backend.written(), [driver("buzzer", 1), driver("buzzer", 2)].concat());
+    }
+
+    #[test]
+    fn log_entries_carry_their_time() {
+        let before = SystemTime::now();
+        let entry = LogEntry::sent("x");
+        assert!(entry.time >= before && entry.time <= SystemTime::now());
+        let later = LogEntry {
+            time: before + Duration::from_secs(60),
+            ..entry.clone()
+        };
+        assert_eq!(entry, later);
+        assert_ne!(entry, LogEntry::received("x"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 3_600 * 14 + 187);
+        assert_eq!(utc_time_text(time), "14:03:07 UTC");
+        assert_eq!(filetime_ticks(SystemTime::UNIX_EPOCH), Some(116_444_736_000_000_000));
+        let text = entry.time_text();
+        assert_eq!(text.split(':').count(), 3, "{text}");
+        assert_eq!(text.ends_with(" UTC"), !cfg!(windows), "{text}");
     }
 
     #[test]
@@ -2441,6 +3992,28 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_sent_group_says_so() {
+        let (mut app, mut backend) = app_with_one("partial-group");
+        let group = rongta_settings::ConfigGroup::ALL
+            .into_iter()
+            .find(|g| app.settings.group_frames(*g).is_ok_and(|f| f.len() > 1))
+            .unwrap();
+        let frames = app.settings.group_frames(group).unwrap();
+        backend.device.borrow_mut().writes_until_failure = Some(1);
+        let err = app.apply_group(&mut backend, group).unwrap_err();
+        let start = format!(
+            "Frame 2 of {} failed after 1 were sent: The device disconnected. The",
+            frames.len()
+        );
+        assert!(err.starts_with(&start), "{err}");
+        assert_eq!(backend.written(), frames[0]);
+
+        backend.device.borrow_mut().writes_until_failure = Some(0);
+        let err = app.apply_group(&mut backend, group).unwrap_err();
+        assert_eq!(err, "write failed: The device disconnected.");
+    }
+
+    #[test]
     fn print_stored_logo_sends_fs_p() {
         let (mut app, mut backend) = app_with_one("logo");
         assert!(app.print_stored_logo(&mut backend, 0).is_err());
@@ -2456,7 +4029,12 @@ mod tests {
         let (mut app, mut backend) = app_with_one("guard");
         assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
         assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
+        assert!(app.send_hex(&mut backend, "1B 40 1F 77 01").is_err());
+        assert!(app.send_hex(&mut backend, "1B 40 1B 40 1F 77").is_err());
         assert!(backend.written().is_empty());
+        // Further on the pair can be image data.
+        app.send_hex(&mut backend, "1B 40 1D 76 30 00 02 00 01 00 1F 77")
+            .unwrap();
     }
 
     #[test]
@@ -2486,6 +4064,99 @@ mod tests {
         app.timeout = Duration::from_secs(20);
         app.initialize(&mut backend).unwrap();
         assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(20)]);
+    }
+
+    #[test]
+    fn a_large_write_gets_more_time_and_stays_one_write() {
+        let (mut app, mut backend) = app_with_one("large-write");
+        app.timeout = Duration::from_secs(3);
+        app.write(&mut backend, &vec![0; 16 * 1024 - 1]).unwrap();
+        assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(3)]);
+        backend.device.borrow_mut().timeouts.clear();
+        // An image of 8000 rows of 72 bytes.
+        app.write(&mut backend, &vec![0; 8000 * 72]).unwrap();
+        assert_eq!(
+            backend.device.borrow().timeouts,
+            [3, 3 + 35].map(Duration::from_secs)
+        );
+        assert_eq!(backend.device.borrow().writes, 2);
+
+        backend.device.borrow_mut().fail_write = true;
+        let err = app.write(&mut backend, &vec![0; 8000 * 72]).unwrap_err();
+        assert!(err.starts_with("write failed: The device disconnected. The printer may"), "{err}");
+        assert!(err.contains("off and on"), "{err}");
+        let err = app.initialize(&mut backend).unwrap_err();
+        assert_eq!(err, "write failed: The device disconnected.");
+    }
+
+    #[test]
+    fn the_queue_is_checked_again_with_the_current_usb_port() {
+        let cached = printer_at(Some("A"), "5&1&0&2");
+        let on = |usb_port: Option<&str>| UsbPrinter {
+            usb_port: usb_port.map(Into::into),
+            ..cached.clone()
+        };
+        // (cached port, enumerated port) and the ports checked in order.
+        for (before, after, checked) in [
+            (Some("USB001"), Some("USB001"), ["USB001", "USB001"]),
+            (Some("USB001"), Some("USB002"), ["USB001", "USB002"]),
+            (None, Some("USB002"), ["-", "USB002"]),
+            (Some("USB001"), None, ["USB001", "USB001"]),
+        ] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let port = |p: &UsbPrinter| p.usb_port.clone().unwrap_or_else(|| "-".into());
+            let ((), now) = open_in_order(
+                &on(before),
+                |p| {
+                    steps.borrow_mut().push(port(p));
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("open".into());
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("enumerate".into());
+                    Ok(vec![on(after)])
+                },
+            )
+            .unwrap();
+            assert_eq!(steps.into_inner(), [checked[0], "open", "enumerate", checked[1]]);
+            assert_eq!(port(&now), checked[1]);
+        }
+        // A job that started meanwhile, and another printer at the port.
+        let checks = std::cell::Cell::new(0);
+        let second_fails = |_: &UsbPrinter| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 { Err("busy".to_string()) } else { Ok(()) }
+        };
+        let list = || Ok(vec![on(None)]);
+        assert_eq!(open_in_order(&cached, second_fails, || Ok(()), list).unwrap_err(), "busy");
+        let other = || Ok(vec![printer_at(Some("B"), "5&1&0&2")]);
+        assert!(open_in_order(&cached, |_| Ok(()), || Ok(()), other).is_err());
+        // A refusal by the first check does not open the device.
+        let open = || -> Result<(), String> { panic!("The device was opened.") };
+        assert!(open_in_order(&cached, |_| Err("busy".into()), open, list).is_err());
+    }
+
+    #[test]
+    fn a_job_that_starts_before_the_logo_upload_stops_it() {
+        let (mut app, mut backend) = app_with_one("late-job");
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().late_job = true;
+        let result = app.send_stored_logos(
+            &mut backend,
+            &nv_logo_clear(),
+            0,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert!(
+            matches!(&result, Err(StoredLogoError::NotSent(m)) if m.contains("queue is busy")),
+            "{result:?}"
+        );
+        // Only the status request was sent.
+        assert_eq!(backend.written(), [0x10, 0x04, 1]);
     }
 
     #[test]
