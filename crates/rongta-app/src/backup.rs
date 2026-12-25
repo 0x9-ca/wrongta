@@ -279,12 +279,21 @@ fn restore_with(
     }
     if !plan.ticket.is_empty() {
         let report = write_ticket(&wanted(&plan.ticket)).map_err(|e| {
-            if done.properties.is_some() {
-                let written: Vec<_> = plan.properties.iter().map(|c| c.label.as_str()).collect();
-                format!("{e}. Already written: {}.", written.join(", "))
-            } else {
-                e
+            let refused = |id: &str| {
+                let mut all = done.properties.iter().flat_map(|r| &r.not_taken);
+                all.any(|(refused, ..)| refused == id)
+            };
+            let written: Vec<_> = plan
+                .properties
+                .iter()
+                .filter(|change| !refused(change.id))
+                .map(|change| change.label.as_str())
+                .collect();
+            if written.is_empty() {
+                return e;
             }
+            let e = e.trim_end_matches('.');
+            format!("{e}. Already written: {}.", written.join(", "))
         })?;
         done.ticket = Some(report);
     }
@@ -408,8 +417,14 @@ impl Bundle {
             }
             _ => return Err("this is not a Wrongta backup".into()),
         }
-        let mut reader = Reader::default();
-        for (number, line) in (1..).zip(text.lines()) {
+        // The marker of the settings format decides how texts are read. It
+        // takes the place of the first line, because a backup always has
+        // this format, also when somebody removed the comment.
+        let mut reader = Reader {
+            profile: format!("{}\n", ini::FORMAT_MARKER),
+            ..Reader::default()
+        };
+        for (number, line) in (1..).zip(text.lines()).skip(1) {
             reader
                 .line(line.trim())
                 .map_err(|e| format!("line {number}: {e}"))?;
@@ -801,6 +816,15 @@ mod tests {
     }
 
     #[test]
+    fn the_text_syntax_does_not_depend_on_a_comment() {
+        let bundle = bundle();
+        let text = bundle.to_text(true);
+        let without = text.replacen(&format!("{}\n", ini::FORMAT_MARKER), "", 1);
+        assert_ne!(text, without);
+        assert_eq!(Bundle::from_text(&without).unwrap(), bundle);
+    }
+
+    #[test]
     fn other_files_are_not_taken_for_a_backup() {
         for text in ["", "\n", "hello", &PrinterSettings::default().to_ini()] {
             let err = Bundle::from_text(text).unwrap_err();
@@ -934,7 +958,32 @@ mod tests {
             |_| Err("the spooler stopped".into()),
         )
         .unwrap_err();
-        assert!(err.starts_with("the spooler stopped. Already written: "));
+        let drawer = rongta_settings::def("drawer_kick").unwrap().label;
+        assert_eq!(
+            err,
+            format!("the spooler stopped. Already written: {drawer}.")
+        );
+        // Windows did not take the drawer setting and reported no error.
+        let mut plan = full_plan();
+        let fails = |plan: &QueuePlan| {
+            restore_with(
+                plan,
+                |_| {
+                    Ok(PropsReport {
+                        not_taken: vec![("drawer_kick".into(), "V1".into(), "V0".into())],
+                        also_changed: vec![],
+                        after: props("V0"),
+                    })
+                },
+                |_| Err("The spooler stopped.".into()),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(fails(&plan), "The spooler stopped.");
+        let mut panel = plan.properties[0].clone();
+        (panel.id, panel.label) = ("panel_buttons", "Panel".into());
+        plan.properties.insert(0, panel);
+        assert_eq!(fails(&plan), "The spooler stopped. Already written: Panel.");
         let mut plan = full_plan();
         plan.ticket.clear();
         plan.properties.clear();
