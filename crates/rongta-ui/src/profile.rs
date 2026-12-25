@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, MAIN_SEPARATOR};
 
+use rongta_app::App;
 use rongta_usb::UsbPrinter;
 
 /// What the page shows of a profile.
@@ -15,6 +16,10 @@ pub struct PageValues {
     /// names in place of whole paths. The page must not change such a
     /// profile, because that would drop what was not read.
     pub warnings: Vec<String>,
+    /// The file with settings that were saved for the printer under its other
+    /// name, when it has none under this one. They can belong to another
+    /// printer with the same serial number, so the page shows defaults.
+    pub other_name: Option<String>,
 }
 
 /// The settings of `port`: its saved profile, else the default profile, else
@@ -24,9 +29,13 @@ pub struct PageValues {
 /// profile after the printer's USB instance, and only the printer tells
 /// which one that is.
 pub fn load(settings_dir: &Path, port: &str, printer: Option<&UsbPrinter>) -> PageValues {
+    let mut other_name = None;
     let (settings, warnings) = match rongta_app::load_port_profile(settings_dir, port, printer) {
         Some(profile) => (profile.settings, profile.warnings),
-        None => rongta_app::port_settings_or_defaults(settings_dir, port),
+        None => {
+            other_name = printer.and_then(|printer| under_other_name(settings_dir, printer));
+            rongta_app::port_settings_or_defaults(settings_dir, port)
+        }
     };
     let folder = format!("{}{MAIN_SEPARATOR}", settings_dir.display());
     PageValues {
@@ -42,7 +51,17 @@ pub fn load(settings_dir: &Path, port: &str, printer: Option<&UsbPrinter>) -> Pa
             .into_iter()
             .map(|warning| warning.replace(&folder, ""))
             .collect(),
+        other_name,
     }
+}
+
+/// The name of the file that the app finds for [`PageValues::other_name`].
+fn under_other_name(settings_dir: &Path, printer: &UsbPrinter) -> Option<String> {
+    let mut app = App::new(settings_dir);
+    app.printers.push(printer.clone());
+    app.select(0);
+    let file = app.other_identity_profile()?.path;
+    Some(file.file_name()?.to_string_lossy().into_owned())
 }
 
 /// Store one setting of `port`; the rest of its profile is kept, also of one
@@ -136,6 +155,30 @@ mod tests {
         let page = load(&dir.0, port, Some(&printer));
         assert_eq!(page.values["serial_baud"], "19200");
         assert_eq!(page.values["wifi_ssid"], "shop");
+    }
+
+    #[test]
+    fn settings_under_another_name_are_mentioned_until_there_are_new_ones() {
+        let dir = Dir::new("other-name");
+        // As the page finds it while another printer has the same number.
+        let alone = printer();
+        let mut twin = printer();
+        twin.serial_conflict = true;
+        twin.id = twin.instance_id();
+        twin.port_name = twin.id.port_name();
+        assert_eq!(load(&dir.0, &twin.port_name, Some(&twin)).other_name, None);
+        save(&dir.0, &alone.port_name, Some(&alone), "serial_baud", "9600").unwrap();
+        assert_eq!(load(&dir.0, &alone.port_name, Some(&alone)).other_name, None);
+
+        let page = load(&dir.0, &twin.port_name, Some(&twin));
+        assert_eq!(page.other_name.as_deref(), Some("RongtaUSB_PORT_SN-NEW1.ini"));
+        assert_ne!(page.values["serial_baud"], "9600", "they are not used");
+        assert!(page.warnings.is_empty(), "{page:?}");
+        // Without the printer nobody knows its other name.
+        assert_eq!(load(&dir.0, &twin.port_name, None).other_name, None);
+
+        save(&dir.0, &twin.port_name, Some(&twin), "serial_parity", "Even").unwrap();
+        assert_eq!(load(&dir.0, &twin.port_name, Some(&twin)).other_name, None);
     }
 
     #[test]

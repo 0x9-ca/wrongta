@@ -1173,13 +1173,19 @@ unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
     let page = state.load();
     let rows = page.as_ref().map(|p| model::rows(&p.values)).unwrap_or_default();
     *lock(&state.ids) = rows.iter().map(|row| row.id).collect();
-    let info = match page.as_ref().and_then(|p| p.warnings.first()) {
-        // First, because the end of a long text is cut off.
-        Some(warning) => format!(
+    let warning = page.as_ref().and_then(|p| p.warnings.first());
+    let other_name = page.as_ref().and_then(|p| p.other_name.as_ref());
+    // First, because the end of a long text is cut off.
+    let info = match (warning, other_name) {
+        (Some(warning), _) => format!(
             "{warning}. Nothing can be changed on this page until the settings are saved again in the Wrongta Printer Tool.\n{}",
             state.info_text
         ),
-        None => state.info_text.clone(),
+        (None, Some(file)) => format!(
+            "Settings under another name of this printer were found ({file}). They can belong to another printer with the same serial number and are not shown. To use them, open the Wrongta Printer Tool before you change anything here.\n{}",
+            state.info_text
+        ),
+        (None, None) => state.info_text.clone(),
     };
     // SAFETY: messages to our own controls; strings outlive the calls.
     unsafe {
