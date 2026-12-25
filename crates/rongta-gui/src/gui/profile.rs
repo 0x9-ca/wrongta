@@ -265,15 +265,7 @@ impl RongtaGui {
             self.report_error(reason);
             return;
         }
-        // A file can hold only some settings, for example an export without
-        // the Wi-Fi key. The others keep the value they have.
-        let mut settings = self.app.settings.clone();
-        for id in &loaded.present {
-            if let Some(value) = loaded.settings.get(id) {
-                // It was valid in the file, so it is valid here.
-                let _ = settings.set(id, value.clone());
-            }
-        }
+        let settings = loaded.merged_into(&self.app.settings);
         let import = Import {
             changes: rongta_app::backup::diff(&self.app.settings, &settings),
             path,

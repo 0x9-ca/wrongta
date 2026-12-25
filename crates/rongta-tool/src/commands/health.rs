@@ -5,12 +5,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use rongta_app::diagnose::{
-    self, Advice, Facts, Fix, Limits, Presence, QueueFacts, Severity, Spooler, StatusFact,
+    self, Advice, Facts, Fix, Limits, Presence, Severity, StatusFact,
 };
 use rongta_app::monitor::{self, Health, Verdict};
-use rongta_app::sim::demo_printers;
 use rongta_app::{default_settings_dir, jobs, report, App};
-use rongta_usb::UsbPrinter;
 
 use super::device::status_json;
 use crate::cli::{CheckArgs, CheckFormat, Cli};
@@ -65,7 +63,10 @@ fn read_facts(cli: &Cli, target: &Target, ask: bool) -> Outcome<Vec<Facts>> {
             };
             let printer = &app.printers[index];
             if target.is_simulated() {
-                simulated_facts(printer, status)
+                Facts {
+                    status,
+                    ..Facts::simulated(&printer.port_name, "Simulated queue")
+                }
             } else {
                 diagnose::gather(printer, status)
             }
@@ -81,10 +82,9 @@ fn missing_facts(target: &Target, presence: Presence) -> Facts {
     };
     if target.is_simulated() {
         return Facts {
-            printer: name.into(),
             presence,
             queues: Ok(Vec::new()),
-            ..simulated_facts(&demo_printers()[0], StatusFact::NotAsked)
+            ..Facts::simulated(name, "")
         };
     }
     let blocked = target.not_allowed();
@@ -92,34 +92,6 @@ fn missing_facts(target: &Target, presence: Presence) -> Facts {
         presence,
         blocked_usb_ids: blocked.iter().map(|p| (p.vid, p.pid)).collect(),
         ..diagnose::gather_missing(name)
-    }
-}
-
-/// The facts of a simulated printer: a PC on which everything else is fine.
-/// Those of this PC say nothing about it.
-fn simulated_facts(printer: &UsbPrinter, status: StatusFact) -> Facts {
-    let port = "USB001".to_string();
-    Facts {
-        printer: printer.port_name.clone(),
-        presence: Presence::Found,
-        network: false,
-        usb_port: Some(port.clone()),
-        serial_conflict: false,
-        blocked_usb_ids: Vec::new(),
-        spooler: Spooler::Running,
-        queues: Ok(vec![QueueFacts {
-            queue: jobs::Queue {
-                name: "Simulated queue".into(),
-                driver: "Rongta Receipt 80mm".into(),
-                ports: vec![port],
-                ..jobs::Queue::default()
-            },
-            jobs: Ok(Vec::new()),
-        }]),
-        default_printer: None,
-        status,
-        elevated: None,
-        now: jobs::now(),
     }
 }
 
@@ -444,8 +416,7 @@ mod tests {
 
     #[test]
     fn a_healthy_simulated_printer_gives_no_alarm() {
-        let printer = &demo_printers()[0];
-        let facts = simulated_facts(printer, StatusFact::NotAsked);
+        let facts = Facts::simulated("Demo", "Simulated queue");
         let verdict = monitor::evaluate(&facts, &Limits::default());
         assert_eq!(verdict.health, Health::Ok, "{verdict:?}");
     }

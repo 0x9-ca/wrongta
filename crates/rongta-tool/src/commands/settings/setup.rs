@@ -1,10 +1,9 @@
 //! `backup` and `restore`: everything Wrongta knows about a printer in one
 //! file, that is its settings profile and the settings of its print queue.
 
-use rongta_app::backup::{Addresses, Bundle, QueueBackup, QueuePlan};
+use rongta_app::backup::{changed_groups, Addresses, Bundle, QueueBackup, QueuePlan};
 use rongta_app::jobs::{self, Queue};
 use rongta_app::queue::Scope;
-use rongta_settings::ConfigGroup;
 
 use super::files::{left_out_secrets, read_backup};
 use super::{changes_json, print_changes, Profile, Whose};
@@ -158,8 +157,7 @@ pub(crate) fn restore(cli: &Cli, target: &Target, args: &RestoreArgs) -> Outcome
         &bundle.printer
     };
     out!("backup of {from} -> {}", printer.port_name);
-    let model = printer.model.as_deref().unwrap_or_default();
-    if !model.is_empty() && !bundle.model.is_empty() && !model.eq_ignore_ascii_case(&bundle.model) {
+    if let Some(model) = bundle.other_model(&printer) {
         warning!(
             "the backup is from the model {}, and this printer is the model {model}. Check the \
              paper width",
@@ -198,15 +196,7 @@ pub(crate) fn restore(cli: &Cli, target: &Target, args: &RestoreArgs) -> Outcome
     }
     // The printer keeps these values itself, so the file alone changes
     // nothing for them.
-    let groups: Vec<String> = ConfigGroup::ALL
-        .into_iter()
-        .filter(|group| {
-            changes
-                .iter()
-                .any(|change| group.ids().contains(&change.id))
-        })
-        .map(group_name)
-        .collect();
+    let groups: Vec<String> = changed_groups(&changes).map(group_name).collect();
     let nothing = changes.is_empty() && queue.as_ref().is_none_or(|(_, plan)| plan.is_empty());
     output::document(object! {
         "file" => &args.file,

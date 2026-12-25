@@ -314,7 +314,7 @@ mod tests {
         let status = device
             .run(|app, backend| app.query_status(backend))
             .unwrap();
-        assert!(status.paper.paper_end || status.offline.paper_end);
+        assert!(status.paper_out());
     }
 
     #[test]

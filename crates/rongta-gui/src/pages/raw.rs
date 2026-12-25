@@ -475,7 +475,7 @@ fn refusal(report: &Report, network: bool) -> Option<String> {
     } else if report.has(Class::Unfinished) {
         "The data ends in the middle of a command. The printer would wait for the rest and take \
          it from the next receipt. Complete the last command or remove it."
-    } else if network && (report.has(Class::Configuration) || report.has(Class::NvWrite)) {
+    } else if network && report.changes_stored_data() {
         "The data changes settings or logos stored in the printer. Wrongta does that only over \
          USB. Connect the printer by USB."
     } else if report.policy() == Policy::Refuse {

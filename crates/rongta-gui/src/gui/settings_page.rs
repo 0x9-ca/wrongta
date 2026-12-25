@@ -706,20 +706,11 @@ impl RongtaGui {
             .id_salt(("rongta_group", group.label()))
             .default_open(false)
             .show(ui, |ui| {
-                    let source = match group.confirmed() {
-                        Some(confirmed) => format!(
-                            "Sent only when you press Apply. The bytes are the ones Rongta's PrinterTool \
-                             sends. {confirmed} Not tested: whether the value stays after the printer is \
-                             switched off."
-                        ),
-                        None => "Sent only when you press Apply. The bytes are the ones Rongta's \
-                                 PrinterTool sends, not yet confirmed on the RP332."
-                            .to_string(),
-                    };
                     ui.label(
                         RichText::new(format!(
-                            "{source} The printer cannot report these values back, so note the old \
-                             values (self-test page) first."
+                            "Sent only when you press Apply. {} {}",
+                            group.evidence(),
+                            rongta_settings::ConfigGroup::NOTE_OLD_VALUES
                         ))
                         .small()
                         .weak(),

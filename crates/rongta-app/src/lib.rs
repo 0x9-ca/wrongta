@@ -1212,7 +1212,7 @@ impl App {
     /// Refuse data that must not reach the selected printer.
     fn check_data(&self, data: &[u8]) -> Result<(), String> {
         let report = check_data(data)?;
-        if report.has(guard::Class::Configuration) || report.has(guard::Class::NvWrite) {
+        if report.changes_stored_data() {
             self.refuse_stored_changes()?;
         }
         Ok(())

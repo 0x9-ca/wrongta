@@ -50,6 +50,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use rongta_app::elevate::user_files_blocked;
 use rongta_app::sim::Sim;
 use rongta_app::{default_settings_dir, App, Profile};
 use rongta_driver::queues::QueueInfo;
@@ -57,7 +58,6 @@ use rongta_settings::Section;
 use rongta_usb::NotAllowedPrinter;
 
 use crate::options::Start;
-use crate::pages::files::user_files_blocked;
 
 use dialogs::{Confirm, Toast};
 pub(crate) use jobs::panic_message;

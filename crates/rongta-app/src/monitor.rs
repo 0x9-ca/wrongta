@@ -374,7 +374,7 @@ pub fn prometheus(verdicts: &[Verdict], now: i64) -> String {
         &mut out,
         "wrongta_printer_paper_out",
         "1 when the printer reports that it is out of paper.",
-        status(|s| s.paper.paper_end || s.offline.paper_end),
+        status(StatusReport::paper_out),
     );
     family(
         &mut out,

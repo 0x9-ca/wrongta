@@ -1342,11 +1342,28 @@ impl ConfigGroup {
         }
     }
 
+    /// What is known about the bytes of this group, to show before they are
+    /// sent.
+    pub fn evidence(self) -> String {
+        let source = "The bytes are the ones Rongta's PrinterTool sends.";
+        match self.confirmed() {
+            Some(confirmed) => format!(
+                "{source} {confirmed} Not tested: whether the value stays after the printer is \
+                 switched off."
+            ),
+            None => format!("{source} They are not yet confirmed on the RP332."),
+        }
+    }
+
+    /// Show this before the values of a group are sent.
+    pub const NOTE_OLD_VALUES: &'static str = "The printer cannot report these values back, so \
+         note the old values (self-test page) first.";
+
     /// The printer test that confirmed this group on the RP332, if any. A
     /// confirmed group acted on paper in the same job, also after ESC @, and
     /// its restore frame took. Whether the value survives a power cycle is
     /// not tested for any group.
-    pub fn confirmed(self) -> Option<&'static str> {
+    fn confirmed(self) -> Option<&'static str> {
         match self {
             ConfigGroup::PaperSave => Some(
                 "Confirmed on the RP332: with all five on, the blank lines were \

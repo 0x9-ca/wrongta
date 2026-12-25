@@ -53,16 +53,7 @@ impl SettingsFile {
     fn merged_into(&self, current: &PrinterSettings) -> PrinterSettings {
         match &self.content {
             Content::Backup(bundle) => bundle.merged_into(current, Addresses::Restore),
-            Content::Settings(loaded) => {
-                let mut merged = current.clone();
-                for id in &loaded.present {
-                    if let Some(value) = loaded.settings.get(id) {
-                        // It was valid in the file, so it is valid here.
-                        let _ = merged.set(id, value.clone());
-                    }
-                }
-                merged
-            }
+            Content::Settings(loaded) => loaded.merged_into(current),
         }
     }
 }

@@ -7,7 +7,7 @@
 //! The copies are in the user's profile. A program with administrator rights
 //! must not use [`load`], [`save`] or [`remove`] when other programs of the
 //! user run without them, because those could redirect the folder. See
-//! `rongta_app::elevate::shares_profile_with_unelevated`.
+//! `rongta_app::elevate::user_files_blocked`.
 
 use crate::logo;
 use crate::options::ImageOptions;
@@ -22,6 +22,15 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// What the user has to know before the logos of `printer` are uploaded or
+/// cleared.
+pub fn change_warning(printer: &str) -> String {
+    format!(
+        "This replaces every logo in {printer}, including those stored by other programs. They \
+         cannot be saved first. Rongta recommends at most 10 changes a day."
+    )
+}
 
 const MAX_FOLDER_ENTRIES: usize = 256;
 

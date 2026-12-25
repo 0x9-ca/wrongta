@@ -50,16 +50,8 @@ pub(super) fn send(
     for frame in &frames {
         out!("  {}", rongta_app::hex_text(frame));
     }
-    out!("The bytes are the ones Rongta's PrinterTool sends.");
-    match group.confirmed() {
-        Some(confirmed) => out!(
-            "{confirmed} Not tested: whether the value stays after the printer is switched off."
-        ),
-        None => out!("They are not yet confirmed on the RP332."),
-    }
-    out!(
-        "The printer cannot report these values back, so note the old values (self-test page) first."
-    );
+    out!("{}", group.evidence());
+    out!("{}", ConfigGroup::NOTE_OLD_VALUES);
     warning!("{}", group.warning());
     for hint in app.settings.group_hints(group) {
         warning!("{hint}");

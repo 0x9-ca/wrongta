@@ -86,20 +86,6 @@ pub(crate) fn dropped_file(ctx: &egui::Context, actions: &mut Vec<PageAction>) -
     files.into_iter().next()
 }
 
-/// Whether this program must leave the user's own files alone. The designs
-/// and the logo copies are in a folder that every program of the user can
-/// change. While this program has administrator rights and the others do not,
-/// one of them could redirect the folder and have other files read or changed.
-#[cfg(windows)]
-pub(crate) fn user_files_blocked() -> bool {
-    rongta_app::elevate::shares_profile_with_unelevated().unwrap_or(true)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn user_files_blocked() -> bool {
-    false
-}
-
 /// `<stem>.txt` in `folder`, or the first `<stem>-<number>.txt` that is not
 /// taken.
 pub(crate) fn free_name(folder: &Path, stem: &str) -> PathBuf {

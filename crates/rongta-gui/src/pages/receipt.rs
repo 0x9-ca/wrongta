@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui;
+use rongta_app::elevate::user_files_blocked;
 use rongta_app::user_files::{self, Readers, WriteMode};
 use rongta_escpos::receipt::{Data, Options, Receipt, Template, TemplateError};
 use rongta_escpos::render::{self, render};
@@ -22,7 +23,7 @@ use rongta_escpos::Bitmap;
 use rongta_image::values::{Table, Values};
 use rongta_image::{files, logo, ImageOptions};
 
-use super::files::{dropped_file, file_field, full_path, user_files_blocked};
+use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
 use super::{
     ask, check_print, choice, counted, dpi, fail, hint, labelled, main_button, page_head, send,

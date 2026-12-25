@@ -91,29 +91,18 @@ impl Simulated {
             job(1, "Receipt 1041", 400, PRINTING),
             job(2, "Receipt 1042", 150, 0),
         ];
-        Simulated::new(Facts {
-            printer: String::new(),
-            presence: diagnose::Presence::Found,
-            network: false,
-            usb_port: Some("USB001".into()),
-            serial_conflict: false,
-            blocked_usb_ids: Vec::new(),
-            spooler: diagnose::Spooler::Running,
-            queues: Ok(vec![QueueFacts {
-                queue: Queue {
-                    name: "Demo receipts".into(),
-                    driver: "Rongta Receipt 80mm".into(),
-                    ports: vec!["USB001".into()],
-                    jobs: 2,
-                    ..Queue::default()
-                },
-                jobs: Ok(jobs),
-            }]),
-            default_printer: Some("Demo receipts".into()),
-            status: StatusFact::NotAsked,
+        const QUEUE: &str = "Demo receipts";
+        let mut facts = Facts {
+            default_printer: Some(QUEUE.into()),
             elevated: Some(false),
             now,
-        })
+            ..Facts::simulated("", QUEUE)
+        };
+        for entry in facts.queues.iter_mut().flatten() {
+            entry.queue.jobs = 2;
+            entry.jobs = Ok(jobs.clone());
+        }
+        Simulated::new(facts)
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Facts> {

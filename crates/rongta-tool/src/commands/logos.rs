@@ -28,16 +28,11 @@ pub(crate) fn logos(cli: &Cli, target: &Target, action: &LogosAction) -> Outcome
     }
 }
 
-/// The copies are created, renamed and deleted in the user's profile. With
-/// administrator rights, a program that runs without them could redirect that
-/// folder and have other files changed. A change of the logos without their
-/// copies would leave an outdated list, so all of it is refused then.
+/// The copies are in the user's profile. A change of the logos without their
+/// copies would leave an outdated list, so all of it is refused when this
+/// program must leave that folder alone.
 fn check_rights() -> Outcome {
-    #[cfg(windows)]
-    let unsafe_here = rongta_app::elevate::shares_profile_with_unelevated().unwrap_or(true);
-    #[cfg(not(windows))]
-    let unsafe_here = false;
-    if unsafe_here {
+    if rongta_app::elevate::user_files_blocked() {
         return Err(
             "nothing was done: this terminal has administrator rights, and the copies of the \
              logos are in a folder that programs without these rights can change. Run the \
@@ -200,9 +195,8 @@ fn change(
     let printer = device.app.require_printer()?.port_name.clone();
     if !yes {
         detail!(
-            "This replaces every logo in {printer}, including those stored by other programs. \
-             They cannot be saved first. Rongta recommends at most 10 changes a day. Keep the \
-             printer switched on until the command ends."
+            "{} Keep the printer switched on until the command ends.",
+            stored_logos::change_warning(&printer)
         );
     }
     consent(&format!("{question} [y/N] "), yes)?;

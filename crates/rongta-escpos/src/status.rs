@@ -156,6 +156,11 @@ pub struct StatusReport {
 }
 
 impl StatusReport {
+    /// Whether a sensor reports it or the printer has stopped because of it.
+    pub fn paper_out(&self) -> bool {
+        self.paper.paper_end || self.offline.paper_end
+    }
+
     /// One-line human-readable summary.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -167,7 +172,7 @@ impl StatusReport {
         if self.offline.cover_open {
             parts.push("cover open");
         }
-        if self.paper.paper_end || self.offline.paper_end {
+        if self.paper_out() {
             parts.push("paper out");
         } else if self.paper.near_end {
             parts.push("paper near end");

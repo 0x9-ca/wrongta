@@ -254,8 +254,7 @@ pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
 pub struct Loaded {
     /// The values that could be used, defaults for the rest.
     pub settings: PrinterSettings,
-    /// The settings whose value came from the file. A front end that adds a
-    /// file to the settings it shows takes over these and leaves the others.
+    /// The settings whose value came from the file.
     pub present: Vec<&'static str>,
     /// What is wrong with the file, in the order it was found. Saving the
     /// settings over the file would lose what these lines hold.
@@ -264,6 +263,22 @@ pub struct Loaded {
     /// these settings now. Every profile of 0.3.0 and earlier has some;
     /// nothing is wrong with the file.
     pub notes: Vec<String>,
+}
+
+impl Loaded {
+    /// `current` with the values of the file. A file can hold only some
+    /// settings, for example an export without the Wi-Fi key. The others keep
+    /// the value they have.
+    pub fn merged_into(&self, current: &PrinterSettings) -> PrinterSettings {
+        let mut merged = current.clone();
+        for id in &self.present {
+            if let Some(value) = self.settings.get(id) {
+                // It was valid in the file, so it is valid here.
+                let _ = merged.set(id, value.clone());
+            }
+        }
+        merged
+    }
 }
 
 /// Messages about one file, with a limit: a wrong file can have a million bad
