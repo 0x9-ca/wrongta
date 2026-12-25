@@ -837,5 +837,7 @@ The repository has the source code and these documents:
   where, ports, the property page, upgrade details
 * [docs/reverse-engineering.md](docs/reverse-engineering.md): findings about the
   original programs
+* [docs/audit-findings.md](docs/audit-findings.md): the findings of the audit of
+  version 0.4.0, and which are still open
 * [docs/ui-readability.md](docs/ui-readability.md): sizes, colours and text scaling of
   the window
