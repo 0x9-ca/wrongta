@@ -10,6 +10,7 @@ mod inspect;
 mod install;
 mod jobs;
 mod layout;
+mod logos;
 mod print;
 mod printers;
 mod queue_settings;
@@ -61,6 +62,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Beep(args) => actions::beep(cli, target, args),
         Command::Send(args) => actions::send(cli, target, args),
         Command::Query(args) => device::query(cli, target, args),
+        Command::Logos { action } => logos::logos(cli, target, action),
         Command::Decode(source) => inspect::decode(source),
         Command::Render(args) => inspect::render(args),
         Command::Monitor { action } => uninstall::monitor(action),

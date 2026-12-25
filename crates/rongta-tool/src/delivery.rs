@@ -1,6 +1,9 @@
 //! The last step of every command that sends data: send it, or do what
 //! `--dry-run` and `--output` ask for instead.
 
+use rongta_app::sim::{demo_printers, Sim, SimBackend, SimState};
+use rongta_app::{default_settings_dir, App, Backend};
+
 use crate::cli::{Cli, SendOptions};
 use crate::error::Outcome;
 use crate::files;
@@ -53,6 +56,21 @@ pub(crate) fn divert(
         note!("{} bytes, nothing was sent", data.len());
     }
     Ok(())
+}
+
+/// The bytes that `operation` sends to a printer. It runs with a made-up one,
+/// so that a command without a printer writes exactly what it would send.
+pub(crate) fn record(
+    operation: impl FnOnce(&mut App, &mut dyn Backend) -> Result<(), String>,
+) -> Outcome<Vec<u8>> {
+    let printers: Vec<_> = demo_printers().into_iter().take(1).collect();
+    let sim = Sim::new(SimState::Ok);
+    let mut app = App::new(default_settings_dir());
+    app.printers = printers.clone();
+    app.selected = Some(0);
+    let port = app.require_printer()?.port_name.clone();
+    operation(&mut app, &mut SimBackend::with(printers, sim.clone()))?;
+    Ok(sim.written(&port))
 }
 
 /// Send `data`, which was checked, in one piece.

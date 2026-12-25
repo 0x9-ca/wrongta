@@ -3,11 +3,13 @@
 //! A subcommand's argument must not have the name of a global option. clap
 //! would store both under one id (there is a test for that).
 
+mod logos;
 mod print;
 mod queues;
 mod send;
 mod settings;
 
+pub(crate) use logos::*;
 pub(crate) use print::*;
 pub(crate) use queues::*;
 pub(crate) use send::*;
@@ -199,6 +201,15 @@ pub(crate) enum Command {
     /// Print the name of a printer in large letters, to find out which of
     /// several printers it is.
     NameSlip(NameSlipArgs),
+    /// The logos in the memory of the printer: print, upload, export, clear.
+    ///
+    /// A stored logo prints fast, and templates print it with `@logo 1`. The
+    /// printer cannot list its logos, so copies of the last upload are kept on
+    /// this PC.
+    Logos {
+        #[command(subcommand)]
+        action: LogosAction,
+    },
     /// Initialize the printer (ESC @).
     Init(SendOptions),
     /// Feed paper and cut.
@@ -447,6 +458,7 @@ impl Command {
             Command::Info | Command::Id => Accepts::PRINTER,
             Command::Gui { .. } | Command::SupportReport { .. } => Accepts::USB,
             Command::Settings(args) => args.action.accepts(),
+            Command::Logos { action } => action.accepts(),
             Command::Status
             | Command::Query(_)
             | Command::Check(_)
@@ -766,7 +778,7 @@ mod tests {
     fn negative_values_are_values_and_known_options_are_options() {
         let args = ["settings", "set", "black_mark_print_position", "-20", "density", "3", "--apply"];
         let Command::Settings(SettingsArgs {
-            action: SettingsAction::Set { pairs, apply },
+            action: SettingsAction::Set { pairs, apply, .. },
             ..
         }) = parse(&args).unwrap().command
         else {

@@ -8,7 +8,7 @@ use rongta_settings::ConfigGroup;
 
 use super::Profile;
 use crate::ask::consent_by_name;
-use crate::cli::group_name;
+use crate::cli::{group_name, SendOptions};
 use crate::error::{Failure, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, note, out, warning};
@@ -24,10 +24,18 @@ pub(super) fn check_confirmation(group: ConfigGroup, confirm: Option<ConfigGroup
     Ok(())
 }
 
-pub(super) fn send(profile: &mut Profile, group: ConfigGroup, confirmed: bool) -> Outcome {
+pub(super) fn send(
+    profile: &mut Profile,
+    group: ConfigGroup,
+    confirmed: bool,
+    options: &SendOptions,
+) -> Outcome {
     let app = &profile.device.app;
-    let printer = app.require_printer()?.port_name.clone();
     let frames = app.settings.group_frames(group)?;
+    if options.diverts() {
+        return profile.divert(options, &frames.concat());
+    }
+    let printer = app.require_printer()?.port_name.clone();
     let values: Vec<Json> = group
         .ids()
         .iter()

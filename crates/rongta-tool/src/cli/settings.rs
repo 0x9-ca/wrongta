@@ -4,6 +4,7 @@ use clap::{Args, Subcommand};
 use rongta_settings::ConfigGroup;
 
 use super::queues::PrinterQueue;
+use super::SendOptions;
 use crate::target::Accepts;
 
 #[derive(Args)]
@@ -53,13 +54,20 @@ pub(crate) enum SettingsAction {
         pairs: Vec<String>,
         /// Also send the profile's mode settings to the printer. A mode that
         /// belongs to the queue is sent too, without saving it. Only modes
-        /// with an ESC/POS command support this option.
+        /// with an ESC/POS command support this option. With --output or
+        /// --dry-run nothing is saved either.
         #[arg(long)]
         apply: bool,
+        #[command(flatten)]
+        options: SendOptions,
     },
     /// Send the profile's mode settings to the printer. They last until the
     /// next job or until the printer is switched off.
-    Apply,
+    ///
+    /// Saved settings belong to a printer. With --output or --dry-run the
+    /// connected printers are still listed to find them, unless --default is
+    /// given.
+    Apply(SendOptions),
     /// Send one group of values into the printer's own configuration.
     ///
     /// Shows the values, the exact bytes and a warning first, and then asks
@@ -74,6 +82,8 @@ pub(crate) enum SettingsAction {
         /// group.
         #[arg(long, value_name = "GROUP", value_parser = parse_group)]
         confirm: Option<ConfigGroup>,
+        #[command(flatten)]
+        options: SendOptions,
     },
     /// Show what differs from the built-in defaults, from a file, or from
     /// the settings of another printer.
@@ -142,7 +152,7 @@ impl SettingsAction {
             SettingsAction::List
             | SettingsAction::Get { .. }
             | SettingsAction::Set { .. }
-            | SettingsAction::Apply
+            | SettingsAction::Apply(_)
             | SettingsAction::Diff { .. }
             | SettingsAction::Import { .. }
             | SettingsAction::Export { .. }
@@ -221,7 +231,7 @@ mod tests {
             Ok(Cli {
                 command:
                     Command::Settings(SettingsArgs {
-                        action: SettingsAction::SendGroup { group, confirm },
+                        action: SettingsAction::SendGroup { group, confirm, .. },
                         ..
                     }),
                 ..

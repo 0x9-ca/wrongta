@@ -437,7 +437,7 @@ pub(crate) enum ImageWidth {
     Percent(u8),
 }
 
-fn image_width(text: &str) -> Result<ImageWidth, String> {
+pub(super) fn image_width(text: &str) -> Result<ImageWidth, String> {
     let width = match text.strip_suffix('%') {
         Some(share) => share
             .parse()

@@ -4,7 +4,7 @@ use rongta_settings::{parse_value, Apply, QueueStore, SettingDef, SettingValue};
 
 use super::show::{find, group_of, purpose};
 use super::Profile;
-use crate::cli::group_name;
+use crate::cli::{group_name, SendOptions};
 use crate::error::{Failure, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, note, out};
@@ -77,7 +77,7 @@ fn check_can_set(def: &SettingDef, apply: bool) -> Result<(), String> {
     })
 }
 
-pub(super) fn set(profile: &mut Profile, changes: &Changes) -> Outcome {
+pub(super) fn set(profile: &mut Profile, changes: &Changes, options: &SendOptions) -> Outcome {
     for (def, value) in &changes.pairs {
         profile.app().set_setting(def.id, value.clone())?;
     }
@@ -87,6 +87,9 @@ pub(super) fn set(profile: &mut Profile, changes: &Changes) -> Outcome {
         .apply
         .then(|| mode_commands(profile, changes))
         .transpose()?;
+    if let Some(data) = data.as_ref().filter(|_| options.diverts()) {
+        return profile.divert(options, data);
+    }
 
     let (queue, own): (Vec<_>, Vec<_>) = changes.pairs.iter().partition(|(def, _)| def.in_queue());
     if !own.is_empty() {
@@ -154,7 +157,10 @@ fn mode_commands(profile: &Profile, changes: &Changes) -> Result<Vec<u8>, String
 }
 
 /// Send the mode settings of the profile.
-pub(super) fn apply(profile: &mut Profile) -> Outcome {
+pub(super) fn apply(profile: &mut Profile, options: &SendOptions) -> Outcome {
+    if options.diverts() {
+        return profile.divert(options, &profile.device.app.settings.to_escpos());
+    }
     let printer = profile.app().require_printer()?.port_name.clone();
     profile
         .device

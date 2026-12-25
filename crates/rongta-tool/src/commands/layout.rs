@@ -235,23 +235,7 @@ pub(crate) fn pdf417(cli: &Cli, target: &Target, args: &Pdf417Args) -> Outcome {
 
 pub(crate) fn image(cli: &Cli, target: &Target, args: &ImageArgs) -> Outcome {
     args.paper.check()?;
-    let paper = args.paper.width_dots();
-    let width = match args.width {
-        Some(ImageWidth::Dots(dots)) if dots > paper => {
-            return Err(format!(
-                "the picture does not fit: the paper has {paper} dots. The largest that fits is \
-                 --width {paper}"
-            )
-            .into())
-        }
-        Some(ImageWidth::Dots(dots)) => Some(dots),
-        Some(ImageWidth::Percent(share)) => Some((paper as u32 * u32::from(share) / 100) as u16),
-        None => None,
-    };
-    let options = ImageOptions {
-        fit: width.map_or(Fit::Shrink, |dots| Fit::Width(dots.into())),
-        ..args.dots.options(paper)
-    };
+    let options = image_options(&args.dots, args.width, args.paper.width_dots())?;
     let picture = dots(&args.image, &options)?;
     output::document(object! {
         "width_dots" => picture.width(),
@@ -278,18 +262,34 @@ pub(super) fn dots(file: &str, options: &ImageOptions) -> Outcome<Bitmap> {
     Ok(Bitmap::new(width, raster.into_rows()).map_err(|e| e.to_string())?)
 }
 
-impl DotOptions {
-    pub(super) fn options(&self, max_width: u16) -> ImageOptions {
-        ImageOptions {
-            invert: self.invert,
-            trim: self.trim,
-            rotate: Rotation::from_degrees(self.rotate).unwrap_or_default(),
-            brightness: self.brightness,
-            contrast: self.contrast,
-            dither: self.dither,
-            ..ImageOptions::for_dots(max_width.into())
+/// How to convert a picture for paper with `paper` dots.
+pub(super) fn image_options(
+    dots: &DotOptions,
+    width: Option<ImageWidth>,
+    paper: u16,
+) -> Outcome<ImageOptions> {
+    let width = match width {
+        Some(ImageWidth::Dots(dots)) if dots > paper => {
+            return Err(format!(
+                "the picture does not fit: the paper has {paper} dots. The largest that fits is \
+                 --width {paper}"
+            )
+            .into())
         }
-    }
+        Some(ImageWidth::Dots(dots)) => Some(u32::from(dots)),
+        Some(ImageWidth::Percent(share)) => Some(u32::from(paper) * u32::from(share) / 100),
+        None => None,
+    };
+    Ok(ImageOptions {
+        fit: width.map_or(Fit::Shrink, Fit::Width),
+        invert: dots.invert,
+        trim: dots.trim,
+        rotate: Rotation::from_degrees(dots.rotate).unwrap_or_default(),
+        brightness: dots.brightness,
+        contrast: dots.contrast,
+        dither: dots.dither,
+        ..ImageOptions::for_dots(paper.into())
+    })
 }
 
 impl PaperOptions {

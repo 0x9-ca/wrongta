@@ -16,7 +16,8 @@ use rongta_app::backup::SettingChange;
 use rongta_app::{default_settings_dir, App, ProfileState, SavedProfile};
 use rongta_usb::{DeviceId, UsbPrinter, PORT_PREFIX};
 
-use crate::cli::{Cli, SettingsAction, SettingsArgs};
+use crate::cli::{Cli, SendOptions, SettingsAction, SettingsArgs};
+use crate::delivery::divert;
 use crate::error::{Failure, Kind, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, note, out, warning};
@@ -45,18 +46,33 @@ pub(crate) fn settings(cli: &Cli, target: &Target, args: &SettingsArgs) -> Outco
             let profile = Profile::open(cli, target, whose)?;
             files::diff(&profile, target, other.as_ref(), printer.as_deref())
         }
-        SettingsAction::Set { pairs, apply } => {
+        SettingsAction::Set {
+            pairs,
+            apply,
+            options,
+        } => {
+            options.check()?;
+            if options.diverts() && !apply {
+                return Err(Failure::usage(
+                    "--output and --dry-run need --apply, because `set` sends nothing without it",
+                ));
+            }
             let changes = change::Changes::parse(pairs, *apply)?;
-            change::set(&mut Profile::open(cli, target, whose)?, &changes)
+            change::set(&mut Profile::open(cli, target, whose)?, &changes, options)
         }
-        SettingsAction::Apply => change::apply(&mut Profile::open(cli, target, whose)?),
-        SettingsAction::SendGroup { group, confirm } => {
+        SettingsAction::Apply(options) => {
+            options.check()?;
+            change::apply(&mut Profile::open(cli, target, whose)?, options)
+        }
+        SettingsAction::SendGroup {
+            group,
+            confirm,
+            options,
+        } => {
+            options.check()?;
             group::check_confirmation(*group, *confirm)?;
-            group::send(
-                &mut Profile::open(cli, target, whose)?,
-                *group,
-                confirm.is_some(),
-            )
+            let mut profile = Profile::open(cli, target, whose)?;
+            group::send(&mut profile, *group, confirm.is_some(), options)
         }
         SettingsAction::Save => {
             let mut profile = Profile::open(cli, target, whose)?;
@@ -95,11 +111,15 @@ enum Whose {
 
 impl Whose {
     fn new(target: &Target, args: &SettingsArgs) -> Outcome<Self> {
-        let printer = match args.action {
-            SettingsAction::Apply
-            | SettingsAction::Load
-            | SettingsAction::SendGroup { .. }
-            | SettingsAction::Set { apply: true, .. } => true,
+        let printer = match &args.action {
+            SettingsAction::Load => true,
+            SettingsAction::Apply(options)
+            | SettingsAction::SendGroup { options, .. }
+            | SettingsAction::Set {
+                apply: true,
+                options,
+                ..
+            } => !options.diverts(),
             SettingsAction::Describe { .. }
             | SettingsAction::Validate { .. }
             | SettingsAction::List
@@ -219,6 +239,16 @@ impl Profile {
             "printer" => self.port(),
             "profile" => self.device.app.settings_source().map(|p| p.display().to_string()),
         });
+    }
+
+    /// Do what `options` ask for in place of sending `data`, which these
+    /// settings gave.
+    fn divert(&self, options: &SendOptions, data: &[u8]) -> Outcome {
+        self.document();
+        if options.output.as_deref() != Some("-") {
+            note!("settings: {}", self.source());
+        }
+        divert(options, data, |_| Ok(()))
     }
 
     /// Store the settings: in the printer's file, or in the default profile.
