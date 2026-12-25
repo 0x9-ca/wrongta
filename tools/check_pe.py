@@ -146,6 +146,8 @@ def version_strings(block):
             key_end = start + 6
             while block[key_end:key_end + 2] != b"\0\0":
                 key_end += 2
+                if key_end >= start + length:
+                    raise ValueError("the version information is damaged")
             key = block[start + 6:key_end].decode("utf-16-le")
             value = align(key_end + 2)
             yield key, value, value_length * (2 if is_text else 1), start + length

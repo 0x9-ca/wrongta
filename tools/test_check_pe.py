@@ -179,8 +179,10 @@ class CheckPe(unittest.TestCase):
         pe = Pe()
         pe.resources[16] = version_block(FileVersion="1.2.3")
         self.assert_problem("ProductVersion is None", pe)
-        pe.resources[16] = pe.resources[16][:-20]
-        self.assert_problem("damaged", pe)
+        for damaged in (pe.resources[16][:-20],
+                        struct.pack("<HHH", 20, 0, 1) + b"A" * 14):  # a name without an end
+            pe.resources[16] = damaged
+            self.assert_problem("damaged", pe)
 
     def test_unreadable_files(self):
         good = Pe().build()
