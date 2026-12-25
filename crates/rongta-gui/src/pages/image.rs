@@ -17,7 +17,7 @@ use super::preview::Preview;
 use super::text::align_choice;
 use super::{
     check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send, send_button,
-    split, untested, warn, PageAction, PageEnv, Worker,
+    sentence, split, untested, warn, PageAction, PageEnv, Worker,
 };
 
 /// The size of the picture on paper.
@@ -226,7 +226,7 @@ impl ImagePage {
             return;
         };
         self.loader.start(ctx, env.synchronous, move || {
-            let image = Arc::new(logo::load(&path)?);
+            let image = Arc::new(logo::load(&path).map_err(|e| sentence(&e))?);
             Ok(Picture { name, image })
         });
     }
@@ -543,7 +543,7 @@ mod tests {
         desk.click("Open picture");
         let text = desk.text();
         assert!(
-            text.contains(&format!("cannot open {}", missing.display())),
+            text.contains(&format!("Cannot open {}", missing.display())),
             "{text}"
         );
         assert_eq!(rasters(&desk.print()).len(), 1);

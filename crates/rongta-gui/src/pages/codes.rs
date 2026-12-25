@@ -15,8 +15,8 @@ use rongta_escpos::{
 use super::preview::Preview;
 use super::text::{align_choice, begin, push_text, Ending};
 use super::{
-    choice, hint, labelled, main_button, page_head, send, send_button, split, untested, warn,
-    PageAction, PageEnv,
+    choice, hint, labelled, main_button, page_head, send, send_button, sentence, split, untested,
+    warn, PageAction, PageEnv,
 };
 
 /// Phones have trouble with a QR code whose modules are smaller than this.
@@ -217,13 +217,6 @@ fn field(ui: &mut egui::Ui, name: &str, edit: egui::TextEdit<'_>) {
 
 fn line_field(ui: &mut egui::Ui, name: &str, text: &mut String) {
     field(ui, name, egui::TextEdit::singleline(text));
-}
-
-/// A message of the library with a capital letter and a full stop.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    let first = chars.next().map(|c| c.to_ascii_uppercase());
-    first.into_iter().chain(chars).chain(['.']).collect()
 }
 
 /// An error of the command builder in the words of this page.
@@ -719,6 +712,9 @@ impl QrForm {
                 Ok(self.text.clone())
             }
             QrContent::Wifi => {
+                if self.network.is_empty() {
+                    return Err("Type the name of the network.".into());
+                }
                 let security = match self.encryption {
                     Encryption::Wpa => WifiSecurity::Wpa(&self.password),
                     Encryption::Wep => WifiSecurity::Wep(&self.password),
@@ -1122,7 +1118,7 @@ mod tests {
             });
             let e = empty.bytes(576).unwrap_err();
             assert!(
-                e.ends_with('.') && !e.starts_with(char::is_lowercase),
+                e.ends_with('.') && !e.starts_with(char::is_lowercase) && !e.contains("empty"),
                 "{e}"
             );
         }

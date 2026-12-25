@@ -57,7 +57,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             }
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
-            other => return Err(format!("unknown argument: {other}")),
+            option if option.starts_with('-') => {
+                return Err(format!(
+                    "unknown argument: {option}\nwrongta-gui --help lists the options"
+                ))
+            }
+            // Dropped on the icon of the program, for example.
+            file => {
+                return Err(format!(
+                    "unknown argument: {file}\nTo open a file, start the program without it and \
+                     drop the file on the page that is to use it."
+                ))
+            }
         }
     }
     Ok(if self_check {
@@ -117,7 +128,10 @@ mod tests {
             (&["--demo", "--help"], Ok(Command::Help)),
             (
                 &["--no-such-option"],
-                Err("unknown argument: --no-such-option".into()),
+                Err(
+                    "unknown argument: --no-such-option\nwrongta-gui --help lists the options"
+                        .into(),
+                ),
             ),
             (
                 &["--port"],
@@ -138,10 +152,9 @@ mod tests {
     fn an_argument_that_is_not_unicode_is_unknown() {
         use std::os::unix::ffi::OsStringExt;
         let name = OsString::from_vec(b"logo\xff.png".to_vec());
-        assert_eq!(
-            parse([name]),
-            Err("unknown argument: logo\u{fffd}.png".into())
-        );
+        let error = parse([name]).unwrap_err();
+        assert!(error.starts_with("unknown argument: logo\u{fffd}.png\n"));
+        assert!(error.contains("drop the file on the page"));
     }
 
     #[test]

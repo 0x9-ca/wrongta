@@ -385,6 +385,13 @@ pub(crate) fn question<T: Copy>(
     answer.or_else(|| response.should_close().then_some(None))
 }
 
+/// A message of a library with a capital letter and a full stop.
+pub(crate) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(chars).chain(['.']).collect()
+}
+
 /// "1 queue" or "2 queues".
 pub(crate) fn counted(count: usize, noun: &str) -> String {
     let end = if count == 1 { "" } else { "s" };

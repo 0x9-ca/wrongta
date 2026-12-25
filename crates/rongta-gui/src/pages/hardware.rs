@@ -131,7 +131,10 @@ impl HardwarePage {
             let _ = beep.beep(self.beeps, self.beep_length);
             press(ui, "Beep now", None, beep);
         });
-        hint(ui, "Not every printer has a beeper.");
+        hint(
+            ui,
+            "1 is the shortest beep, 9 the longest. Not every printer has a beeper.",
+        );
     }
 }
 

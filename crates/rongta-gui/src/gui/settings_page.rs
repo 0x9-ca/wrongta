@@ -508,7 +508,11 @@ impl RongtaGui {
         {
             self.request_reload();
         }
-        if ui.button("Defaults").clicked() {
+        if ui
+            .button("Defaults")
+            .on_hover_text("Fills in the default values. Nothing is saved until you press Save.")
+            .clicked()
+        {
             self.reset_settings();
         }
         if self.app.has_unsaved_changes() {
