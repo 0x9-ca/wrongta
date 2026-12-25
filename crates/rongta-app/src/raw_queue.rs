@@ -12,6 +12,8 @@
 //! * A queue gives no answers back, so nothing can be read from the printer.
 //! * Success means that Windows took the document. It can still wait behind
 //!   others, or stop because the paper is out (see [`jobs`](crate::jobs)).
+//! * The calls to Windows have no time limit, so a window should not make
+//!   them on its own thread.
 //! * The queue can belong to any printer, so [`App`](crate::App) refuses
 //!   everything that changes the settings or the logos stored in a printer.
 //!
@@ -47,7 +49,9 @@ const CHUNK: usize = 64 * 1024;
 /// promise that nothing came out.
 ///
 /// Data with `1F 77` as a command is refused, as in
-/// [`App::write`](crate::App::write).
+/// [`App::write`](crate::App::write). Other commands are not looked for, also
+/// not those that change what a printer has stored: a caller must follow
+/// [`guard::Report::policy`](rongta_escpos::guard::Report::policy) itself.
 pub fn send(queue: &str, document: &str, data: &[u8]) -> Result<u32, String> {
     crate::check_data(data)?;
     platform::send(queue, document, data)
@@ -78,11 +82,11 @@ fn no_answers(queue: &str) -> String {
 /// [`jobs::queues`](crate::jobs::queues).
 pub struct QueueBackend {
     queue: String,
-    send: Send,
+    send: SendDocument,
 }
 
 /// [`send`], or its stand-in in tests.
-type Send = fn(&str, &str, &[u8]) -> Result<u32, String>;
+type SendDocument = fn(&str, &str, &[u8]) -> Result<u32, String>;
 
 impl QueueBackend {
     pub fn new(queue: String) -> Self {
@@ -120,7 +124,7 @@ impl Backend for QueueBackend {
 struct QueueConnection {
     path: String,
     queue: String,
-    send: Send,
+    send: SendDocument,
 }
 
 impl Connection for QueueConnection {
