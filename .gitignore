@@ -17,3 +17,13 @@
 
 # Python bytecode
 __pycache__/
+
+# Private keys and passwords, for example the exported signing certificate
+*.pfx
+*.p12
+*.pvk
+.env
+
+# Local agent settings, skills and worktrees
+/.claude/
+/.agents/
