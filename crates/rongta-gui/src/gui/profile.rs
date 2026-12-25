@@ -301,11 +301,18 @@ impl RongtaGui {
         self.app.log.extend(notes.chain(problems));
     }
 
-    /// Use the settings of a file the user agreed to. They are not saved.
-    pub(super) fn apply_import(&mut self, import: Import) {
-        self.app.settings = import.settings.clone();
+    /// Show `settings` as changes that are not saved. They are the ones shown
+    /// now with some other values, so a save treats them like typed changes:
+    /// what another program changed in the file meanwhile stays.
+    pub(super) fn fill_in_settings(&mut self, settings: PrinterSettings) {
+        self.app.settings = settings;
         self.app.dirty = true;
         self.clear_setting_edits();
+    }
+
+    /// Use the settings of a file the user agreed to. They are not saved.
+    pub(super) fn apply_import(&mut self, import: Import) {
+        self.fill_in_settings(import.settings.clone());
         let count = import.notes.len();
         let mut message = format!(
             "Wrongta imported {} without saving the changes.",

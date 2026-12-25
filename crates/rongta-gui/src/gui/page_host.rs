@@ -83,8 +83,17 @@ simple_pages!(
     HardwarePage,
     RawPage,
     Documents,
-    CopySetup,
 );
+
+impl Page for CopySetup {
+    fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
+        CopySetup::show(self, ui, env)
+    }
+
+    fn refreshed(&mut self, _error: Option<&str>) {
+        CopySetup::refreshed(self);
+    }
+}
 
 impl Page for ReceiptPage {
     fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
@@ -342,15 +351,12 @@ impl RongtaGui {
         }
     }
 
-    /// Show `settings` as changes that are not saved.
     fn load_page_settings(&mut self, settings: rongta_settings::PrinterSettings) {
         if let Err(e) = self.app.require_printer() {
             self.toast(e, false);
             return;
         }
-        self.pending_group = None;
-        self.app.replace_settings(settings);
-        self.clear_setting_edits();
+        self.fill_in_settings(settings);
         self.toast(
             "The printer settings are filled in. Save them there to keep them.",
             true,

@@ -493,6 +493,35 @@ fn a_setup_is_copied_from_one_printer_to_another() {
     window.click("Open the printer settings");
     assert!(window.gui.tab == Tab::Settings && window.gui.listed_page().is_none());
     window.click("Save");
-    assert!(window.gui.app.settings_path(&window.port(1)).exists());
+    let path = window.gui.app.settings_path(&window.port(1));
+    let first = std::fs::read_to_string(&path).unwrap();
+    assert!(first.contains("density=7"), "{first}");
+
+    // Another program changes a value that the setup does not, after the
+    // setup was filled in. Saving keeps it, as it does after typed changes.
+    window
+        .gui
+        .edit_setting("density", SettingValue::Number(2))
+        .unwrap();
+    assert!(window.gui.save_settings());
+    window.open("Settings", "Copy a setup");
+    for index in [0, 1] {
+        window.gui.request_select(index);
+        window.look();
+    }
+    window.click("Load into the printer settings");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("network_port=9100", "network_port=9101"),
+    )
+    .unwrap();
+    window.click("Open the printer settings");
+    window.click("Save");
+    let second = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        second,
+        first.replace("network_port=9100", "network_port=9101")
+    );
     let _ = std::fs::remove_dir_all(&window.gui.app.settings_dir);
 }

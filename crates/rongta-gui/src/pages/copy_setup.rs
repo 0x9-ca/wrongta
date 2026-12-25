@@ -154,13 +154,17 @@ impl CopySetup {
         actions
     }
 
+    /// The printers and queues were read again, so this page does it as well.
+    pub(crate) fn refreshed(&mut self) {
+        self.visits = Visits::default();
+    }
+
     /// Read the queue of the selected printer when the page is opened and
     /// when another printer is selected.
     fn follow_printer(&mut self, ctx: &egui::Context, env: &PageEnv) {
         let opened = self.visits.opened(ctx);
         let printer = env.printer.cloned();
         if self.printer.as_ref() != Some(&printer) {
-            self.queue = None;
             self.loaded = None;
             // Asked again for each printer: these can do harm.
             self.with_secrets = false;
@@ -172,6 +176,8 @@ impl CopySetup {
             return;
         }
         self.printer = Some(printer.clone());
+        // What was read earlier can be out of date.
+        self.queue = None;
         let read_queue = self.read_queue;
         // The demo has no queues, and the queue of a network printer cannot
         // be told from others.
@@ -477,8 +483,8 @@ fn groups(changes: &[SettingChange]) -> Vec<&'static str> {
 fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded, actions: &mut Vec<PageAction>) {
     ui.label(
         RichText::new(format!(
-            "The setup is filled in for {}, but it is not saved and the printer does not have it \
-             yet. What is left to do:",
+            "The setup was filled in for {}. That alone neither saves it nor sends it to the \
+             printer. What to do next:",
             env.printer_name
         ))
         .strong(),
@@ -691,7 +697,7 @@ mod tests {
         // What is left to do stays on the page.
         bench.settings = settings;
         let shown = bench.draw(PAGE);
-        assert!(shown.has("it is not saved and the printer does not have it yet"));
+        assert!(shown.has("That alone neither saves it nor sends it"));
         assert!(shown.has("press Save"));
         assert!(shown.has(ConfigGroup::PaperSave.label()));
         assert!(shown.has("Open the Windows queue settings"));
@@ -844,6 +850,39 @@ mod tests {
         let shown = bench.draw(PAGE);
         assert!(shown.has("The printer settings have these values already."));
         assert!(!shown.has("Load into the printer settings"));
+    }
+
+    /// The queue can have changed while another page was shown, and also
+    /// when somebody presses Refresh. Its old settings are not copied then.
+    #[test]
+    fn a_page_opened_again_waits_for_the_queue() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ANSWER: AtomicBool = AtomicBool::new(false);
+        let slow = |printer: &UsbPrinter| {
+            while !ANSWER.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            queue_of(printer)
+        };
+        let known = "the settings of its Windows queue Till";
+        for refresh in [false, true] {
+            ANSWER.store(false, Ordering::SeqCst);
+            let mut bench = Bench::new(queue_of);
+            assert!(bench.draw(PAGE).has(known));
+            bench.page.read_queue = slow;
+            if refresh {
+                bench.page.refreshed();
+            } else {
+                show(&bench.ctx, PAGE, Vec::new(), |_| Vec::new());
+            }
+            let shown = bench.draw_with(PAGE, |env| env.synchronous = false);
+            assert!(shown.has("Reading the settings of the Windows queue..."));
+            assert!(!shown.has(known));
+            ANSWER.store(true, Ordering::SeqCst);
+            while !bench.draw(PAGE).has(known) {
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]
