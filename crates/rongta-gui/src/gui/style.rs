@@ -68,6 +68,9 @@ pub(super) fn apply_style(ctx: &egui::Context) {
         ]
         .into();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        // Nothing fades. egui panics when a scroll bar is pressed while it
+        // fades out of an area that has become empty.
+        style.animation_time = 0.0;
         if style.visuals.dark_mode {
             style.visuals.widgets.noninteractive.fg_stroke.color = TEXT_COLOR;
             style.visuals.weak_text_color = Some(WEAK_TEXT);
@@ -114,6 +117,41 @@ mod tests {
     use super::super::testing::contrast;
     use super::super::text_size::windows_text_size;
     use super::*;
+
+    #[test]
+    fn a_scroll_bar_can_be_pressed_when_its_area_becomes_empty() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let pos = egui::pos2(198.0, 1.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (height, event) in [
+            (900.0, egui::Event::PointerMoved(pos)),
+            (900.0, egui::Event::PointerMoved(pos)),
+            (0.0, egui::Event::PointerMoved(pos)),
+            (0.0, press(true)),
+            (0.0, press(false)),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(200.0, 300.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.allocate_space(egui::vec2(10.0, height)));
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     /// The scale in docs/ui-readability.md meets Fluent's minimum sizes,
     /// and all text has at least 4.5:1 contrast on the panel.
