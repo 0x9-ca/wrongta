@@ -1062,4 +1062,231 @@ mod tests {
         assert!(ini.contains("[OEMFiles]"));
         assert!(ini.contains("OEMConfigFile1=wrongta_ui.dll"));
     }
+
+    // -- Complete print jobs ------------------------------------------------
+    //
+    // The tests above look at single commands. These put a whole Windows job
+    // together, as UniDrv does from the GPD, and follow it as a printer would.
+    // Orders and command meanings come from the GPD reference and the ESC/POS
+    // specification; nothing here was compared with a real spool file.
+
+    /// Name, default option and options of every feature.
+    fn features(gpd: &str) -> Vec<(String, String, Vec<String>)> {
+        let value = |line: &str| line.split_once(": ").unwrap().1.to_string();
+        gpd.split("\n*Feature: ")
+            .skip(1)
+            .map(|block| {
+                let body = block.split("\n}\n").next().unwrap();
+                let entry = |key: &'static str| body.lines().filter(move |l| l.starts_with(key));
+                (
+                    body.lines().next().unwrap().to_string(),
+                    value(entry("    *DefaultOption: ").next().unwrap()),
+                    entry("    *Option: ").map(value).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Bytes of a job with `pages` pages of two bands and a gap, all options at
+    /// their defaults except `chosen` (feature, option).
+    fn job(variant: &DriverVariant, gpd: &str, chosen: Option<(&str, &str)>, pages: usize) -> Vec<u8> {
+        let mut options: Vec<(String, String)> = features(gpd)
+            .into_iter()
+            .map(|(feature, default, _)| (feature, default))
+            .collect();
+        let mut paper = variant.paper_width_mm;
+        if let Some((feature, option)) = chosen {
+            options.iter_mut().find(|(f, _)| f == feature).unwrap().1 = option.to_string();
+            if feature == "PaperSize" {
+                paper = option[1..].parse().unwrap();
+            }
+        }
+        // (section, number, bytes) of every command the options select.
+        let mut ordered: Vec<(String, u32, Vec<u8>)> = commands(gpd)
+            .into_iter()
+            .filter(|cmd| match cmd.path.as_slice() {
+                [feature, option, _] => options.iter().any(|(f, o)| {
+                    *feature == format!("Feature: {f}") && *option == format!("Option: {o}")
+                }),
+                _ => true,
+            })
+            .filter_map(|cmd| {
+                let (section, number) = cmd.order.as_deref()?.split_once('.')?;
+                Some((section.to_string(), number.parse().unwrap(), cmd.bytes()))
+            })
+            .collect();
+        ordered.sort_by_key(|(_, number, _)| *number);
+        let section = |name: &str| -> Vec<u8> {
+            let of_section = ordered.iter().filter(|(section, ..)| section == name);
+            of_section.flat_map(|(_, _, bytes)| bytes.clone()).collect()
+        };
+        let row_bytes = dots_for(paper, variant.dpi).div_ceil(8) as usize;
+        let mut band = CMD_RASTER.to_vec();
+        band.extend((row_bytes as u16).to_le_bytes());
+        band.extend(u16::from(BAND_ROWS).to_le_bytes());
+        // Data that would be commands if a length were wrong.
+        band.extend([0x1D, 0x56].repeat(row_bytes * usize::from(BAND_ROWS) / 2));
+        let mut out = section("DOC_SETUP");
+        for _ in 0..pages {
+            out.extend(section("PAGE_SETUP"));
+            out.extend(&band);
+            out.extend([0x1B, 0x4A, 255, 0x1B, 0x4A, 9]);
+            out.extend(&band);
+            out.extend(section("PAGE_FINISH"));
+        }
+        out.extend(section("DOC_FINISH"));
+        out
+    }
+
+    /// What a printer with a print head of `head` dots does with a job.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Printed {
+        /// Most dots cut off at the right of a raster row.
+        clipped: u32,
+        cuts: usize,
+        /// Dots fed between the last raster and each cut.
+        feed_before_cut: Vec<u32>,
+        drawer_pulses: usize,
+        beeps: usize,
+        /// The last command moved paper or cut, so nothing waits in a buffer.
+        finished: bool,
+    }
+
+    fn print(stream: &[u8], head: u32) -> Result<Printed, String> {
+        let mut printed = Printed::default();
+        let (mut margin, mut width, mut fed) = (0u32, head, 0u32);
+        let mut at = 0;
+        while at < stream.len() {
+            let rest = &stream[at..];
+            let word = |i: usize| -> Result<u32, String> {
+                let bytes = rest.get(i..i + 2).ok_or(format!("cut off at {at}"))?;
+                Ok(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+            };
+            printed.finished = false;
+            let length = match rest {
+                [0x1B, 0x40, ..] => {
+                    (margin, width) = (0, head);
+                    2
+                }
+                [0x1D, 0x4C, ..] => {
+                    margin = word(2)?;
+                    4
+                }
+                [0x1D, 0x57, ..] => {
+                    width = word(2)?;
+                    4
+                }
+                [0x1D, 0x76, 0x30, 0, ..] => {
+                    let (row_bytes, rows) = (word(4)?, word(6)?);
+                    let area = width.min(head.saturating_sub(margin));
+                    // The last byte of a row can hold unused bits.
+                    let dots = (row_bytes * 8).saturating_sub(area);
+                    printed.clipped = printed.clipped.max(if dots < 8 { 0 } else { dots });
+                    fed = 0;
+                    8 + (row_bytes * rows) as usize
+                }
+                [0x1B, 0x4A, n, ..] => {
+                    fed += u32::from(*n);
+                    printed.finished = true;
+                    3
+                }
+                [0x1D, 0x56, 0 | 1, ..] => {
+                    printed.cuts += 1;
+                    printed.feed_before_cut.push(fed);
+                    printed.finished = true;
+                    3
+                }
+                [0x1B, 0x70, 0 | 1, ..] => {
+                    printed.drawer_pulses += 1;
+                    5
+                }
+                [0x1B, 0x42, ..] => {
+                    printed.beeps += 1;
+                    4
+                }
+                // Modes: ESC t, ESC M, ESC a, GS B, FS &, FS ., ESC c 5.
+                [0x1B, 0x74 | 0x4D | 0x61, ..] | [0x1D, 0x42, ..] => 3,
+                [0x1C, 0x26 | 0x2E, ..] => 2,
+                [0x1B, 0x63, 0x35, ..] => 4,
+                other => {
+                    return Err(format!("unknown {:02X?} at {at}", &other[..other.len().min(4)]))
+                }
+            };
+            at += length;
+        }
+        if at == stream.len() {
+            Ok(printed)
+        } else {
+            Err("the job ends inside a command".into())
+        }
+    }
+
+    #[test]
+    fn a_default_job_prints_its_whole_width_and_cuts_once_per_page() {
+        for (variant, gpd) in all_gpds() {
+            let head = dots_for(variant.paper_width_mm, variant.dpi);
+            for pages in [1, 3] {
+                let stream = job(&variant, &gpd, None, pages);
+                // Modes of an earlier job must not reach this one.
+                assert!(stream.starts_with(&CMD_INIT), "{}", variant.name);
+                let feed = feed_mm_to_dots(11, variant.dpi);
+                assert_eq!(
+                    print(&stream, head),
+                    Ok(Printed {
+                        cuts: pages,
+                        feed_before_cut: vec![feed; pages],
+                        finished: true,
+                        ..Printed::default()
+                    }),
+                    "{}",
+                    variant.name
+                );
+            }
+        }
+    }
+
+    /// Every option of every feature, one at a time.
+    #[test]
+    fn no_option_breaks_a_job() {
+        for (variant, gpd) in all_gpds() {
+            let head = dots_for(variant.paper_width_mm, variant.dpi);
+            for (feature, _, options) in features(&gpd) {
+                for option in &options {
+                    let what = format!("{} {feature} {option}", variant.name);
+                    let number = || option[1..].parse::<u32>().unwrap();
+                    let stream = job(&variant, &gpd, Some((&feature, option)), 2);
+                    let printed = print(&stream, head).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let clipped = match feature.as_str() {
+                        // Known fault: the page does not get narrower with the
+                        // margin, so its right edge is lost. The fix would
+                        // change the published GPDs.
+                        "LeftMargin" => number(),
+                        // Paper wider than the print head.
+                        "PaperSize" => dots_for(number(), variant.dpi).saturating_sub(head),
+                        _ => 0,
+                    };
+                    assert_eq!(printed.clipped, clipped, "{what}");
+                    let cuts = match option.as_str() {
+                        "NoCut" => 0,
+                        "AfterDocument" => 1,
+                        _ => 2,
+                    };
+                    assert_eq!(printed.cuts, cuts, "{what}");
+                    let pulses = usize::from(feature == "CashDrawer" && number() != 0);
+                    assert_eq!(printed.drawer_pulses, pulses, "{what}");
+                    let beeps = usize::from(feature == "Buzzer" && number() != 0);
+                    assert_eq!(printed.beeps, beeps, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_job_reader_notices_broken_jobs() {
+        assert!(print(&[0x1F, 0x77], 576).is_err());
+        assert!(print(&[0x1D, 0x57, 0x40], 576).is_err());
+        assert!(print(&[0x1D, 0x76, 0x30, 0, 72, 0, 24, 0, 0], 576).is_err());
+        let narrow = [0x1D, 0x57, 0x80, 0x01, 0x1D, 0x76, 0x30, 0, 72, 0, 0, 0];
+        assert_eq!(print(&narrow, 576).unwrap().clipped, 576 - 384);
+    }
 }
