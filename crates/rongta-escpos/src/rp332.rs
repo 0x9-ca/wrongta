@@ -34,28 +34,12 @@ pub const FORBIDDEN_PREFIX: [u8; 2] = [0x1F, 0x77];
 /// Refuse a configuration frame that must never be sent to an RP332.
 ///
 /// Checks the frame start only: `1F 77` inside a parameter (for example an
-/// IP address 31.119.x.x) is data, not a command. Bytes that a person typed
-/// or loaded from a file have no known frame start; use [`check_raw`] there.
+/// IP address 31.119.x.x) is data, not a command. For bytes from outside the
+/// program, which have no known frame start, use [`crate::guard::inspect`].
 pub fn check_frame(frame: &[u8]) -> Result<(), EscPosError> {
     if frame.starts_with(&FORBIDDEN_PREFIX) {
         return Err(EscPosError::Forbidden {
             what: "1F 77 (Wi-Fi / 76 mm paper mode) is never sent to an RP332",
-        });
-    }
-    Ok(())
-}
-
-/// Refuse raw bytes from outside the program (typed hex, a file) that have
-/// `1F 77` anywhere, not only at the start as [`check_frame`] does: it would
-/// be a command after `ESC @` or a line feed as well.
-///
-/// The pair can also be harmless data inside an image or a barcode, which
-/// this check cannot tell apart. A caller that lets the user send such data
-/// anyway must ask explicitly. Never use it on frames built by this crate.
-pub fn check_raw(data: &[u8]) -> Result<(), EscPosError> {
-    if data.windows(FORBIDDEN_PREFIX.len()).any(|w| w == FORBIDDEN_PREFIX) {
-        return Err(EscPosError::Forbidden {
-            what: "the data contains 1F 77 (Wi-Fi / 76 mm paper mode), which must not reach an RP332",
         });
     }
     Ok(())
@@ -934,12 +918,5 @@ mod tests {
         assert!(check_frame(&[0x1F, 0x77]).is_err());
         check_frame(&[0x1F]).unwrap();
         check_frame(&[]).unwrap();
-        // Raw bytes from the user are searched as a whole.
-        for bad in [&[0x1B, 0x40, 0x1F, 0x77, 0x00][..], &[0x0A, 0x1F, 0x77], &[0x1F, 0x77]] {
-            assert!(check_raw(bad).is_err(), "{bad:02X?}");
-        }
-        for good in [&[][..], &[0x1F], &[0x77, 0x1F], &[0x1F, 0x00, 0x77]] {
-            check_raw(good).unwrap();
-        }
     }
 }
