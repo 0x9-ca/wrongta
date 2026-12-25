@@ -5,6 +5,10 @@
 
 pub mod codepage;
 mod commands;
+pub mod decode;
+#[cfg(test)]
+mod fuzz;
+pub mod guard;
 pub mod rp332;
 mod status;
 
