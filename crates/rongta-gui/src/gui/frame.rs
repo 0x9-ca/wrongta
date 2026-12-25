@@ -70,8 +70,14 @@ impl RongtaGui {
         self.save_buttons.clear();
         self.prepare_text(root.ctx());
         // A list that opens has to fit into a window that is small in points.
-        let height = root.ctx().content_rect().height();
-        root.spacing_mut().combo_height = (height * 0.45).min(200.0);
+        // So has the text that a control shows below the pointer.
+        let window = root.ctx().content_rect().size();
+        root.spacing_mut().combo_height = (window.y * 0.45).min(200.0);
+        let width = (window.x - 40.0).min(500.0);
+        if root.ctx().global_style().spacing.tooltip_width != width {
+            root.ctx()
+                .all_styles_mut(|style| style.spacing.tooltip_width = width);
+        }
         if self.tab != Tab::Settings || self.listed_page().is_some() {
             // A confirmation is for what is on screen now.
             self.pending_logo = None;

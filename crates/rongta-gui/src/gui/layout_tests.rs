@@ -324,6 +324,34 @@ fn every_button_of_a_dialog_can_be_reached() {
     }
 }
 
+/// egui makes it up to 500 points wide, and a window of 900 x 560 has only 450
+/// at 200 %.
+#[test]
+fn the_text_below_the_pointer_fits_into_a_small_window() {
+    let mut gui = full_gui("tooltip");
+    let places = gui.places();
+    let codes = places.iter().find(|(name, _)| name == "Print, Codes");
+    gui.open(codes.unwrap().1);
+    let ctx = egui::Context::default();
+    let size = egui::vec2(450.0, 280.0);
+    let text = |shown: Vec<Control>, start: &str| {
+        let control = shown.into_iter().find(|c| c.name.starts_with(start));
+        control.map(|c| c.rect)
+    };
+    let mut shown = draw(&mut gui, &ctx, size, (0.0, 0.0), 0.0);
+    let control = text(shown, "The data names its code sets").unwrap().center();
+    // It appears when the pointer has rested for a moment.
+    ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let pointer = (control.x / size.x, control.y / size.y);
+    draw(&mut gui, &ctx, size, pointer, 0.0);
+    shown = draw(&mut gui, &ctx, size, pointer, 0.0);
+    let below = text(shown, "For data such as").expect("the text below the pointer");
+    assert!(below.min.x >= 0.0 && below.max.x <= size.x, "{below:?}");
+}
+
 /// What a screen reader says about a control: a button with only a sign on it,
 /// or a field with its content alone, tells nobody what it does.
 #[test]
