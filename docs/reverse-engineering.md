@@ -139,5 +139,8 @@ VID/PID pairs (`work/vid_pid_table.txt`), e.g. `0dd4:0285`, `0fe6:811e`.
   the ToolUseDll interface rather than a full function-by-function rewrite.
 * `UNIDRV.DLL`, `UNIDRVUI.DLL` and `UNIRES.DLL` are Microsoft binaries, not
   Rongta code, and were not analysed.
-* No printer hardware or Windows host was available in this environment, so
-  runtime behaviour is derived from static evidence only.
+* This analysis ran no vendor binary and had no printer or Windows host, so
+  the statements above about the vendor's runtime behaviour rest on static
+  evidence only. Wrongta itself was tested successfully afterwards: version
+  0.4.0 ran on Windows 11 26H2 (x64) with two USB-connected RP332 printers. See
+  [Verification status](windows-integration.md#verification-status).

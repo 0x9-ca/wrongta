@@ -8,21 +8,21 @@ software and is not published by Rongta.
 The most important behavioral change is that **several identical printers can
 be used over USB at the same time**. The original stack addressed a device by
 its VID/PID pair and always opened the first match, so a second printer of the
-same model was unreachable.
+same model was unreachable. Two RP332 printers on one PC have been tested, each
+printing through its own queue.
 
 Wrongta 0.4.0 removed its custom port monitor. Queues use the USB ports
 Windows assigns to each printer, such as `USB001` and `USB003`. See
 [docs/design.md](docs/design.md#printing-through-windows-usb-ports) for the reasons.
 
-> **Status:** Testing on Windows 11 26H2 (x64) with two Rongta RP332 printers
-> connected by USB covered driver installation, creation of one queue per
-> printer on its Windows USB port, and printing through both queues. Testing
-> also covered the settings app, saving Windows queue settings for the
-> current user and for every user, saving the cash drawer and panel button
-> settings, the paper save and print width mode groups, and
-> [stored logos](#stored-logos) on one RP332.
-> The x86 and ARM64 packages have been built and have never been run. See
-> [Known limitations](#known-limitations--not-yet-verified-on-hardware).
+> **Status: tested successfully on real hardware.** Version 0.4.0 works on
+> Windows 11 26H2 (x64) with two Rongta RP332 printers connected by USB at the
+> same time. Both printers print through their own Windows queue. Driver
+> installation, the settings app, queue settings, status queries, paper save,
+> print width mode and [stored logos](#stored-logos) were tested as well. The
+> x86 and ARM64 packages have been built and have never been run. See
+> [Hardware test status](#hardware-test-status) for the full list and for what
+> has not been tested.
 
 ## Layout
 
@@ -643,8 +643,10 @@ uses the selected logo slot.
 Rongta publishes no command bytes for the RP332's device settings. wrongta
 uses the frames Rongta's own PrinterTool V2.63.0 sends, read by static
 disassembly (`crates/rongta-escpos/src/rp332.rs`). Each group requires
-its own Apply button and confirmation. Black mark, Ethernet address,
-Ethernet MAC address and alarm settings remain unverified on the RP332.
+its own Apply button and confirmation. Paper save and print width mode are
+confirmed on the RP332. Black mark, Ethernet address, Ethernet MAC address and
+alarm settings remain unverified on it. For no group has a test shown whether
+the values survive switching the printer off.
 
 * Black mark: length, width, print start and cut position after the mark,
   and black mark on or off. Rongta says to power the printer off and on
@@ -1011,30 +1013,57 @@ In short:
   `SHA256SUMS.txt` or the attestation (when present). See
   [Code signing](#code-signing) for the signing job's own limits.
 
-## Known limitations / not yet verified on hardware
+## Hardware test status
 
-The following items remain unverified on hardware.
+### Tested successfully
 
-* Moving a queue to another Windows USB port during installation remains
-  unverified on hardware.
-* IEEE-1284 ID queries (`IOCTL_USBPRINT_GET_1284_ID` = `0x220034`), response
-  formats and length-prefix handling
-* Overlapped I/O, timeouts, cancellation and partial-write counts
+Version 0.4.0 passed these tests on Windows 11 26H2 (x64) with Rongta RP332
+printers connected by USB.
+
+| Area | Result |
+|---|---|
+| Two identical printers at once | One queue per printer on its own Windows USB port. Both queues print. |
+| Installation | The driver and the queues install. Running `install` again keeps the driver and the queues. |
+| Windows queue settings | Saved for the current user and for every user, and read back. |
+| Printer properties | The cash drawer and panel button settings save. |
+| Configuration groups | Paper save removes blank lines and shortens barcodes, and print width mode narrows and restores the print area. Setting them back restores the earlier output. |
+| Status query | With the queue empty: "online" with paper loaded, "offline, paper out" after the roll was removed. With the cover open, `DLE EOT 1` reports "offline". |
+| Paper runs out during a job | All waiting slips printed intact after the paper was replaced. Wrongta refused direct access meanwhile, as designed. |
+| Stored logos | Upload, reload after a restart, print from slots 1 and 2, clear, and refusal while the cover is open. See [Stored logos](#stored-logos). |
+
+Status queries, configuration groups and logo uploads use direct USB access,
+so they exercised Wrongta's own overlapped reads and writes as well.
+
+### Not tested yet
+
+* The x86 and ARM64 packages, and driver variants other than 80 mm at 203 dpi
+* Printers other than the RP332
+* Moving a queue to another Windows USB port during installation, and how
+  Windows assigns USB ports after printers are unplugged, swapped between
+  sockets or restarted, including the effect of `IgnoreHWSerNum`
+* The black mark, Ethernet address, Ethernet MAC address and alarm groups, and
+  whether any configuration group survives switching the printer off
+* Interrupted logo uploads, logos larger than 200 x 128 dots and the capacity
+  of the RP332's logo memory
+* Printing barcodes, QR codes, images and formatted text from the Tools page,
+  and the queue's buzzer setting. No test of them is recorded.
+* IEEE-1284 ID queries (`IOCTL_USBPRINT_GET_1284_ID` = `0x220034`), their
+  response formats and the handling of the length prefix. Printing works
+  without a valid answer, so the tests above do not show whether they succeed.
+* Partial writes, cancelling a write that is blocked and unplugging a printer
+  during a transfer
 * The cross-process device lock, including use across sessions and its DACL
 * The optional Rongta property page, including "Open full tool", saving
   from an unelevated property sheet and whether Windows loads
   `wrongta_ui.dll` inside `spoolsv.exe`
-* Replies to `DLE EOT` 2 through 4 with the cover open and replies for
-  other printer states, such as an error, remain unverified. With the
-  RP332 queue empty, the status query (`DLE EOT` 1 through 4) reported
-  "online" with paper loaded and "offline, paper out" after the roll was
-  removed. With the cover open, `DLE EOT 1` reported "offline".
-* Raster band spacing, per-page feed and cut order, and paper sizes with
-  the generated GPD
+* Replies to `DLE EOT` 2 through 4 with the cover open, and replies for other
+  printer states such as an error
+* Exact raster band spacing, the feed and cut order of jobs with several
+  pages, and the 58 mm and 76 mm paper sizes of the generated GPD
 * Whether `wrongta-gui` starts in VMs, Remote Desktop sessions and on ARM64
   devices (it needs an OpenGL 2.0+ driver)
 
-Known limitations:
+## Known limitations
 
 * Wrongta does not query the printer while a job has the printing flag
   set. Windows may have sent only part of the job, so a query could

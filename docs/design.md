@@ -227,9 +227,11 @@ UniDrv. Installation registers no port monitor.
   After the installation attempt, the CLI offers an identification receipt
   for each queue on an affected port and asks before printing each one.
 
-Several details remain unverified on hardware. These include whether
-USB ports follow printers with distinct serials across reconnections and
-restarts, how socket-based instances behave when printers move and when
+Two RP332 printers connected at the same time each got their own USB port
+and queue, and both queues printed on Windows 11 26H2 (x64). Several details
+remain unverified on hardware. These include whether USB ports follow
+printers with distinct serials across reconnections and restarts, how
+socket-based instances behave when printers move and when
 Windows applies `IgnoreHWSerNum`. The forms of `pDLLName` and port values
 across Windows versions also remain unverified, as does whether
 `UNIDRVUI.DLL` loads `wrongta_ui.dll` inside `spoolsv.exe` for some calls.
@@ -865,24 +867,24 @@ and package signature verification. Clippy is a manual step
   source for code that writes to the old `Ports` key.
 * CI runs the host tests on Linux and builds the x86, x64 and ARM64 MSVC
   packages. An elevated Windows runner tests removal of the old `Ports`
-  key and of old Wi-Fi keys against the real registry. The x86 and ARM64
-  packages have never been run.
-* Tests on Windows 11 26H2 (x64) with two USB-connected Rongta RP332
-  printers covered driver installation, creation of one queue per printer
-  on its Windows USB port, printing through both queues and the settings
-  app. They also covered saving queue settings for the current user and
-  for every user, saving cash drawer and panel button settings and
-  applying the paper save and print width mode groups. One RP332 was
-  also used to test [stored logos](#stored-logos).
+  key and of old Wi-Fi keys against the real registry, and saving settings
+  files with the user's ordinary rights. The x86 and ARM64 packages have never
+  been run.
+* Version 0.4.0 was tested successfully on Windows 11 26H2 (x64) with two
+  USB-connected Rongta RP332 printers: driver installation, one queue per
+  printer on its Windows USB port, printing through both queues, the settings
+  app, queue settings for the current user and for every user, the cash drawer
+  and panel button settings, the paper save and print width mode groups, and
+  [stored logos](#stored-logos) on one RP332.
   With the RP332 queue empty, the status query (`DLE EOT` 1 through 4)
   reported "online" with paper loaded and "offline, paper out" after the
   roll was removed. With the cover open, `DLE EOT 1` reported "offline".
-  Replies to requests 2 through 4 with the cover open and replies for
-  other states, such as an error, remain unverified.
-* The 1284 IOCTL response format and length-prefix heuristics, the
-  `CancelIoEx` cancellation and completion path, partial-write counts,
-  cross-session `DeviceLock` behaviour and its DACL remain unverified.
-  Warnings for unmatched queues and moves between USB ports remain
-  unverified on hardware. Other unverified cases include the OEM UI
-  page and its GUI launch with pinned handles, and the exact per-page
-  feed and cut order, paper sizes and blank-band spacing on UniDrv.
+  Direct access always uses overlapped I/O, so the status queries, the
+  configuration groups and the logo uploads exercised it as well.
+* The README lists [what has not been tested
+  yet](../README.md#not-tested-yet). For this document the open points are
+  mainly the 1284 IOCTL response format and length-prefix heuristics,
+  cancelling a blocked write, partial-write counts, cross-session `DeviceLock`
+  behaviour and its DACL, warnings for unmatched queues and moves between USB
+  ports, the OEM UI page and its GUI launch with pinned handles, and the exact
+  per-page feed and cut order, paper sizes and blank-band spacing on UniDrv.

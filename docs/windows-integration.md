@@ -390,49 +390,31 @@ Run the GUI elevated to manage queues on the **Windows printers** tab.
 
 ## Verification status
 
-Tests on Windows 11 26H2 (x64) with two Rongta RP332 printers connected by
-USB covered driver installation, creation of one queue per printer on its
-Windows USB port and printing through those queues. The tests also covered
-the settings app, saving Windows queue settings for the current user and
-for every user, and saving the cash drawer and panel button settings.
-The paper save and print width mode groups were also tested.
+Version 0.4.0 was tested successfully on Windows 11 26H2 (x64) with two Rongta
+RP332 printers connected by USB at the same time:
 
-In a GUI test on Windows 11 26H2 (x64), a USB RP332 accepted two logos
-(200 x 96 and 200 x 128 dots) in one `FS q` command via "Upload to
-printer". With "Print stored logo", both images printed complete and
-upright from slots 1 and 2. The RP332 stored and printed the second
-logo unchanged even though its data contained byte sequences matching
-ESC/POS real-time commands for drawer pulse, buffer clear, recovery,
-status and power-off.
+* The driver installed, each printer got one queue on its own Windows USB port
+  and both queues printed. A repeated `install` kept the driver and the queues.
+* The settings app saved the Windows queue settings for the current user and
+  for every user, and the cash drawer and panel button settings.
+* The paper save and print width mode groups worked and could be undone.
+* The status query (`DLE EOT` 1 through 4) reported "online" with paper loaded
+  and "offline, paper out" after the roll was removed, with the queue empty.
+  With the cover open, `DLE EOT 1` reported "offline".
+* Stored logos uploaded, printed and cleared, both in the GUI and with the
+  `ESC @` that uploads and clears now send first. See
+  [design.md](design.md#stored-logos) for the sizes and the exact results.
 
-After Wrongta restarted, the list showed both logos again. "Clear all
-logos" emptied the list and deleted the saved copies. "Print stored logo"
-then printed no logo. With the cover open, the GUI refused an upload
-and reported that the printer was not ready and nothing was sent.
+The README lists [what has not been tested
+yet](../README.md#not-tested-yet). In the Windows integration this is mainly
+the x86 and ARM64 packages, moving a queue to another USB port, the Rongta
+property page and its GUI launch, the device lock across sessions, and exact
+raster spacing, cut order and paper sizes.
 
-Interrupted uploads and larger logos remain untested.
-
-With the RP332 queue empty, the status query (`DLE EOT` 1
-through 4) reported "online" with paper loaded and "offline, paper out"
-after the roll was removed. With the cover open, `DLE EOT 1` reported
-"offline". Replies to requests 2 through 4 with the cover open and
-replies for other states, such as an error, remain unverified.
-
-CI runs the host tests on Linux, builds the x86, x64 and ARM64 packages
-and tests the removal of the old `Ports` key and of old Wi-Fi keys against
-the real registry on an elevated Windows runner. The x86 and ARM64 packages have been built and
-have never been run.
-
-Moving a queue to another USB port has not been verified on hardware.
-The following items also remain unverified.
-
-* The IEEE-1284 ID IOCTL (`0x220034`) and its response format, overlapped
-  I/O, cancellation, partial writes, the device lock across sessions and
-  its DACL.
-* The Rongta property page and its GUI launch,
-  UniDrv raster band spacing, per-page feed and cut order, and paper sizes.
-* Whether paper save and print width mode persist after power-off.
-* Whether the other configuration groups work on the printer.
+CI runs the host tests on Linux and builds the x86, x64 and ARM64 packages. An
+elevated Windows runner tests the removal of the old `Ports` key and of old
+Wi-Fi keys against the real registry, and saving settings files with the
+user's ordinary rights.
 
 ## Queue settings
 
