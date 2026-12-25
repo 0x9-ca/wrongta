@@ -6,7 +6,7 @@
 //! the settings in the normal printer property sheets and prints through the
 //! inbox UniDrv raster path.
 
-use rongta_settings::{GpdFeature, PrinterSettings, SettingValue};
+use rongta_settings::{feed_command, feed_mm_to_dots, GpdFeature, PrinterSettings};
 
 use crate::models::{dots_for, DriverVariant};
 
@@ -31,9 +31,11 @@ impl GpdConfig {
         }
     }
 
+    /// A name only this project uses (`WRONGTA_` prefix), so it never meets
+    /// another vendor's file in the spooler's shared driver directory.
     pub fn file_name(&self) -> String {
         format!(
-            "RONGTA_{}_{}.GPD",
+            "WRONGTA_{}_{}.GPD",
             self.variant.paper_width_mm, self.variant.dpi
         )
     }
@@ -46,7 +48,7 @@ impl GpdConfig {
 }
 
 /// Name of the OEM UI plug-in DLL.
-pub const OEM_UI_DLL: &str = "rongta_ui.dll";
+pub const OEM_UI_DLL: &str = "wrongta_ui.dll";
 
 /// Unidrv OEM configuration file. It lists our UI plug-in.
 pub fn generate_ini() -> String {
@@ -137,7 +139,7 @@ fn cmd_print_width(dots: u32) -> [u8; 4] {
 /// GPD feature names of the settings that are handled by dedicated
 /// features of this generator rather than generically.
 const SETTING_FEATURE_CUT: &str = "CutMode";
-const SETTING_FEATURE_FEED: &str = "FeedLines";
+const SETTING_FEATURE_FEED: &str = "FeedAfterPrint";
 const SETTING_FEATURE_PAPER_WIDTH: &str = "PaperWidth";
 
 /// Small line writer for the GPD text.
@@ -261,6 +263,10 @@ pub fn generate_gpd(config: &GpdConfig) -> String {
     let mut w = Writer { out: String::new() };
 
     w.line(0, "*GPDSpecVersion: \"1.0\"");
+    // Without this include, PTGetPrintCapabilities fails with 0x80004005
+    // on the queue. The installer registers Microsoft's STDNAMES.GPD as
+    // a dependent file.
+    w.line(0, "*Include: \"StdNames.gpd\"");
     w.line(0, "*GPDFileVersion: \"1.0\"");
     w.line(0, &format!("*GPDFileName: {}", quote(&config.file_name())));
     w.line(0, &format!("*ModelName: {}", quote(&config.model_name)));
@@ -373,6 +379,24 @@ pub fn generate_gpd(config: &GpdConfig) -> String {
     w.line(0, "}");
     w.line(0, "");
 
+    // -- Input bin ---------------------------------------------------------
+    // Microsoft marks InputBin as required in every GPD ("Standard
+    // Features", learn.microsoft.com/windows-hardware/drivers/print/
+    // standard-features), next to PaperSize and Resolution. Without it the
+    // driver registers and the GPD compiles, but AddPrinter fails with
+    // error 1003 when UniDrv initializes the new queue. One standard
+    // option, as in the vendor's working GPD.
+    w.line(0, "*Feature: InputBin");
+    w.line(0, "{");
+    w.line(1, "*Name: \"Paper Source\"");
+    w.line(1, "*DefaultOption: AUTO");
+    w.line(1, "*Option: AUTO");
+    w.line(1, "{");
+    w.line(2, "*Name: \"Automatic\"");
+    w.line(1, "}");
+    w.line(0, "}");
+    w.line(0, "");
+
     // -- Cut ---------------------------------------------------------------
     // Replaces the `cut_mode` / `auto_cut` settings: one feature decides
     // whether and when to cut, so the paper is never cut twice.
@@ -402,7 +426,17 @@ pub fn generate_gpd(config: &GpdConfig) -> String {
         .filter(|f| f.name != SETTING_FEATURE_CUT)
         .enumerate()
     {
-        write_setting_feature(&mut w, feature, &action_order(&feature.name, index));
+        if feature.name == SETTING_FEATURE_FEED {
+            // The exact feed in this variant's own dots (ESC J n, split
+            // above 255 dots): the settings crate assumes 203 dpi.
+            let mut feed = feature.clone();
+            for option in &mut feed.options {
+                option.command = feed_command(feed_mm_to_dots(option.value, dpi));
+            }
+            write_setting_feature(&mut w, &feed, &action_order(&feed.name, index));
+        } else {
+            write_setting_feature(&mut w, feature, &action_order(&feature.name, index));
+        }
     }
 
     // -- Mode settings exposed by rongta-settings --------------------------
@@ -437,28 +471,6 @@ pub fn generate_gpd(config: &GpdConfig) -> String {
     }
 
     w.out
-}
-
-/// Per-port settings written by the installer for the port monitor.
-pub fn port_settings(settings: &PrinterSettings) -> Vec<(String, String)> {
-    settings
-        .port_values()
-        .into_iter()
-        .map(|(id, value)| {
-            let text = match value {
-                SettingValue::Bool(b) => {
-                    if b {
-                        "1".to_string()
-                    } else {
-                        "0".to_string()
-                    }
-                }
-                SettingValue::Number(n) => n.to_string(),
-                SettingValue::Text(s) => s,
-            };
-            (id.to_string(), text)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -742,19 +754,71 @@ mod tests {
         // The cut_mode setting is covered by PaperCut, not a second feature.
         assert!(!gpd.contains("*Feature: CutMode"));
 
-        for lines in 0u8..=10 {
+        // Feed after print: none, then 1 to 30 mm as exact ESC J feeds at
+        // PAGE_FINISH, before the cut. No ESC d, no ESC 3, no LineSpacing.
+        assert!(!cmds.iter().any(|c| c.path
+            == ["Feature: FeedAfterPrint", "Option: V0", "Command: CmdSelect"]));
+        for mm in 1u32..=30 {
             let feed = find(
                 &cmds,
                 &[
-                    "Feature: FeedLines",
-                    &format!("Option: V{lines}"),
+                    "Feature: FeedAfterPrint",
+                    &format!("Option: V{mm}"),
                     "Command: CmdSelect",
                 ],
             );
-            assert_eq!(feed.bytes(), [0x1B, 0x64, lines]);
+            let dots = (f64::from(mm) * 203.0 / 25.4).round() as u8;
+            assert_eq!(feed.bytes(), [0x1B, 0x4A, dots], "{mm} mm");
             assert_eq!(feed.order.as_deref(), Some("PAGE_FINISH.4"));
         }
-        assert!(gpd.contains("*DefaultOption: V3"));
+        assert!(gpd.contains("*Feature: FeedAfterPrint\n{\n    *Name: \"Feed after print\"\n    *FeatureType: DOC_PROPERTY\n    *DefaultOption: V11\n"));
+        assert!(gpd.contains("    *Option: V0\n    {\n        *Name: \"None\"\n    }\n"));
+        assert!(!gpd.contains("*Feature: FeedLines") && !gpd.contains("*Feature: LineSpacing"));
+        assert!(!gpd.contains("<1B><64>") && !gpd.contains("<1B><33>"));
+    }
+
+    #[test]
+    fn feed_uses_each_variants_dpi() {
+        for (variant, gpd) in all_gpds() {
+            let cmds = commands(&gpd);
+            for mm in 1u32..=30 {
+                let feed = find(
+                    &cmds,
+                    &[
+                        "Feature: FeedAfterPrint",
+                        &format!("Option: V{mm}"),
+                        "Command: CmdSelect",
+                    ],
+                );
+                let dots = (f64::from(mm) * f64::from(variant.dpi) / 25.4).round() as u32;
+                let mut want = Vec::new();
+                let mut left = dots;
+                while left > 0 {
+                    let n = left.min(255);
+                    want.extend_from_slice(&[0x1B, 0x4A, n as u8]);
+                    left -= n;
+                }
+                assert_eq!(feed.bytes(), want, "{} {mm} mm", variant.name);
+            }
+        }
+    }
+
+    /// With too many GPD options, AddPrinter fails for Unidrv with
+    /// error 1003. On Windows 11 26H2, queue creation failed with 355 options
+    /// (255 for LineSpacing) and succeeded with 261 or fewer. Microsoft
+    /// documents no limit, so keep the count well below 261.
+    #[test]
+    fn option_counts_stay_well_under_the_measured_limit() {
+        for (variant, gpd) in all_gpds() {
+            let mut total = 0;
+            for block in gpd.split("\n*Feature: ").skip(1) {
+                let body = block.split("\n}\n").next().unwrap_or_default();
+                let options = body.lines().filter(|l| l.starts_with("    *Option: ")).count();
+                assert!(options <= 64, "{} has a feature with {options} options", variant.name);
+                total += options;
+            }
+            assert!(total <= 200, "{} has {total} options in all", variant.name);
+        }
     }
 
     #[test]
@@ -777,7 +841,7 @@ mod tests {
                 if matches!(
                     feature,
                     "Feature: PaperCut"
-                        | "Feature: FeedLines"
+                        | "Feature: FeedAfterPrint"
                         | "Feature: Buzzer"
                         | "Feature: CashDrawer"
                 ) {
@@ -797,7 +861,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .concat();
-                    for action in [[0x1D, 0x56], [0x1B, 0x64], [0x1B, 0x42], [0x1B, 0x70]] {
+                    for action in [[0x1D, 0x56], [0x1B, 0x64], [0x1B, 0x4A], [0x1B, 0x42], [0x1B, 0x70]] {
                         assert!(
                             !bytes.windows(2).any(|w| w == action),
                             "{:?} sends an action at {order}",
@@ -825,20 +889,76 @@ mod tests {
     #[test]
     fn settings_appear_as_windows_features() {
         let gpd = generate_gpd(&GpdConfig::for_variant(&DRIVER_VARIANTS[2]));
-        for feature in ["PrintDensity", "PrintSpeed", "CodePage", "Font", "PaperCut"] {
+        for feature in ["CodePage", "Font", "PaperCut", "CashDrawer", "PanelButtons"] {
             assert!(
                 gpd.contains(&format!("*Feature: {feature}")),
                 "missing {feature}"
             );
         }
+        // Density and speed are not supported on the RP332: Rongta never
+        // sends GS ( K, so the GPD has neither feature nor command.
+        for feature in ["PrintDensity", "PrintSpeed"] {
+            assert!(!gpd.contains(&format!("*Feature: {feature}")), "{feature}");
+        }
+        assert!(!gpd.contains("<1D><28><4B>"));
         let cmds = commands(&gpd);
-        // 8 -> density command GS ( K 02 00 31 08
-        let density = find(
+        // 16 -> code page command ESC t 10
+        let cp = find(
             &cmds,
-            &["Feature: PrintDensity", "Option: V8", "Command: CmdSelect"],
+            &["Feature: CodePage", "Option: V16", "Command: CmdSelect"],
         );
-        assert_eq!(density.bytes(), [0x1D, 0x28, 0x4B, 0x02, 0x00, 0x31, 0x08]);
-        assert!(density.order.as_deref().unwrap().starts_with("DOC_SETUP."));
+        assert_eq!(cp.bytes(), [0x1B, 0x74, 0x10]);
+        assert!(cp.order.as_deref().unwrap().starts_with("DOC_SETUP."));
+    }
+
+    /// Each variant's private features must match the queue settings in
+    /// rongta-settings by name and feature type. The app uses each name
+    /// to find the setting in the print ticket or printer properties.
+    #[test]
+    fn private_features_are_exactly_the_queue_settings() {
+        const STANDARD: [&str; 4] = ["Resolution", "PaperSize", "Orientation", "InputBin"];
+        let mut want: Vec<(String, &str)> = rongta_settings::queue_defs()
+            .map(|d| {
+                let kind = match d.queue_store() {
+                    Some(rongta_settings::QueueStore::PrintTicket) => "DOC_PROPERTY",
+                    Some(rongta_settings::QueueStore::PrinterProperty) => "PRINTER_PROPERTY",
+                    None => unreachable!("queue_defs yields queue settings only"),
+                };
+                (d.queue_feature().unwrap().to_string(), kind)
+            })
+            .collect();
+        want.sort();
+        assert_eq!(want.len(), 11);
+        for variant in DRIVER_VARIANTS {
+            let gpd = generate_gpd(&GpdConfig::for_variant(variant));
+            let mut got: Vec<(String, &str)> = Vec::new();
+            for block in gpd.split("\n*Feature: ").skip(1) {
+                let name = block.lines().next().unwrap().trim().to_string();
+                if STANDARD.contains(&name.as_str()) {
+                    continue;
+                }
+                let kind = if block.contains("*FeatureType: PRINTER_PROPERTY") {
+                    "PRINTER_PROPERTY"
+                } else if block.contains("*FeatureType: DOC_PROPERTY") {
+                    "DOC_PROPERTY"
+                } else {
+                    "none"
+                };
+                got.push((name, kind));
+            }
+            got.sort();
+            assert_eq!(got, want, "{}", variant.name);
+        }
+    }
+
+    #[test]
+    fn every_variant_includes_stdnames_second() {
+        for (variant, gpd) in all_gpds() {
+            let mut lines = gpd.lines();
+            assert_eq!(lines.next(), Some("*GPDSpecVersion: \"1.0\""), "{variant:?}");
+            assert_eq!(lines.next(), Some("*Include: \"StdNames.gpd\""), "{variant:?}");
+            assert_eq!(gpd.matches("*Include:").count(), 1, "{variant:?}");
+        }
     }
 
     #[test]
@@ -855,8 +975,50 @@ mod tests {
             }
             assert_eq!(depth, 0, "unbalanced braces in {}", variant.name);
             assert!(gpd.contains("*MasterUnits: PAIR"));
-            assert!(!gpd.contains("*Include:"));
+            // The only include is Microsoft's standard names (PrintCapabilities).
+            assert_eq!(gpd.matches("*Include:").count(), 1);
+            assert!(gpd.contains("*Include: \"StdNames.gpd\""));
             assert!(!gpd.contains("*ResourceDLL:"));
+        }
+    }
+
+    /// Root entries and features Microsoft marks as required in every GPD
+    /// ("Root-Level-Only Attributes" and "Standard Features" on
+    /// learn.microsoft.com). A missing InputBin made AddPrinter fail with
+    /// error 1003 on Windows 11 26H2.
+    #[test]
+    fn every_variant_has_the_required_gpd_entries() {
+        for (variant, gpd) in all_gpds() {
+            assert!(
+                gpd.starts_with("*GPDSpecVersion: \"1.0\""),
+                "GPDSpecVersion must come first in {}",
+                variant.name
+            );
+            for root in ["*PrinterType: ", "*MasterUnits: ", "*ModelName: "] {
+                let count = gpd.lines().filter(|l| l.starts_with(root)).count();
+                assert_eq!(count, 1, "{root} in {}", variant.name);
+            }
+            for feature in ["InputBin", "PaperSize", "Resolution"] {
+                let header = format!("*Feature: {feature}");
+                let count = gpd.lines().filter(|l| *l == header).count();
+                assert_eq!(count, 1, "{header} in {}", variant.name);
+                let body = gpd
+                    .split(&format!("{header}\n{{\n"))
+                    .nth(1)
+                    .and_then(|rest| rest.split("\n}\n").next())
+                    .unwrap_or_default();
+                assert!(
+                    body.lines().any(|l| l.trim_start().starts_with("*DefaultOption: ")),
+                    "{header} has no default in {}",
+                    variant.name
+                );
+                assert!(
+                    body.lines().any(|l| l.trim_start().starts_with("*Option: ")),
+                    "{header} has no option in {}",
+                    variant.name
+                );
+            }
+            assert!(gpd.contains("    *DefaultOption: AUTO\n    *Option: AUTO\n"));
         }
     }
 
@@ -894,18 +1056,10 @@ mod tests {
     #[test]
     fn ini_matches_gpd_and_lists_ui_dll() {
         let config = GpdConfig::for_variant(&DRIVER_VARIANTS[2]);
-        assert_eq!(config.ini_file_name(), "RONGTA_80_203.INI");
+        assert_eq!(config.file_name(), "WRONGTA_80_203.GPD");
+        assert_eq!(config.ini_file_name(), "WRONGTA_80_203.INI");
         let ini = generate_ini();
         assert!(ini.contains("[OEMFiles]"));
-        assert!(ini.contains("OEMConfigFile1=rongta_ui.dll"));
-    }
-
-    #[test]
-    fn port_settings_never_include_secrets() {
-        let mut settings = PrinterSettings::default();
-        let _ = settings.set_text("wifi_key", "hunter22");
-        let values = port_settings(&settings);
-        assert!(!values.iter().any(|(id, _)| rongta_settings::is_secret(id)));
-        assert!(!values.iter().any(|(_, v)| v == "hunter22"));
+        assert!(ini.contains("OEMConfigFile1=wrongta_ui.dll"));
     }
 }

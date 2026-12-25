@@ -107,7 +107,7 @@ pub fn build_dialog() -> Vec<u8> {
         7,
         7,
         286,
-        12,
+        42,
         ID_INFO,
         STATIC,
         "Settings are stored for this printer port.",
@@ -122,9 +122,9 @@ pub fn build_dialog() -> Vec<u8> {
             | LBS_HASSTRINGS
             | LBS_NOINTEGRALHEIGHT,
         7,
-        22,
+        52,
         180,
-        150,
+        120,
         ID_LIST,
         LISTBOX,
         "",
@@ -132,19 +132,19 @@ pub fn build_dialog() -> Vec<u8> {
     b.item(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
         192,
-        22,
+        52,
         101,
         14,
         ID_VALUE,
         EDIT,
         "",
     );
-    b.item(button_style, 192, 40, 50, 14, ID_SET, BUTTON, "Set");
-    b.item(button_style, 245, 40, 48, 14, ID_RELOAD, BUTTON, "Reload");
+    b.item(button_style, 192, 70, 50, 14, ID_SET, BUTTON, "Set");
+    b.item(button_style, 245, 70, 48, 14, ID_RELOAD, BUTTON, "Reload");
     b.item(
         button_style,
         192,
-        60,
+        90,
         101,
         14,
         ID_OPEN,

@@ -24,48 +24,30 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::io;
 use std::ptr::{addr_of, null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::core::{GUID, PWSTR};
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HMODULE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+    GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HMODULE,
+    HWND, LPARAM, WPARAM,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, GetPrinterW, OpenPrinterW, PRINTER_HANDLE, PRINTER_INFO_2W,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 use windows_sys::Win32::UI::Controls::{PROPSHEETPAGEW, PSP_DLGINDIRECT, PSP_USETITLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetDlgItemTextW, GetPropW, MessageBoxW, RemovePropW, SendDlgItemMessageW,
     SetDlgItemTextW, SetPropW, BN_CLICKED, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
     LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
 };
 
-use rongta_monreg::registry;
 use rongta_settings::{def, parse_value};
 
 use crate::model;
@@ -653,15 +635,17 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
     let param = info.l_param_init as *const OemUiPsparam;
     // SAFETY: guaranteed by the caller.
     let (printer, port_list) = unsafe { printer_and_ports(param) };
-    let target = policy::classify_port(&printer, &port_list);
-    let registered = target.editable_port().is_some_and(registry::has_port);
+    let target = policy::classify_port_with(&printer, &port_list, printer_for_usb_port);
+    let editable = target.editable_port().is_some();
     let mut info_text = target.describe(&printer);
-    if target.editable_port().is_some() && !registered {
-        info_text.push_str(" The port is not registered with the RongtaUSB monitor; read only.");
+    if editable {
+        info_text.push_str(
+            " To change the settings of the Windows queue, use the Windows queue settings tab in the Wrongta Printer Tool.",
+        );
     }
     let id = PAGES.register(PageState {
         target,
-        editable: registered,
+        editable,
         info_text,
         ids: Mutex::new(Vec::new()),
     });
@@ -685,6 +669,34 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
         return 0;
     }
     added
+}
+
+/// The connected Rongta printer on the Windows USB port `usb_port`
+/// (`USB001`), by its port name, when exactly one printer is on it. Found
+/// by enumerating the USB printers, as the GUI does. The old port
+/// monitor's registry store is not read.
+fn printer_for_usb_port(usb_port: &str) -> Option<String> {
+    let printers = rongta_usb::enumerate().ok()?;
+    rongta_monreg::record_for_usb_port(
+        printers
+            .iter()
+            .filter_map(|p| Some((p.port_name.as_str(), p.usb_port.as_deref()?))),
+        usb_port,
+    )
+    .map(str::to_string)
+}
+
+/// The non-secret values of `port` from the settings profile of the user
+/// who opened the page (its file, else the default profile, else the
+/// built-in defaults), as canonical text by setting id.
+fn stored_values(port: &str) -> std::collections::BTreeMap<String, String> {
+    let (settings, _) =
+        rongta_app::port_settings_or_defaults(&rongta_app::default_settings_dir(), port);
+    rongta_settings::SETTING_DEFS
+        .iter()
+        .filter(|d| !d.is_secret())
+        .filter_map(|d| Some((d.id.to_string(), rongta_monreg::setting_text(settings.get(d.id)?))))
+        .collect()
 }
 
 /// Printer name and `pPortName` for the `OEMUIPSPARAM`.
@@ -861,8 +873,8 @@ unsafe extern "system" fn ui_update_external_fonts(
 /// State of one Rongta property page.
 struct PageState {
     target: PortTarget,
-    /// Settings may be written: a single RongtaUSB port that the monitor
-    /// knows (so no phantom `Ports\<name>` key is ever created).
+    /// Settings may be written: the queue prints to exactly one port of a
+    /// connected Rongta printer (or a RongtaUSB port of an earlier version).
     editable: bool,
     info_text: String,
     /// Setting ids in list-box order.
@@ -1015,7 +1027,7 @@ unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
         SendDlgItemMessageW(hwnd, ID_LIST, LB_RESETCONTENT, 0, 0);
         let stored: std::collections::BTreeMap<String, String> = match state.target.editable_port()
         {
-            Some(port) => registry::list_settings(port).into_iter().collect(),
+            Some(port) => stored_values(port),
             None => Default::default(),
         };
         let rows = model::rows(&stored);
@@ -1056,12 +1068,12 @@ unsafe fn load_selected(hwnd: HWND, state: &PageState) {
         state
             .target
             .editable_port()
-            .and_then(|port| registry::load_setting(port, id))
+            .and_then(|port| stored_values(port).remove(id))
             .unwrap_or_else(|| setting.default.to_string())
     };
     let help = if secret {
         format!(
-            "{} This value is never stored in the port settings. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
+            "{} This page never stores this value. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
             setting.help
         )
     } else {
@@ -1104,7 +1116,7 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
         unsafe {
             message(
                 hwnd,
-                "This setting is secret and is never stored in the port settings, which every user can read. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
+                "This setting is secret and this page never stores it. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
                 "Rongta",
                 MB_OK | MB_ICONWARNING,
             )
@@ -1133,15 +1145,11 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
         unsafe { message(hwnd, &error, "Invalid value", MB_OK | MB_ICONWARNING) };
         return;
     }
-    match registry::try_save_setting(port, id, &text) {
+    match rongta_app::save_port_setting(&rongta_app::default_settings_dir(), port, id, &text) {
         // SAFETY: our own dialog.
-        Ok(()) => unsafe { refresh_list(hwnd, state, index) },
+        Ok(_) => unsafe { refresh_list(hwnd, state, index) },
         Err(error) => {
-            let text = if error.kind() == io::ErrorKind::PermissionDenied {
-                "The setting could not be stored: administrator rights are required. Open the printer properties as an administrator.".to_string()
-            } else {
-                format!("The setting could not be stored: {error}")
-            };
+            let text = format!("The setting could not be stored: {error}");
             // SAFETY: our own dialog.
             unsafe { message(hwnd, &text, "Rongta", MB_OK | MB_ICONWARNING) };
         }
@@ -1152,275 +1160,15 @@ unsafe fn set_selected(hwnd: HWND, state: &PageState) {
 // Launching the full tool
 // ---------------------------------------------------------------------------
 
-/// Owned kernel handle.
-struct Handle(HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned and valid.
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// Memory returned by an API that must be released with `LocalFree`.
-struct LocalMem(*mut c_void);
-
-impl Drop for LocalMem {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: allocated by the API with LocalAlloc.
-            unsafe { LocalFree(self.0) };
-        }
-    }
-}
-
-/// `%ProgramFiles%` from the known-folder API (never from the environment,
-/// which the user controls).
-fn program_files() -> io::Result<String> {
-    let mut path: PWSTR = null_mut();
-    // SAFETY: valid GUID and out pointer; the result is freed below.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_ProgramFiles,
-            KF_FLAG_DEFAULT as u32,
-            null_mut(),
-            &mut path,
-        )
-    };
-    // SAFETY: path is a NUL-terminated string when hr is S_OK.
-    let text = (hr == S_OK).then(|| unsafe { ptr_to_string(path) });
-    // SAFETY: CoTaskMemFree accepts null and must be called in every case.
-    unsafe { CoTaskMemFree(path as *const c_void) };
-    text.ok_or_else(|| io::Error::other(format!("Program Files folder not available (0x{hr:08X})")))
-}
-
-/// Open a file or directory for inspection without following reparse
-/// points, and pin it until the handle is closed.
-///
-/// NT enforces share modes only against handles that hold data access
-/// (read, write, execute or delete), so both handles request data access:
-///
-/// * the executable is opened with `FILE_READ_DATA | FILE_EXECUTE` and
-///   shared for reading only, so nobody can open it for writing or for
-///   `DELETE` (which a rename or delete needs) while it is open, and the
-///   open itself fails if someone already holds such a handle.
-///   `CreateProcessW`'s own open (execute, sharing read and delete) is
-///   compatible with it;
-/// * the folder is opened with `FILE_LIST_DIRECTORY` and shared for reading
-///   and writing but not deleting, so it cannot be renamed or deleted while
-///   other files in it stay usable.
-fn open_for_check(path: &str, directory: bool) -> io::Result<Handle> {
-    let name = wide(path);
-    let (access, share, flags) = if directory {
-        (
-            FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    } else {
-        (
-            FILE_READ_DATA | FILE_EXECUTE | READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    // SAFETY: NUL-terminated path; the handle is owned by the returned value.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            access,
-            share,
-            null(),
-            OPEN_EXISTING,
-            flags,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(Handle(handle))
-    }
-}
-
-/// SID as an `S-1-...` string.
-///
-/// # Safety
-/// `sid` must point to a valid SID.
-unsafe fn sid_string(sid: PSID) -> Option<String> {
-    let mut text: PWSTR = null_mut();
-    // SAFETY: valid SID; the string is freed with LocalFree.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return None;
-    }
-    let _free = LocalMem(text.cast());
-    // SAFETY: NUL-terminated string from ConvertSidToStringSidW.
-    Some(unsafe { ptr_to_string(text) })
-}
-
-/// Check that a handle's object is not a reparse point, has the expected
-/// type, is owned by SYSTEM/Administrators/TrustedInstaller and that its
-/// DACL lets nobody else write to it.
-fn check_object(handle: &Handle, path: &str, directory: bool) -> Result<(), String> {
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid handle and out pointer.
-    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-        return Err(format!("{path}: {}", io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("{path} is a link or junction."));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
-        return Err(format!("{path} has the wrong type."));
-    }
-
-    let mut owner: PSID = null_mut();
-    let mut dacl: *mut ACL = null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: valid handle; the descriptor is freed by LocalMem and owner
-    // and dacl point into it.
-    let rc = unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    let _free = LocalMem(descriptor);
-    if rc != 0 {
-        return Err(format!(
-            "{path}: {}",
-            io::Error::from_raw_os_error(rc as i32)
-        ));
-    }
-    // SAFETY: owner points into the descriptor.
-    let owner_sid = (!owner.is_null())
-        .then(|| unsafe { sid_string(owner) })
-        .flatten();
-    if !owner_sid.as_deref().is_some_and(policy::is_trusted_sid) {
-        return Err(format!(
-            "{path} is owned by {}, not by the administrators.",
-            owner_sid.as_deref().unwrap_or("an unknown account")
-        ));
-    }
-    if dacl.is_null() {
-        return Err(format!("{path} has no access control list."));
-    }
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut sizes: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid ACL and correctly sized out buffer.
-    if unsafe {
-        GetAclInformation(
-            dacl,
-            (&mut sizes as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    } == 0
-    {
-        return Err(format!("{path}: {}", io::Error::last_os_error()));
-    }
-    for index in 0..sizes.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: index < AceCount; ace points into the ACL.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(format!("{path}: unreadable access control entry."));
-        }
-        // SAFETY: every ACE starts with ACE_HEADER followed by the access
-        // mask; a plain allow ACE has its SID right after the mask.
-        let (header, mask) = unsafe {
-            let header = (ace as *const ACE_HEADER).read_unaligned();
-            let mask = (ace.cast::<u8>().add(4) as *const u32).read_unaligned();
-            (header, mask)
-        };
-        let sid = if header.AceType == policy::ACE_ACCESS_ALLOWED && header.AceSize >= 12 {
-            // SAFETY: SidStart of ACCESS_ALLOWED_ACE (offset 8) inside the ACE.
-            unsafe { sid_string(ace.cast::<u8>().add(8) as PSID) }
-        } else {
-            None
-        };
-        if policy::ace_grants_untrusted_write(header.AceType, header.AceFlags, mask, sid.as_deref())
-        {
-            return Err(format!(
-                "{path} can be modified by {}.",
-                sid.as_deref().unwrap_or("other accounts")
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Start `rongta-gui.exe` from `%ProgramFiles%\Rongta`, after checking that
-/// the folder and the executable are real files (no links), owned by and
-/// writable only by administrators/SYSTEM. The folder and the executable
-/// stay open (see [`open_for_check`]) until the process has been created,
-/// so between the check and the launch the executable cannot be written,
-/// renamed or deleted and the folder cannot be renamed or deleted. The
-/// folder handle shares writing: changes inside the folder are excluded
-/// only by the verified DACL, not by the open handle.
-fn launch_gui() -> Result<(), String> {
-    let base = program_files().map_err(|e| e.to_string())?;
-    let (dir, exe) = policy::gui_location(&base)
-        .ok_or_else(|| format!("Unexpected Program Files folder {base:?}."))?;
-    let dir_handle = open_for_check(&dir, true)
-        .map_err(|e| format!("The Rongta tool is not installed in {dir} ({e})."))?;
-    check_object(&dir_handle, &dir, true)?;
-    let exe_handle =
-        open_for_check(&exe, false).map_err(|e| format!("{exe} could not be opened ({e})."))?;
-    check_object(&exe_handle, &exe, false)?;
-
-    let application = wide(&exe);
-    let mut command_line = wide(&format!("\"{exe}\""));
-    let directory = wide(&dir);
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    // SAFETY: plain-data Win32 struct for which all-zero is valid.
-    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: absolute application path (no search), mutable command line
-    // buffer, NUL-terminated directory, valid in/out structures.
-    let ok = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            command_line.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            0,
-            null(),
-            directory.as_ptr(),
-            &startup,
-            &mut process,
-        )
-    };
-    if ok == 0 {
-        return Err(format!(
-            "{exe} could not be started ({}).",
-            io::Error::last_os_error()
-        ));
-    }
-    drop(Handle(process.hThread));
-    drop(Handle(process.hProcess));
-    drop(exe_handle);
-    drop(dir_handle);
-    Ok(())
-}
-
 /// # Safety
 /// `hwnd` must be the page dialog.
 unsafe fn open_gui(hwnd: HWND) {
-    if let Err(error) = launch_gui() {
+    if let Err(error) = rongta_app::installed::launch_gui() {
         // SAFETY: our own dialog.
         unsafe {
             message(
                 hwnd,
-                &format!("The Rongta tool was not started.\n\n{error}"),
+                &format!("The Wrongta tool was not started.\n\n{error}"),
                 "Rongta",
                 MB_OK | MB_ICONWARNING,
             )

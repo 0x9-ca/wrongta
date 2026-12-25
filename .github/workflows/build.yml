@@ -56,6 +56,39 @@ jobs:
 
       - run: cargo test --workspace --locked
 
+  # The real registry cleanup of an installation (rongta-monreg
+  # tests/registry_ci.rs) against the registry of an elevated Windows
+  # runner: the removal of HKLM\SOFTWARE\wrongta\Ports and of old Wi-Fi keys
+  # below the old port monitor's key. The tests create and delete these keys
+  # there. They fail (never skip) when WRONGTA_REGISTRY_IT is set but they are
+  # not elevated, and do nothing without the variable.
+  registry-test:
+    name: Registry test (Windows, elevated)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Real registry cleanup (runner registry only)
+        shell: bash
+        env:
+          WRONGTA_REGISTRY_IT: "1"
+        run: cargo test -p rongta-monreg --test registry_ci --locked -- --nocapture
+
+      - name: User rights for settings files
+        shell: bash
+        env:
+          WRONGTA_USER_RIGHTS_IT: "1"
+        run: cargo test -p rongta-app --lib user_files --locked -- --nocapture --test-threads=1
+
   build:
     name: Build ${{ matrix.arch }} (${{ matrix.target }})
     needs: test
@@ -120,7 +153,7 @@ jobs:
       # and System32-only dependent loading.
       - name: Check PE imports and hardening
         run: |
-          python3 -I - target/"$TARGET"/release/{rongta-tool.exe,rongta-gui.exe,rongta_mon.dll,rongta_ui.dll} <<'PY'
+          python3 -I - target/"$TARGET"/release/{wrongta-tool.exe,wrongta-gui.exe,wrongta_ui.dll} <<'PY'
           import os, re, struct, sys
 
           DENY = re.compile(r"^(vcruntime\d+.*|msvcp\d+.*|api-ms-win-crt-.*|ucrtbase.*|"
@@ -162,7 +195,14 @@ jobs:
                           break
                       imports.append(cstr(desc[3]))
                       o += 20
-              print(f"{path}: DllCharacteristics={dllch:#06x} imports={imports}")
+              subsys, = struct.unpack_from("<H", d, opt + 68)
+              print(f"{path}: Subsystem={subsys} DllCharacteristics={dllch:#06x} imports={imports}")
+              # wrongta-gui is a Windows GUI program (2: no console window),
+              # wrongta-tool a console program (3).
+              want = {"wrongta-gui.exe": 2, "wrongta-tool.exe": 3}.get(os.path.basename(path))
+              if want is not None and subsys != want:
+                  print(f"::error file={path}::PE subsystem is {subsys}, expected {want}")
+                  bad = True
               for name in imports:
                   if DENY.match(name):
                       print(f"::error file={path}::imports non-OS runtime DLL {name}")
@@ -192,7 +232,7 @@ jobs:
           version="${version//[^A-Za-z0-9._-]/_}"
           name="rongta-${version}-${ARCH}"
           mkdir -p "dist/${name}"
-          for f in rongta-tool.exe rongta-gui.exe rongta_mon.dll rongta_ui.dll; do
+          for f in wrongta-tool.exe wrongta-gui.exe wrongta_ui.dll; do
             cp "target/${TARGET}/release/${f}" "dist/${name}/"
           done
           cp README.md "dist/${name}/"
@@ -257,8 +297,8 @@ jobs:
           import hashlib, os, re, stat, sys, zipfile
 
           src, dst = sys.argv[1], sys.argv[2]
-          FILES = ["README.md", "rongta-gui.exe", "rongta-tool.exe",
-                   "rongta_mon.dll", "rongta_ui.dll", "SHA256SUMS.txt"]
+          FILES = ["README.md", "wrongta-gui.exe", "wrongta-tool.exe",
+                   "wrongta_ui.dll", "SHA256SUMS.txt"]
           ARCHES = {"x86", "x64", "arm64"}
           MAX_SIZE = 64 << 20
           version = re.sub(r"[^A-Za-z0-9._-]", "_", os.environ["GITHUB_REF_NAME"])
@@ -352,7 +392,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y osslsigncode
           keydir="$RUNNER_TEMP/signing-key"
           for dir in "$RUNNER_TEMP"/pkg/*/; do
-            for f in rongta-tool.exe rongta-gui.exe rongta_mon.dll rongta_ui.dll; do
+            for f in wrongta-tool.exe wrongta-gui.exe wrongta_ui.dll; do
               osslsigncode sign -pkcs12 "$keydir/cert.pfx" -readpass "$keydir/pass" \
                 -h sha256 -n "Rongta receipt printer driver" -ts "$SIGN_TIMESTAMP_URL" \
                 -in "${dir}${f}" -out "${dir}${f}.signed"
@@ -372,8 +412,8 @@ jobs:
           import hashlib, os, stat, sys, zipfile
 
           src, dst = sys.argv[1], sys.argv[2]
-          FILES = ["README.md", "rongta-gui.exe", "rongta-tool.exe",
-                   "rongta_mon.dll", "rongta_ui.dll"]
+          FILES = ["README.md", "wrongta-gui.exe", "wrongta-tool.exe",
+                   "wrongta_ui.dll"]
           for name in sorted(os.listdir(src)):
               sums = []
               with zipfile.ZipFile(os.path.join(dst, f"{name}.zip"), "x",

@@ -155,8 +155,8 @@ fn connected_suffix(all: &[&UsbPrinter]) -> String {
 /// Another connected printer whose port name differs from that of
 /// `printers[index]` only in letter case.
 ///
-/// Registry keys and file names on Windows are case-insensitive, so such
-/// printers would share the port monitor's per-port settings.
+/// The install command skips both printers, while `--port` distinguishes
+/// them by matching the exact spelling of each name.
 pub fn case_collision(printers: &[UsbPrinter], index: usize) -> Option<&UsbPrinter> {
     let name = &printers.get(index)?.port_name;
     printers

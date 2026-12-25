@@ -20,6 +20,10 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
     Err(unsupported())
 }
 
+pub fn opted_in_ids() -> Vec<(u16, u16)> {
+    Vec::new()
+}
+
 /// No-op lock: there are no devices to share on this platform.
 #[derive(Debug)]
 pub struct DeviceLock;

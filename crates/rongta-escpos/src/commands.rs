@@ -189,6 +189,15 @@ pub enum EscPosError {
         expected: usize,
         actual: usize,
     },
+    /// A signed parameter is outside the range allowed by the command.
+    OutOfRangeSigned {
+        what: &'static str,
+        value: i64,
+        min: i64,
+        max: i64,
+    },
+    /// A value or command that must never be sent.
+    Forbidden { what: &'static str },
 }
 
 impl fmt::Display for EscPosError {
@@ -212,6 +221,13 @@ impl fmt::Display for EscPosError {
                 expected,
                 actual,
             } => write!(f, "{what}: expected {expected} bytes, got {actual}"),
+            EscPosError::OutOfRangeSigned {
+                what,
+                value,
+                min,
+                max,
+            } => write!(f, "{what} {value} is outside {min}..={max}"),
+            EscPosError::Forbidden { what } => write!(f, "refused: {what}"),
         }
     }
 }
@@ -660,6 +676,41 @@ impl EscPos {
         self.buf.extend_from_slice(&[GS, b'(', b'A', 2, 0, 0, 2]);
         self
     }
+
+    /// `FS p n m` (1C 70 n m) - print NV bit image `n` in mode `m`.
+    ///
+    /// Source: Rongta "RP80 Command Set", p27-28 (www.rongtatech.com).
+    /// Range 1 <= n <= 255, m in 0-3 or 48-51 (normal, double width,
+    /// double height, quadruple). The printer ignores it when image `n` is
+    /// not defined, and in standard mode only acts with an empty print
+    /// buffer. RP332 support is not documented by Rongta (RP80 document).
+    ///
+    /// A test of the "Print stored logo" button confirmed mode 0 on the
+    /// RP332. The other modes have not been confirmed on that model.
+    ///
+    /// Page mode (`ESC L` / `ESC S`, RP80 Command Set p54-55) is NOT
+    /// supported on the RP332: in a test, the RP332 printed a line that
+    /// page mode should have discarded. Its encoders were removed.
+    pub fn nv_image(&mut self, n: u8, mode: u8) -> Result<&mut Self, EscPosError> {
+        if n == 0 {
+            return Err(EscPosError::OutOfRange {
+                what: "NV image number",
+                value: 0,
+                min: 1,
+                max: 255,
+            });
+        }
+        if !matches!(mode, 0..=3 | 48..=51) {
+            return Err(EscPosError::OutOfRange {
+                what: "NV image mode",
+                value: usize::from(mode),
+                min: 0,
+                max: 3,
+            });
+        }
+        self.buf.extend_from_slice(&[FS, b'p', n, mode]);
+        Ok(self)
+    }
 }
 
 #[cfg(test)]
@@ -831,6 +882,29 @@ mod tests {
         p.barcode(BarcodeKind::Ean13, b"400638133393", 80, 3)
             .unwrap();
         assert_eq!(&p.as_bytes()[6..10], &[GS, b'k', 67, 12]);
+    }
+
+    #[test]
+    fn nv_image_exact_bytes_and_ranges() {
+        // RP80 Command Set p28: FS p n m = 1C 70 n m.
+        let mut p = EscPos::new();
+        p.nv_image(1, 0).unwrap();
+        p.nv_image(255, 51).unwrap();
+        p.nv_image(7, 3).unwrap();
+        p.nv_image(2, 48).unwrap();
+        assert_eq!(
+            p.as_bytes(),
+            &[
+                0x1C, 0x70, 0x01, 0x00, 0x1C, 0x70, 0xFF, 0x33, 0x1C, 0x70, 0x07, 0x03, 0x1C,
+                0x70, 0x02, 0x30
+            ]
+        );
+        let mut q = EscPos::new();
+        assert!(q.nv_image(0, 0).is_err());
+        for bad in [4u8, 5, 47, 52, 255] {
+            assert!(q.nv_image(1, bad).is_err(), "mode {bad} must be refused");
+        }
+        assert!(q.is_empty());
     }
 
     #[test]

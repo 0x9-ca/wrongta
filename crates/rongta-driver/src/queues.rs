@@ -1,15 +1,7 @@
-//! Deciding what to do with existing print queues when a printer is
-//! installed (platform-independent, so it is tested on the host).
-//!
-//! The tagged v0.2.0 release and earlier (current builds still report
-//! version 0.2.0) named every port after the printer's USB instance with
-//! `&` written as `_` (`RongtaUSB PORT:ID-5_2a5d1e1_0_2`). The same
-//! printer now has a different port name (`ID-5&2a5d1e1&0&2`, or `SN-<serial>`
-//! now that serial numbers are read), so a queue created by such a version
-//! must be moved to the new port instead of getting a second queue next to
-//! it.
+//! Queue installation keeps existing queues on their current ports.
 
-use rongta_usb::UsbPrinter;
+use crate::models::{model_for_printer, DriverVariant};
+use rongta_usb::{is_valid_usb_port, UsbPrinter};
 
 /// One existing print queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,80 +32,88 @@ impl QueueInfo {
 /// What to do for a printer being installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueuePlan {
-    /// A Rongta queue already prints to the printer's port: keep it.
     Keep { queue: String },
-    /// A Rongta queue prints to the port an earlier version gave this
-    /// printer: switch it to `ports` (the old port replaced by the new one).
-    Migrate {
-        queue: String,
-        old_port: String,
-        ports: String,
-        /// No other queue uses the old port, so it can be removed.
-        old_port_unused: bool,
-    },
-    /// Like `Migrate`, but the spooler cannot use the new port yet (the
-    /// port monitor that names it is not loaded, e.g. an updated monitor
-    /// waits for a spooler restart): leave the queue on its old port, which
-    /// the new monitor still resolves, and migrate on a later run.
-    MigrateLater { queue: String, old_port: String },
-    /// No queue serves this printer yet.
     Create,
 }
 
-impl QueuePlan {
-    /// This plan, with a migration postponed unless the spooler can use the
-    /// printer's new port now (`new_port_usable`). Switching a queue to a
-    /// port the running monitor does not know either fails or leaves the
-    /// queue on a port nothing resolves until the spooler restarts.
-    pub fn migrate_when(self, new_port_usable: bool) -> QueuePlan {
-        match self {
-            QueuePlan::Migrate {
-                queue, old_port, ..
-            } if !new_port_usable => QueuePlan::MigrateLater { queue, old_port },
-            plan => plan,
-        }
-    }
-}
-
-/// Decide how to give `printer` a queue, given the existing `queues`.
-pub fn plan_queue(queues: &[QueueInfo], printer: &UsbPrinter) -> QueuePlan {
-    let port = printer.port_name.as_str();
-    if let Some(queue) = queues.iter().find(|q| q.rongta && q.uses_port(port)) {
-        return QueuePlan::Keep {
+/// Keep the first Rongta queue that already prints to the assigned USB port.
+pub fn plan_usb_queue(queues: &[QueueInfo], usb_port: &str) -> QueuePlan {
+    match queues.iter().find(|q| q.rongta && q.uses_port(usb_port)) {
+        Some(queue) => QueuePlan::Keep {
             queue: queue.name.clone(),
-        };
-    }
-    let legacy = queues.iter().filter(|q| q.rongta).find_map(|q| {
-        q.port_list()
-            .find(|p| printer.is_legacy_port_name(p))
-            .map(|old| (q, old.to_string()))
-    });
-    let Some((queue, old_port)) = legacy else {
-        return QueuePlan::Create;
-    };
-    let ports = replace_port(&queue.ports, &old_port, port);
-    let old_port_unused = !queues
-        .iter()
-        .any(|q| q.name != queue.name && q.uses_port(&old_port));
-    QueuePlan::Migrate {
-        queue: queue.name.clone(),
-        old_port,
-        ports,
-        old_port_unused,
+        },
+        None => QueuePlan::Create,
     }
 }
 
-/// `ports` with every entry equal (case-insensitively) to `old` replaced by
-/// `new`, without creating a duplicate entry.
-pub fn replace_port(ports: &str, old: &str, new: &str) -> String {
-    let mut result: Vec<&str> = Vec::new();
-    for p in ports.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let p = if p.eq_ignore_ascii_case(old) { new } else { p };
-        if !result.iter().any(|r| r.eq_ignore_ascii_case(p)) {
-            result.push(p);
-        }
+/// Each present USB printer contributes its port or None if Windows could
+/// not identify it. A missing match therefore leaves the connection uncertain.
+pub fn unmatched_usb_queues(
+    queues: &[QueueInfo],
+    printer_ports: &[Option<String>],
+) -> Vec<QueueInfo> {
+    queues
+        .iter()
+        .filter(|q| {
+            q.rongta
+                && is_valid_usb_port(&q.ports)
+                && !printer_ports
+                    .iter()
+                    .flatten()
+                    .any(|p| p.eq_ignore_ascii_case(&q.ports))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Check the current queue against the port recorded when the move was offered.
+pub fn check_queue_move<'a>(
+    queue: &QueueInfo,
+    driver: &str,
+    expected_port: &str,
+    printer: &'a UsbPrinter,
+    listed: bool,
+) -> Result<&'a str, String> {
+    if !queue.rongta {
+        return Err("The queue does not use a Rongta driver.".into());
     }
-    result.join(",")
+    if !is_valid_usb_port(expected_port) || queue.ports != expected_port {
+        return Err("The queue must print only to the expected USB port.".into());
+    }
+    if driver != DriverVariant::for_model(&model_for_printer(printer)).name {
+        return Err("The queue driver does not match the printer model.".into());
+    }
+    let port = printer
+        .usb_port
+        .as_deref()
+        .filter(|p| is_valid_usb_port(p))
+        .ok_or_else(|| "The printer has no valid USB port.".to_string())?;
+    if port == expected_port {
+        return Err("The queue already prints to this port.".into());
+    }
+    if !listed {
+        return Err(format!("The Print Spooler does not list {port}."));
+    }
+    Ok(port)
+}
+
+/// The Rongta queues that print to `printer`, found by the Windows USB port
+/// behind it (`USB001`, ...), never by name: a queue renamed in Windows still
+/// prints to the same port, so it is still found. Empty when Windows has not
+/// given the printer a USB port. In the order Windows lists the queues.
+pub fn queues_of_printer<'a>(queues: &'a [QueueInfo], printer: &UsbPrinter) -> Vec<&'a QueueInfo> {
+    let Some(port) = printer
+        .usb_port
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return Vec::new();
+    };
+    queues
+        .iter()
+        .filter(|q| q.rongta && q.uses_port(port))
+        .collect()
 }
 
 #[cfg(test)]
@@ -142,94 +142,104 @@ mod tests {
         }
     }
 
+    fn on_port(mut p: UsbPrinter, usb_port: Option<&str>) -> UsbPrinter {
+        p.usb_port = usb_port.map(str::to_string);
+        p
+    }
+
     #[test]
-    fn upgraded_queue_is_moved_not_duplicated() {
-        for p in [
-            printer(None, "5&2a5d1e1&0&2"),
-            printer(Some("ABC123"), "5&2a5d1e1&0&2"),
-        ] {
-            let queues = vec![
-                queue("Rongta RP80", "RongtaUSB PORT:ID-5_2a5d1e1_0_2", true),
-                queue("Office", "LPT1:", false),
-            ];
-            assert_eq!(
-                plan_queue(&queues, &p),
-                QueuePlan::Migrate {
-                    queue: "Rongta RP80".into(),
-                    old_port: "RongtaUSB PORT:ID-5_2a5d1e1_0_2".into(),
-                    ports: p.port_name.clone(),
-                    old_port_unused: true,
-                }
-            );
+    fn a_renamed_queue_is_found_by_its_port() {
+        let a = on_port(printer(Some("GD100000000000001"), "GD100000000000001"), Some("USB001"));
+        let b = on_port(printer(Some("GD1000000000A0002"), "GD1000000000A0002"), Some("USB003"));
+        let before = vec![
+            queue("Rongta 80Series2 (ID-gd100000000000001)", "USB001", true),
+            queue("Rongta 80Series2 (ID-gd1000000000a0002)", "USB003", true),
+        ];
+        let after = vec![
+            queue("ReceiptPrinter_2", "USB003", true),
+            queue("BackCounter", "usb001", true),
+            queue("Office", "USB002", false),
+        ];
+        let names = |qs: &[QueueInfo], p: &UsbPrinter| -> Vec<String> {
+            queues_of_printer(qs, p).iter().map(|q| q.name.clone()).collect()
+        };
+        assert_eq!(names(&before, &a), ["Rongta 80Series2 (ID-gd100000000000001)"]);
+        assert_eq!(names(&after, &a), ["BackCounter"]);
+        assert_eq!(names(&after, &b), ["ReceiptPrinter_2"]);
+    }
+
+    #[test]
+    fn only_rongta_queues_on_the_printers_own_port_belong_to_it() {
+        let a = on_port(printer(Some("S1"), "S1"), Some("USB001"));
+        let queues = vec![
+            queue("Other vendor", "USB001", false),
+            queue("Rongta on USB0010", "USB0010", true),
+            queue("Two ports", "LPT1:, USB001", true),
+            queue("Second", "USB001", true),
+        ];
+        let names: Vec<&str> = queues_of_printer(&queues, &a).iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(names, ["Two ports", "Second"]);
+        for none in [None, Some(""), Some("  ")] {
+            assert!(queues_of_printer(&queues, &on_port(a.clone(), none)).is_empty());
         }
     }
 
     #[test]
-    fn current_queue_is_kept_and_others_are_left_alone() {
-        let p = printer(Some("ABC123"), "5&2a5d1e1&0&2");
-        let queues = vec![
-            queue("Old", "RongtaUSB PORT:ID-5_2a5d1e1_0_2", true),
-            queue("Current", "rongtausb port:sn-abc123", true),
+    fn installation_keeps_only_a_matching_rongta_queue() {
+        let queues = [
+            queue("A", "RongtaUSB PORT:ID-1", true),
+            queue("B", "usb001", true),
+            queue("C", "USB002", false),
         ];
         assert_eq!(
-            plan_queue(&queues, &p),
-            QueuePlan::Keep {
-                queue: "Current".into()
-            }
+            plan_usb_queue(&queues, "USB001"),
+            QueuePlan::Keep { queue: "B".into() }
         );
-        // Another socket's legacy port, or a non-Rongta queue on the legacy
-        // port, is not this printer's queue.
-        let queues = vec![
-            queue("Other", "RongtaUSB PORT:ID-5_2a5d1e1_0_3", true),
-            queue("Foreign", "RongtaUSB PORT:ID-5_2a5d1e1_0_2", false),
-        ];
-        assert_eq!(plan_queue(&queues, &p), QueuePlan::Create);
+        assert_eq!(plan_usb_queue(&queues, "USB002"), QueuePlan::Create);
     }
 
     #[test]
-    fn shared_old_port_is_kept() {
-        let p = printer(None, "5&1&0&1");
-        let queues = vec![
-            queue("A", "RongtaUSB PORT:ID-5_1_0_1", true),
-            queue("B", "RongtaUSB PORT:ID-5_1_0_1", false),
+    fn unmatched_queues_require_one_valid_port_and_no_known_match() {
+        let queues = [
+            queue("A", "USB001", true),
+            queue("B", "USB002", true),
+            queue("C", "USB003", false),
+            queue("D", "USB004,USB005", true),
+            queue("E", "USB01", true),
+            queue("F", "LPT1:", true),
+            queue("G", "", true),
         ];
-        let QueuePlan::Migrate {
-            old_port_unused, ..
-        } = plan_queue(&queues, &p)
-        else {
-            panic!("expected a migration");
-        };
-        assert!(!old_port_unused);
+        let ports = [Some("usb002".to_string()), None];
+        assert_eq!(unmatched_usb_queues(&queues, &ports), queues[..1]);
+        assert_eq!(unmatched_usb_queues(&queues, &[]), queues[..2]);
     }
 
     #[test]
-    fn migration_waits_for_a_usable_port() {
-        let p = printer(Some("ABC123"), "5&2a5d1e1&0&2");
-        let queues = vec![queue(
-            "Rongta RP80",
-            "RongtaUSB PORT:ID-5_2a5d1e1_0_2",
-            true,
-        )];
-        let plan = plan_queue(&queues, &p);
-        assert!(matches!(plan, QueuePlan::Migrate { .. }));
-        assert_eq!(plan.clone().migrate_when(true), plan);
+    fn move_requires_the_expected_queue_driver_and_ports() {
+        let mut p = on_port(printer(None, "test"), Some("USB002"));
+        let driver = DriverVariant::for_model(&model_for_printer(&p)).name;
+        let other = crate::DRIVER_VARIANTS
+            .iter()
+            .find(|v| v.name != driver)
+            .unwrap();
+        let q = queue("A", "USB001", true);
         assert_eq!(
-            plan.migrate_when(false),
-            QueuePlan::MigrateLater {
-                queue: "Rongta RP80".into(),
-                old_port: "RongtaUSB PORT:ID-5_2a5d1e1_0_2".into(),
-            }
+            check_queue_move(&q, driver, "USB001", &p, true),
+            Ok("USB002")
         );
-        // Other plans are not affected.
-        assert_eq!(QueuePlan::Create.migrate_when(false), QueuePlan::Create);
-        let keep = QueuePlan::Keep { queue: "Q".into() };
-        assert_eq!(keep.clone().migrate_when(false), keep);
-    }
-
-    #[test]
-    fn ports_are_replaced_in_pooled_lists() {
-        assert_eq!(replace_port("A,B, C", "b", "N"), "A,N,C");
-        assert_eq!(replace_port("A,N", "A", "N"), "N");
-        assert_eq!(replace_port("", "A", "N"), "");
+        let foreign = queue("A", "USB001", false);
+        assert!(check_queue_move(&foreign, driver, "USB001", &p, true).is_err());
+        assert!(check_queue_move(&q, other.name, "USB001", &p, true).is_err());
+        assert!(check_queue_move(&q, driver, "USB003", &p, true).is_err());
+        assert!(check_queue_move(&q, driver, "USB001", &p, false).is_err());
+        for ports in ["USB001,USB003", "USB001,", "LPT1:", "USB01"] {
+            let changed = queue("A", ports, true);
+            assert!(check_queue_move(&changed, driver, "USB001", &p, true).is_err());
+            assert!(check_queue_move(&changed, driver, ports, &p, true).is_err());
+        }
+        for port in [None, Some("USB001"), Some("USB01"), Some("LPT1:")] {
+            p.usb_port = port.map(str::to_string);
+            assert!(check_queue_move(&q, driver, "USB001", &p, true).is_err());
+        }
     }
 }

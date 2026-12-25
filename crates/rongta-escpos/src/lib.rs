@@ -4,6 +4,7 @@
 //! dialogs ("80Cmd Test", "Set Printer", ...) with a small, testable library.
 
 mod commands;
+pub mod rp332;
 mod status;
 
 pub use commands::{

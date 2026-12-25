@@ -4,11 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Registry layout, validation and persistence shared with the Rongta USB port monitor"
+description = "Port-name and setting validators and the HKLM\\SOFTWARE\\wrongta store (USB ID opt-in)"
 
-# Plain rlib with no exported symbols: the monitor entry points live only in
-# rongta_mon.dll (crate rongta-mon), so linking this crate into the GUI, the
-# CLI or the OEM UI DLL never turns them into a port monitor.
+# Plain rlib with no exported symbols.
 [lib]
 crate-type = ["rlib"]
 
@@ -19,5 +17,7 @@ rongta-settings = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Registry",
 ] }

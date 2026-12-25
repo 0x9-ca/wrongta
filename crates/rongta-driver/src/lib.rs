@@ -2,30 +2,64 @@
 //!
 //! The vendor package installs a UniDrv minidriver (GPD + OEM UI/render DLLs)
 //! plus its own USB port monitor. This crate keeps the inbox Microsoft
-//! components (`UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL`), installs our port
-//! monitor, generates a GPD from [`rongta_settings`], and creates one normal
-//! Windows print queue per connected printer.
+//! components (`UNIDRV.DLL`, `UNIDRVUI.DLL`, `UNIRES.DLL`), generates a GPD
+//! from [`rongta_settings`], and creates one normal Windows print queue per
+//! connected printer on the port Windows' own USB port monitor gave it
+//! (`USB001`, ...). No port monitor of this project is registered.
 //!
 //! On non-Windows hosts only the platform-independent GPD/model code is
 //! compiled; this is what the tests exercise.
 
 pub mod arch;
+pub mod driver_files;
 pub mod gpd;
 pub mod models;
 pub mod queues;
+pub mod spooler;
 pub mod wide;
+
+pub mod serials;
 
 #[cfg(windows)]
 pub mod install;
+#[cfg(windows)]
+mod interrupt;
+#[cfg(windows)]
+pub mod usb_opt_in;
+#[cfg(windows)]
+mod usb_ports;
+#[cfg(windows)]
+pub mod usbflags;
 #[cfg(windows)]
 mod secure_fs;
 
 pub use gpd::{generate_gpd, GpdConfig};
 
+/// Refuse to run as a 32-bit process on 64-bit Windows (WOW64). There the
+/// x86 build would see redirected or virtualized registry and file system
+/// views that the 64-bit spooler and property page do not use. Both
+/// programs call this right after [`harden_dll_search`].
+#[cfg(windows)]
+pub fn refuse_wow64() -> Result<(), String> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process};
+    let mut wow64: windows_sys::core::BOOL = 0;
+    // SAFETY: pseudo handle of the current process and a valid out pointer.
+    if unsafe { IsWow64Process(GetCurrentProcess(), &mut wow64) } == 0 {
+        return Err("cannot tell whether this program runs under WOW64".into());
+    }
+    if wow64 != 0 {
+        Err("this is the 32-bit (x86) build, but Windows is 64-bit: use the x64 or arm64 \
+             package"
+            .into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Restrict where Windows looks for DLLs loaded by name at run time to
 /// System32, so a DLL planted next to the program (or in the current
 /// directory) is never loaded. Both programs that can run elevated to
-/// install the driver (`rongta-tool` and `rongta-gui`) call this first
+/// install the driver (`wrongta-tool` and `wrongta-gui`) call this first
 /// thing in `main`.
 ///
 /// Failures of `SetDllDirectoryW`/`SetDefaultDllDirectories` are ignored

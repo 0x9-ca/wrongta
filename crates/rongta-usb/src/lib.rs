@@ -4,29 +4,33 @@
 //! Rongta `ToolUseDll.dll` (`USBDevice`, `PrinterDevice`, `DeviceFactory`).
 //! The serial, parallel and network transports (`ComDevice`, `LPTDevice`,
 //! `ENetDevice`), the UDP printer search and firmware download were not
-//! carried over: only `usbprint` devices whose VID/PID is in
-//! [`usb_ids::KNOWN_USB_PRINTER_IDS`] are enumerated (that table, taken from
-//! the original `ToolUseDll.dll` plus one ID from the original ARM64 port
-//! monitor, also lists some IDs of other vendors). Its most important
+//! carried over: only `usbprint` devices with Rongta's own VID/PID
+//! ([`usb_ids::RONGTA_USB_PRINTER_IDS`]) are enumerated, plus IDs from
+//! [`usb_ids::KNOWN_USB_PRINTER_IDS`] that an administrator allowed (that
+//! table, taken from the original `ToolUseDll.dll` plus one ID from the
+//! original ARM64 port monitor, also lists some IDs of other vendors). Its
+//! most important
 //! difference is that devices are addressed by a stable identity instead of
 //! "the first device with this VID/PID", so several identical printers can
 //! be used at the same time.
 //!
-//! Every [`enumerate`] call queries the IEEE-1284 ID of every matching
-//! device (bounded at 1.5 s, retried once), so a silent device can make one
-//! enumeration take about 3 s longer.
+//! [`enumerate`] queries the IEEE-1284 ID of a matching device once per
+//! device arrival (bounded at 1.5 s, retried once) and reuses that answer
+//! until the device arrives again. A silent device can make an enumeration
+//! take about 3 s longer each time until it answers.
 //!
 //! # Concurrency
 //!
 //! The usbprint device interface does not give one opener exclusive access:
-//! the spooler (through the port monitor), the GUI and the CLI can all open
-//! the same printer at once, so writes from different handles can
-//! interleave (how usbprint.sys orders them has not been observed). Every party that talks to a device must
-//! therefore hold a [`DeviceLock`] for that device around each logical
-//! operation (the monitor from `StartDocPort` to `EndDocPort`). Nothing in
-//! this crate assumes any other exclusivity.
+//! the spooler, the GUI and the CLI can all open the same printer at once, so
+//! writes from different handles can interleave (how usbprint.sys orders them
+//! has not been observed). The GUI and the CLI hold a [`DeviceLock`] for the
+//! device around each logical operation. Windows' USB port monitor does not
+//! take this lock, so a caller also has to check for queued print jobs before
+//! it opens the printer. Nothing in this crate assumes any other exclusivity.
 
 pub mod identity;
+pub mod trust;
 pub mod usb_ids;
 
 #[cfg(not(windows))]
@@ -68,8 +72,141 @@ pub struct UsbPrinter {
     /// True when another connected device reports the same serial identity.
     /// Both devices then use their instance identity instead.
     pub serial_conflict: bool,
-    /// Port name derived from `id` (`RongtaUSB PORT:<token>`).
+    /// Port name derived from `id` (`RongtaUSB PORT:<token>`). With no
+    /// custom port monitor this is the key the printer's settings are
+    /// stored under, and no longer a spooler port.
     pub port_name: String,
+    /// The port Windows' own USB port monitor shows for this printer
+    /// (`USB001`, ...), when Windows has assigned one. Print queues use it.
+    pub usb_port: Option<String>,
+    /// `bcdDevice` from the device's USB hardware ID (`REV_xxxx`), when
+    /// Windows reported it.
+    pub revision: Option<u16>,
+}
+
+/// The only `Base Name` this project accepts for a port of Windows' USB
+/// port monitor. Other base names (`DOT4_`, `TS`, ...) belong to other
+/// port classes and are never used for a print queue here.
+pub const USB_PORT_BASE: &str = "USB";
+
+/// Highest `Port Number` accepted ([`usb_port_name`] and
+/// [`is_valid_usb_port`] use the same range, 1 to 9999).
+pub const MAX_USB_PORT_NUMBER: u32 = 9_999;
+
+/// Name of the port Windows' USB port monitor shows for a printer
+/// interface: its `Base Name`, which must be exactly [`USB_PORT_BASE`],
+/// followed by its `Port Number` (1 to [`MAX_USB_PORT_NUMBER`]) as at least
+/// three digits (`USB001`). `None` for any other base name or number.
+///
+/// This and [`is_valid_usb_port`] are one rule: a name is valid exactly
+/// when this function produces it.
+pub fn usb_port_name(base: &str, number: u32) -> Option<String> {
+    (base == USB_PORT_BASE && (1..=MAX_USB_PORT_NUMBER).contains(&number))
+        .then(|| format!("{USB_PORT_BASE}{number:03}"))
+}
+
+/// True when `name` is a port name [`usb_port_name`] can produce: `USB`
+/// followed by the port number with at least three digits and no extra
+/// leading zero (`USB001`, `USB1234`). Checked before such a name is
+/// stored, compared or given to the spooler.
+pub fn is_valid_usb_port(name: &str) -> bool {
+    let Some(digits) = name.strip_prefix(USB_PORT_BASE) else {
+        return false;
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| usb_port_name(USB_PORT_BASE, n))
+        .is_some_and(|canonical| canonical == name)
+}
+
+/// The `bcdDevice` revision in a USB hardware ID such as
+/// `USB\VID_0FE6&PID_811E&REV_0100`.
+pub fn revision_from_hardware_id(id: &str) -> Option<u16> {
+    let upper = id.trim().to_ascii_uppercase();
+    let rest = upper.strip_prefix("USB\\")?;
+    let rev = rest.split('&').find_map(|part| part.strip_prefix("REV_"))?;
+    if rev.len() != 4 {
+        return None;
+    }
+    u16::from_str_radix(rev, 16).ok()
+}
+
+/// The USB serial number Windows used as the device's instance segment, or
+/// `None` when Windows built the segment from the USB socket instead. Such
+/// a segment contains `&` (`5&2a5d1e1&0&2`), as for a device without a
+/// serial number or one whose serial number Windows ignores.
+pub fn usb_serial_from_instance(instance: &str) -> Option<&str> {
+    let instance = instance.trim();
+    (!instance.is_empty() && !instance.contains('&')).then_some(instance)
+}
+
+#[cfg(test)]
+mod usb_port_tests {
+    use super::*;
+
+    #[test]
+    fn usb_port_names_follow_usbmon() {
+        assert_eq!(usb_port_name("USB", 1).as_deref(), Some("USB001"));
+        assert_eq!(usb_port_name("USB", 3).as_deref(), Some("USB003"));
+        assert_eq!(usb_port_name("USB", 1234).as_deref(), Some("USB1234"));
+        assert_eq!(usb_port_name("USB", 0), None);
+        assert_eq!(usb_port_name("", 1), None);
+        assert_eq!(usb_port_name("US B", 1), None);
+        assert_eq!(usb_port_name("USB\\..", 1), None);
+        // One rule with is_valid_usb_port: only the base name "USB".
+        assert_eq!(usb_port_name("DOT4", 1), None);
+        assert_eq!(usb_port_name("usb", 1), None);
+        assert_eq!(usb_port_name("USB", 9_999).as_deref(), Some("USB9999"));
+        assert_eq!(usb_port_name("USB", 10_000), None);
+    }
+
+    #[test]
+    fn usb_port_rule_is_one_rule() {
+        // Every name the builder produces is valid, and nothing else is.
+        for n in [1, 2, 9, 10, 99, 100, 999, 1_000, 9_999] {
+            let name = usb_port_name("USB", n).unwrap();
+            assert!(is_valid_usb_port(&name), "{name}");
+        }
+        for bad in [
+            "", "USB", "USB0", "USB01", "USB000", "USB0001", "USB00001", "USB10000",
+            "USB12345", "usb001", "Usb001", "USB001:", " USB001", "USB001 ", "USB+01",
+            "USB-01", "DOT4001", "LPT1:", "RongtaUSB PORT:SN-1", "USB\u{0660}01",
+            "USB\u{FF11}23",
+        ] {
+            assert!(!is_valid_usb_port(bad), "{bad:?}");
+        }
+        assert!(is_valid_usb_port("USB001"));
+        assert!(is_valid_usb_port("USB1234"));
+    }
+
+    #[test]
+    fn revision_is_read_from_the_hardware_id() {
+        assert_eq!(
+            revision_from_hardware_id(r"USB\VID_0FE6&PID_811E&REV_0100"),
+            Some(0x0100)
+        );
+        assert_eq!(
+            revision_from_hardware_id(r"usb\vid_0fe6&pid_811e&rev_01a0"),
+            Some(0x01A0)
+        );
+        assert_eq!(revision_from_hardware_id(r"USB\VID_0FE6&PID_811E"), None);
+        assert_eq!(revision_from_hardware_id(r"USB\VID_0FE6&PID_811E&REV_1"), None);
+        assert_eq!(revision_from_hardware_id(r"USBPRINT\80Series248CB"), None);
+    }
+
+    #[test]
+    fn location_based_instances_have_no_serial() {
+        assert_eq!(
+            usb_serial_from_instance("GD100000000000001"),
+            Some("GD100000000000001")
+        );
+        assert_eq!(usb_serial_from_instance("5&2a5d1e1&0&2"), None);
+        assert_eq!(usb_serial_from_instance(""), None);
+    }
 }
 
 impl UsbPrinter {
@@ -95,6 +232,8 @@ impl UsbPrinter {
             model: id1284.and_then(|i| i.model.clone()),
             serial,
             serial_conflict: false,
+            usb_port: None,
+            revision: None,
         }
     }
 
@@ -151,10 +290,9 @@ impl UsbPrinter {
 }
 
 /// Key under which two serial identities count as the same device: the
-/// ASCII-lowercased port name. Port names become registry key names under
-/// the monitor's `Ports` key (and per-port file names on NTFS), which are
-/// compared case-insensitively, so serials that differ only in letter case
-/// must not get separate ports.
+/// ASCII-lowercased port name. Profile file names are derived from port names
+/// and NTFS compares them without regard to case, so serials that differ only
+/// in letter case must not get separate ports.
 fn serial_conflict_key(sid: &DeviceId) -> String {
     sid.port_name().to_ascii_lowercase()
 }
@@ -235,9 +373,9 @@ pub trait Transport {
 
 /// Cross-process exclusive access to one printer.
 ///
-/// All users of a device (port monitor, GUI, CLI) hold this lock around each
-/// logical operation so their output is never interleaved. Key it with the
-/// device interface path ([`UsbPrinter::path`] or
+/// The GUI and the CLI hold this lock around each logical operation so that
+/// their output does not interleave. Windows print jobs do not take it. Key
+/// it with the device interface path ([`UsbPrinter::path`] or
 /// [`Connection::device_path`]); every party must use the same key.
 ///
 /// On Windows this is a named mutex in the `Global\` namespace whose name is
@@ -245,8 +383,7 @@ pub trait Transport {
 /// DACL granting SYSTEM and Administrators full access and Interactive and
 /// Authenticated users `SYNCHRONIZE | MUTEX_MODIFY_STATE`. A mutex abandoned
 /// by a crashed holder counts as acquired. The mutex is owned by a private
-/// helper thread, so the guard may be dropped on any thread (the spooler
-/// does not promise to call `StartDocPort` and `EndDocPort` on the same one).
+/// helper thread, so the guard may be dropped on any thread.
 ///
 /// Elsewhere this is a no-op.
 #[derive(Debug)]
@@ -349,9 +486,9 @@ impl Connection {
     /// Write every byte, retrying short writes.
     ///
     /// Returns the number of bytes actually transferred together with the
-    /// result, so a caller (such as the port monitor's `WritePort`) can
-    /// report progress even when the write failed part-way. Stops at the
-    /// first failed request instead of waiting for another timeout.
+    /// result, so a caller can report progress even when the write failed
+    /// part-way. Stops at the first failed request instead of waiting for
+    /// another timeout.
     pub fn write_all_counted(&mut self, mut data: &[u8]) -> (usize, io::Result<()>) {
         let mut total = 0usize;
         while !data.is_empty() {
@@ -406,6 +543,13 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
     let mut printers = platform::enumerate()?;
     resolve_serial_conflicts(&mut printers);
     Ok(printers)
+}
+
+/// The extra USB IDs an administrator allowed (see [`usb_ids`]). Empty
+/// when none are stored, or when the registry key is missing or can be
+/// written by anyone other than SYSTEM, Administrators or TrustedInstaller.
+pub fn opted_in_usb_ids() -> Vec<(u16, u16)> {
+    platform::opted_in_ids()
 }
 
 /// Find one device by identity (exact comparison on the sanitized form).
