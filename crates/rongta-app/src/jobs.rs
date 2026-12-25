@@ -470,7 +470,7 @@ pub(crate) use win::Printer;
 use win::change;
 
 #[cfg(not(windows))]
-const WINDOWS_ONLY: &str = "print queues exist only on Windows";
+pub(crate) const WINDOWS_ONLY: &str = "print queues exist only on Windows";
 
 /// Print queues need Windows.
 #[cfg(not(windows))]

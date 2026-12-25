@@ -382,14 +382,14 @@ mod win {
         launch_gui_for(None)
     }
 
-    /// Whether the program has version information. The programs of version
-    /// 0.4.0 and earlier have none.
-    fn has_version_information(program: &Installed) -> bool {
+    /// Whether the program at the absolute path `exe` has version
+    /// information. The programs of version 0.4.0 and earlier have none.
+    fn has_version_information(exe: &str) -> bool {
         /// RT_VERSION, the resource type of version information. A program
         /// has at most one such resource, with the ID 1.
         const VERSION: *const u16 = 16 as _;
         const ID: *const u16 = 1 as _;
-        let path = wide(&program.exe);
+        let path = wide(exe);
         // SAFETY: The absolute path is terminated. As a data file, nothing of
         // the program is run.
         let module = unsafe {
@@ -413,7 +413,7 @@ mod win {
     pub fn launch_gui_for(port: Option<&str>) -> Result<(), String> {
         let mut arguments = super::gui_arguments(port)?;
         let installed = checked(Program::Gui)?;
-        if !arguments.is_empty() && !has_version_information(&installed) {
+        if !arguments.is_empty() && !has_version_information(&installed.exe) {
             arguments.clear();
         }
         let Installed { dir, exe, .. } = &installed;
@@ -451,6 +451,16 @@ mod win {
         drop(Handle(process.hProcess));
         drop(installed);
         Ok(())
+    }
+
+    #[test]
+    fn version_information_is_found_where_there_is_some() {
+        let system = std::env::var("SystemRoot").unwrap();
+        assert!(has_version_information(&format!(r"{system}\System32\kernel32.dll")));
+        // Only the build scripts of the two programs add some.
+        let own = std::env::current_exe().unwrap();
+        assert!(!has_version_information(own.to_str().unwrap()));
+        assert!(!has_version_information(r"C:\Wrongta does not exist.exe"));
     }
 }
 

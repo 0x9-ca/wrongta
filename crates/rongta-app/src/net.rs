@@ -367,7 +367,7 @@ impl Backend for NetBackend {
             path: printer.path.clone(),
             timeout,
             failed: false,
-            _lock: lock,
+            lock,
         }))
     }
 }
@@ -379,7 +379,7 @@ struct NetConnection {
     timeout: Duration,
     /// After a failed write nobody knows how much the printer got.
     failed: bool,
-    _lock: DeviceLock,
+    lock: DeviceLock,
 }
 
 /// Marks the one error of [`NetBackend::open_with_timeout`] that says
@@ -444,6 +444,12 @@ impl Connection for NetConnection {
             }
         }
         Ok(buf[..len].to_vec())
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.lock
+            .was_abandoned()
+            .then(|| crate::abandoned_notice(&self.path))
     }
 
     fn read_more(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {

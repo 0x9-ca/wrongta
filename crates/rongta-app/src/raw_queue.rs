@@ -223,7 +223,7 @@ fn describe(queue: &str, failure: &Failure) -> String {
 #[cfg(not(windows))]
 mod platform {
     pub(super) fn send(_queue: &str, _document: &str, _data: &[u8]) -> Result<u32, String> {
-        Err("print queues exist only on Windows".into())
+        Err(crate::jobs::WINDOWS_ONLY.into())
     }
 }
 
@@ -501,6 +501,15 @@ mod tests {
             Err(StoredLogoError::NotSent(_))
         ));
         assert!(SENT.take().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_queue_that_does_not_exist_is_an_error() {
+        let name = "Wrongta test queue that does not exist";
+        let err = send(name, "test", b"test\n").unwrap_err();
+        // Named, or the spooler of this computer is stopped.
+        assert!(err.contains("print queue"), "{err}");
     }
 
     #[cfg(not(windows))]
