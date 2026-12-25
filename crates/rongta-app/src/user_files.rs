@@ -15,19 +15,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-pub enum WriteMode<'a> {
-    /// Write into the existing file. A failed write loses the old content,
-    /// so this is only for files that can be created again.
-    Direct,
-    /// Write `temporary` in the same folder, then rename it over the file.
-    /// With ordinary user rights in an elevated program the name of the
-    /// temporary file is chosen here instead and it is always removed.
-    Replace {
-        temporary: &'a Path,
-        remove_on_failure: bool,
-    },
-    /// Like `Replace`, with a temporary name that no other program and no
-    /// other thread uses, removed on every failure.
+pub enum WriteMode {
+    /// Write a new file in the same folder, then rename it over the file. Its
+    /// name is one that no other program and no other thread uses, and it is
+    /// removed on every failure.
     Atomic,
     /// Create the file. A file that exists already, also one that appears at
     /// the last moment, stays as it is and gives an error of the kind
@@ -71,7 +62,7 @@ impl WriteError {
     }
 }
 
-pub fn write(dir: &Path, path: &Path, text: &str, mode: WriteMode<'_>) -> Result<(), WriteError> {
+pub fn write(dir: &Path, path: &Path, text: &str, mode: WriteMode) -> Result<(), WriteError> {
     with_user_rights(|rights| rights.write(dir, path, text, mode)).map_err(WriteError::new)?
 }
 
@@ -477,34 +468,13 @@ impl Rights {
         dir: &Path,
         path: &Path,
         text: &str,
-        mode: WriteMode<'_>,
+        mode: WriteMode,
     ) -> Result<(), WriteError> {
         let contents = text.as_bytes();
         let folder = self.folder(dir)?;
-        match (&folder, mode) {
-            (_, WriteMode::New) => folder.create(path, contents, path),
-            #[cfg(windows)]
-            (Folder::Reduced(folder), WriteMode::Direct) => folder.write(path, contents),
-            (Folder::Ordinary, WriteMode::Direct) => fs::write(path, contents),
-            (
-                Folder::Ordinary,
-                WriteMode::Replace {
-                    temporary,
-                    remove_on_failure,
-                },
-            ) => {
-                let clean = |e| {
-                    if remove_on_failure {
-                        let _ = fs::remove_file(temporary);
-                    }
-                    e
-                };
-                File::create(temporary)
-                    .and_then(|mut file| write_and_sync(&mut file, contents))
-                    .map_err(|e| WriteError::write(temporary, clean(e)))?;
-                rename_over(temporary, path).map_err(clean)
-            }
-            _ => folder.replace(path, contents),
+        match mode {
+            WriteMode::Atomic => folder.replace(path, contents),
+            WriteMode::New => folder.create(path, contents, path),
         }
         .map_err(|e| WriteError::write(path, e))
     }
@@ -575,7 +545,7 @@ mod win {
     use super::Rights;
     use std::ffi::OsString;
     use std::fs::{self, File};
-    use std::io::{Error, ErrorKind, Result, Write};
+    use std::io::{Error, ErrorKind, Result};
     use std::mem::MaybeUninit;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -725,13 +695,6 @@ mod win {
                 .open(self.child(path)?)?;
             Self::check_file(&file)?;
             Ok(file)
-        }
-
-        pub(super) fn write(&self, path: &Path, contents: &[u8]) -> Result<()> {
-            let mut file = self.open_checked(path, true)?;
-            // Shorten the file only after the write, so that it is never empty.
-            file.write_all(contents)?;
-            file.set_len(contents.len() as u64)
         }
 
         pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
@@ -1209,9 +1172,7 @@ mod win {
             protect_directory(&protected.0);
             assert_admin_owner(&protected.0);
             let temp = Directory::create(std::env::temp_dir());
-            let overwrite = temp.0.join("overwrite");
             let replace = temp.0.join("replace");
-            fs::write(&overwrite, b"original").unwrap();
             fs::write(&replace, b"original").unwrap();
             let existing = protected.0.join("existing");
             let new = protected.0.join("new");
@@ -1252,19 +1213,6 @@ mod win {
                 }
 
                 let original = contents(&protected.0);
-                let tmp = temp.0.join("unused.tmp");
-                let replace_mode = WriteMode::Replace {
-                    temporary: &tmp,
-                    remove_on_failure: true,
-                };
-                for link in [&local_link, &share_link] {
-                    let error = rights
-                        .write(&temp.0, link, "changed", replace_mode)
-                        .unwrap_err();
-                    assert_eq!(error.source.to_string(), "the file is a link");
-                    assert!(link.is_symlink());
-                    assert_eq!(contents(&protected.0), original);
-                }
                 for dir in [
                     &share,
                     &loopback,
@@ -1272,7 +1220,7 @@ mod win {
                     &folder_link,
                 ] {
                     let error = rights
-                        .write(dir, &dir.join("new"), "changed", WriteMode::Direct)
+                        .write(dir, &dir.join("new"), "changed", WriteMode::Atomic)
                         .unwrap_err();
                     assert_eq!(error.source.to_string(), LOCAL_ONLY);
                     assert_eq!(contents(&protected.0), original);
@@ -1280,29 +1228,15 @@ mod win {
                 assert!(folder_link.is_symlink());
 
                 let subfolder = temp.0.join("subfolder").join("deeper");
-                for (name, existing, mode) in [
-                    ("direct", &overwrite, WriteMode::Direct),
-                    ("replace", &replace, replace_mode),
-                ] {
-                    let path = subfolder.join(name);
-                    rights.write(&subfolder, &path, "new", mode).unwrap();
-                    assert_eq!(fs::read(&path).unwrap(), b"new");
-                    assert_user_owner(&path);
-                    rights.write(&temp.0, existing, "new", mode).unwrap();
-                    assert_eq!(fs::read(existing).unwrap(), b"new");
-                    assert!(!tmp.exists());
+                let created = subfolder.join("created");
+                for (dir, path) in [(&subfolder, &created), (&temp.0, &replace)] {
+                    rights.write(dir, path, "new", WriteMode::Atomic).unwrap();
+                    assert_eq!(fs::read(path).unwrap(), b"new");
+                    assert_user_owner(path);
                 }
+                fs::rename(&created, &replace).unwrap();
 
-                fs::write(&tmp, b"untouched").unwrap();
-                rights
-                    .write(&temp.0, &replace, "updated", replace_mode)
-                    .unwrap();
-                assert_eq!(fs::read(&tmp).unwrap(), b"untouched");
-                assert_eq!(fs::read(&replace).unwrap(), b"updated");
-                fs::rename(subfolder.join("replace"), &replace).unwrap();
-                assert_eq!(fs::read(&replace).unwrap(), b"new");
-
-                // Atomic saves and the copies of replaced files.
+                // The copies of replaced files.
                 let atomic = temp.0.join("atomic");
                 let copy = temp.0.join("atomic.bak-1");
                 rights
@@ -1343,10 +1277,6 @@ mod win {
                     assert!(link.is_symlink());
                     assert_eq!(contents(&protected.0), original);
                 }
-                let error = rights
-                    .write(&share, &share.join("new"), "changed", WriteMode::Atomic)
-                    .unwrap_err();
-                assert_eq!(error.source.to_string(), LOCAL_ONLY);
                 let left: Vec<_> = fs::read_dir(&temp.0)
                     .unwrap()
                     .map(|entry| entry.unwrap().file_name())
@@ -1379,7 +1309,7 @@ mod win {
                 let source = temp.0.join("source");
                 let target = temp.0.join("target");
                 rights
-                    .write(&temp.0, &source, "new", WriteMode::Direct)
+                    .write(&temp.0, &source, "new", WriteMode::Atomic)
                     .unwrap();
                 assert_user_owner(&source);
                 fs::write(&target, b"old").unwrap();
@@ -1529,39 +1459,24 @@ mod tests {
             fs::create_dir(&root).unwrap();
             let root = Directory(root);
             let dir = root.0.join("settings");
-            let temporary = dir.join("source");
             let target = dir.join("target");
-            let replace = |remove_on_failure| WriteMode::Replace {
-                temporary: &temporary,
-                remove_on_failure,
-            };
-            for mode in [
-                WriteMode::Direct,
-                replace(true),
-                replace(false),
-                WriteMode::Atomic,
-            ] {
-                for text in ["original", "new"] {
-                    Rights::Ordinary.write(&dir, &target, text, mode).unwrap();
-                    assert_eq!(fs::read(&target).unwrap(), text.as_bytes());
-                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-                }
-                fs::remove_file(&target).unwrap();
+            for text in ["original", "new"] {
+                Rights::Ordinary
+                    .write(&dir, &target, text, WriteMode::Atomic)
+                    .unwrap();
+                assert_eq!(fs::read(&target).unwrap(), text.as_bytes());
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
             }
 
+            fs::remove_file(&target).unwrap();
             fs::create_dir(&target).unwrap();
-            for remove in [true, false] {
-                let error = Rights::Ordinary
-                    .write(&dir, &target, "new", replace(remove))
-                    .unwrap_err();
-                assert_eq!(
-                    error.message,
-                    format!("cannot write {}: {}", target.display(), error.source)
-                );
-                assert_eq!(temporary.exists(), !remove);
-            }
-            assert_eq!(fs::read(&temporary).unwrap(), b"new");
-            fs::remove_file(&temporary).unwrap();
+            let error = Rights::Ordinary
+                .write(&dir, &target, "new", WriteMode::Atomic)
+                .unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("cannot write {}: {}", target.display(), error.source)
+            );
         }
     }
 
@@ -1632,18 +1547,6 @@ mod tests {
         let dir = Directory::create("full");
         let target = dir.0.join("profile.ini");
         fs::write(&target, b"old").unwrap();
-        let temporary = dir.0.join("temporary");
-        std::os::unix::fs::symlink("/dev/full", &temporary).unwrap();
-        let mode = WriteMode::Replace {
-            temporary: &temporary,
-            remove_on_failure: true,
-        };
-        let error = write(&dir.0, &target, "new", mode).unwrap_err();
-        assert_eq!(error.source.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(dir.names(), ["profile.ini"]);
-        assert_eq!(fs::read(&target).unwrap(), b"old");
-
-        // The same for a temporary file with a name chosen here.
         let error = replace_file(&target, b"new", |name| {
             std::os::unix::fs::symlink("/dev/full", name)?;
             File::options().write(true).open(name)
