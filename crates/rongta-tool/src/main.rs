@@ -104,7 +104,7 @@ fn refused_command_line(e: &clap::Error) -> ExitCode {
     };
     // The rest of the line may be unusable, but a script that asked for JSON
     // still gets a document.
-    if std::env::args_os().any(|arg| arg == "--json") {
+    if cli::asks_for_json(std::env::args_os()) {
         output::set_up(true, false);
         output::usage_document(&Failure::new(kind, e.to_string()));
     }

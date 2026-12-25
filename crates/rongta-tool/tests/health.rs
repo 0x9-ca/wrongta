@@ -50,6 +50,11 @@ fn check_uses_the_exit_statuses_of_monitoring_systems() {
     ] {
         assert_eq!(tool.run(args).code, 3, "{args:?}");
     }
+    // A program that reads JSON gets it for a mistake too.
+    let run = tool.run(&["check", "--nope", "--format", "json"]);
+    let error = Value::parse(&run.out).get("error").clone();
+    assert_eq!(error.get("kind").str(), "check-failed");
+    assert_eq!(error.get("exit_status").number(), 3);
 }
 
 #[test]

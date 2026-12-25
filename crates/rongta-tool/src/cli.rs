@@ -90,7 +90,8 @@ pub(crate) struct Cli {
     pub(crate) simulate: Option<SimState>,
     /// Print one JSON document on stdout instead of text. It always has the
     /// fields "ok", "notes", "warnings" and "error". Non-ASCII letters are
-    /// escaped, so every shell reads it correctly.
+    /// escaped, so every shell reads it correctly. `emulate` and `check
+    /// --watch` keep running and print a shorter document per line.
     #[arg(long, global = true, help_heading = OUTPUT)]
     pub(crate) json: bool,
     /// Leave out messages that only confirm what was done. Results, warnings
@@ -146,6 +147,18 @@ pub(crate) fn is_check(arguments: impl IntoIterator<Item = std::ffi::OsString>) 
         .ignore_errors(true)
         .try_get_matches_from(arguments)
         .is_ok_and(|matches| matches.subcommand_name() == Some("check"))
+}
+
+/// Whether an unusable command line asked for JSON: with `--json`, or with
+/// `check --format json`.
+pub(crate) fn asks_for_json(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    // What follows `--` is a value, whatever it looks like.
+    let arguments: Vec<_> = arguments.into_iter().take_while(|arg| arg != "--").collect();
+    let format = |pair: &[std::ffi::OsString]| pair[0] == "--format" && pair[1] == "json";
+    arguments
+        .iter()
+        .any(|arg| arg == "--json" || arg == "--format=json")
+        || arguments.windows(2).any(format)
 }
 
 #[derive(Subcommand)]
@@ -703,6 +716,27 @@ mod tests {
         };
         assert_eq!(name(&["--json", "settings", "set", "density", "3"]), "settings set");
         assert_eq!(name(&["list"]), "list");
+    }
+
+    #[test]
+    fn a_request_for_json_is_found_in_a_wrong_command_line() {
+        let asks = |line: &str| asks_for_json(line.split(' ').map(Into::into));
+        for line in [
+            "tool --json nope",
+            "tool check --nope --json",
+            "tool check --format json --nope",
+            "tool check --format=json --nope",
+        ] {
+            assert!(asks(line), "{line}");
+        }
+        for line in [
+            "tool nope",
+            "tool check --format nagios --nope",
+            "tool text --nope -- --json",
+            "tool check --format",
+        ] {
+            assert!(!asks(line), "{line}");
+        }
     }
 
     #[test]
