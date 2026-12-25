@@ -1875,7 +1875,10 @@ impl DecodedProfile {
                 // The end of this value is missing too.
                 text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
             }
-            problems.push(format!("line {line}: the file ends here and other settings are missing"));
+            problems.push(format!(
+                "line {line}: the file ends here, probably because a save was interrupted, and the \
+                 settings after it are missing"
+            ));
         }
         let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
         // The lenient decoder lists the keys it skips on purpose before the
@@ -1885,7 +1888,14 @@ impl DecodedProfile {
             Ok(_) => messages.len(),
             Err(e) => messages.iter().position(|m| *m == e).unwrap_or(0),
         };
-        problems.extend(messages.split_off(first_problem));
+        let unusable = messages.split_off(first_problem).into_iter();
+        problems.extend(unusable.map(|p| {
+            if p.starts_with("line ") {
+                format!("{p}; that value was not loaded")
+            } else {
+                p
+            }
+        }));
         let has_setting = text
             .lines()
             .any(|line| ini_key(line).is_some());
@@ -1927,7 +1937,9 @@ fn cut_off_line(text: &str) -> Option<usize> {
         return None;
     }
     let keys: Vec<&str> = text.lines().filter_map(ini_key).collect();
-    let missing = |d: &rongta_settings::SettingDef| !d.in_queue() && !keys.contains(&d.id);
+    let missing = |d: &rongta_settings::SettingDef| {
+        !d.in_queue() && !keys.iter().any(|key| key.eq_ignore_ascii_case(d.id))
+    };
     // Without any key the file is reported as empty.
     (!keys.is_empty() && rongta_settings::SETTING_DEFS.iter().any(missing))
         .then(|| text.lines().count())
@@ -1975,7 +1987,8 @@ fn profile_text(raw: &[u8]) -> (String, Vec<String>) {
         if !is_ini_comment(line) {
             let what = ini_key(line).and_then(def).map_or("the line", |def| def.id);
             problems.push(format!(
-                "line {}: {what} holds a character that is not saved as UTF-8",
+                "line {}: {what} holds a character that is not saved as UTF-8; that value was not \
+                 loaded",
                 index + 1
             ));
         }
@@ -2038,7 +2051,7 @@ pub fn read_profile(path: &Path) -> Option<Profile> {
         decoded
             .problems
             .into_iter()
-            .map(|p| format!("{}: {p}; that value was not loaded", path.display()))
+            .map(|p| format!("{}: {p}", path.display()))
             .collect()
     };
     let notes = decoded
@@ -2195,36 +2208,48 @@ pub fn save_port_setting_for(
         ));
     }
     let value = rongta_settings::parse_value(id, text)?;
-    let refused = |first: &str| {
-        format!(
-            "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
-        )
-    };
     let profile = port_profile_or_default(settings_dir, port, printer);
     if let Some(first) = profile.as_ref().and_then(|p| p.warnings.first()) {
-        return Err(refused(first));
+        return Err(not_read_whole(first));
     }
     let loaded = profile.map(|p| p.settings).unwrap_or_default();
     let path = settings_dir.join(settings_file_name(port));
     user_files::update(settings_dir, &path, |old| {
-        // Start from the file as it is now: the app may have saved it since.
-        let mut settings = match old {
-            None => loaded,
-            Some(old) => {
-                let now = DecodedProfile::new(old);
-                if now.state != ProfileState::Complete {
-                    return Err(refused("it has just been changed"));
-                }
-                now.settings
-            }
-        };
-        settings.set(id, value)?;
-        Ok(user_files::Replacement {
-            text: settings.to_ini(),
-            keep_old: false,
-        })
+        change_one_setting(old, loaded, id, value)
     })?;
     Ok(path)
+}
+
+fn not_read_whole(first: &str) -> String {
+    format!(
+        "the saved settings could not be read whole ({first}); open the Wrongta app to fix them first"
+    )
+}
+
+/// The new content of a profile file in which only `id` changes. Starts from
+/// `old`, the file as it is at the time of the write, because the app may
+/// have saved it since `loaded` was read; `loaded` is for a new file.
+fn change_one_setting(
+    old: Option<&[u8]>,
+    loaded: PrinterSettings,
+    id: &str,
+    value: SettingValue,
+) -> Result<user_files::Replacement, String> {
+    let mut settings = match old {
+        None => loaded,
+        Some(old) => {
+            let now = DecodedProfile::new(old);
+            if now.state != ProfileState::Complete {
+                return Err(not_read_whole("the file has just been changed"));
+            }
+            now.settings
+        }
+    };
+    settings.set(id, value)?;
+    Ok(user_files::Replacement {
+        text: settings.to_ini(),
+        keep_old: false,
+    })
 }
 
 /// 64-bit FNV-1a: stable across Rust versions and platforms, which matters
@@ -3240,7 +3265,7 @@ mod tests {
         assert_eq!(decoded.notes.len(), 2, "{:?}", decoded.notes);
         assert!(decoded.problems.is_empty(), "{:?}", decoded.problems);
         assert_eq!(decoded.state, ProfileState::Complete);
-        let mixed = format!("{old}no_such_setting=1\ndensity=none\n");
+        let mixed = format!("{old}no_such_setting=1\nserial_baud=none\n");
         let decoded = DecodedProfile::new(mixed.as_bytes());
         assert_eq!((decoded.notes.len(), decoded.problems.len()), (2, 2));
         assert_eq!(decoded.state, ProfileState::Partial);
@@ -3298,6 +3323,41 @@ mod tests {
         std::fs::write(&file, precious_profile()).unwrap();
         let copy = app.save_profile().unwrap().copy.unwrap();
         assert_eq!(std::fs::read_to_string(copy).unwrap(), precious_profile());
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
+    fn a_page_save_starts_from_the_file_as_it_is_when_it_is_written() {
+        let change = |old: Option<&[u8]>| {
+            let loaded = PrinterSettings::default();
+            change_one_setting(old, loaded, "density", SettingValue::Number(7))
+        };
+        // The app saved these values after the page had read the file.
+        let new = change(Some(precious_profile().as_bytes())).unwrap();
+        let settings = PrinterSettings::from_ini(&new.text).unwrap();
+        assert_eq!(text_of("wifi_ssid", &settings), "shop");
+        assert_eq!(settings.get_u32("density"), 7);
+        assert!(change(None).is_ok());
+        // Damaged since.
+        for old in [&b""[..], b"[base]\ndensity=x\n"] {
+            let error = change(Some(old)).err().unwrap();
+            assert!(error.contains("just been changed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_profile_that_appeared_since_loading_is_copied() {
+        let (mut app, _) = app_with_one("appeared");
+        std::fs::create_dir_all(&app.settings_dir).unwrap();
+        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
+        app.reload_settings().unwrap();
+        // Saved on the property page, starting from the default profile.
+        let file = save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
+        let page = std::fs::read(&file).unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        let copy = app.save_profile().unwrap().copy.unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), page);
+        assert_eq!(read_profile(&file).unwrap().settings, app.settings);
         let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
 
