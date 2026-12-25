@@ -56,7 +56,8 @@ const ANSWER_GAP: Duration = Duration::from_millis(20);
 /// How long to look for stale input, and how many times.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
 const MAX_DRAIN_READS: usize = 32;
-/// How long closing waits for the printer to close its side.
+/// How long closing waits for the next answer, or for the printer to close
+/// its side.
 const CLOSE_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -477,6 +478,9 @@ impl Drop for NetConnection {
     /// Closing a socket that still has unread input resets the connection,
     /// and the printer may then discard print data it has not read. So say
     /// that nothing more is coming and give the printer a moment to finish.
+    /// While its answers keep coming it is still working through the data,
+    /// so only a pause ends the wait early, and [`crate::App::timeout`] ends it in
+    /// any case.
     fn drop(&mut self) {
         if self.failed || self.stream.shutdown(Shutdown::Write).is_err() {
             return;
@@ -484,7 +488,7 @@ impl Drop for NetConnection {
         let start = Instant::now();
         let mut buf = [0u8; ANSWER_LEN];
         loop {
-            let left = CLOSE_WAIT.saturating_sub(start.elapsed());
+            let left = self.timeout.saturating_sub(start.elapsed()).min(CLOSE_WAIT);
             if left.is_zero() || !matches!(self.read_once(&mut buf, left), Ok(Some(_))) {
                 return;
             }
@@ -692,6 +696,29 @@ mod tests {
         let image = [0x10, 0x04, 0x01].repeat(50_000);
         app.write(&mut backend, &image).unwrap();
         wait_for(&received, &image);
+    }
+
+    #[test]
+    fn closing_waits_for_a_printer_that_still_reads_and_answers() {
+        const PIECE: usize = 64 * 1024;
+        const PIECES: usize = 8;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        // It needs twice CLOSE_WAIT and answers all the time, so its answers
+        // are waiting unread when the program is done writing.
+        let printer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut piece = vec![0; PIECE];
+            for _ in 0..PIECES {
+                stream.read_exact(&mut piece)?;
+                stream.write_all(&[0x12])?;
+                std::thread::sleep(CLOSE_WAIT / 4);
+            }
+            io::Result::Ok(())
+        });
+        let (mut app, mut backend) = app(address, LONG);
+        app.write(&mut backend, &vec![0; PIECE * PIECES]).unwrap();
+        printer.join().unwrap().expect("the end of the data was lost");
     }
 
     #[test]
