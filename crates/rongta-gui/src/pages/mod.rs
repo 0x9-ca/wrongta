@@ -120,6 +120,11 @@ impl<T: Send + 'static> Worker<T> {
 /// From this width on, [`split`] puts the side part beside the controls.
 const SIDE_BY_SIDE: f32 = 720.0;
 
+/// Whether [`split`] has room for two columns here.
+pub(crate) fn side_by_side(ui: &egui::Ui) -> bool {
+    ui.available_width() >= SIDE_BY_SIDE
+}
+
 /// Lay out a page: the controls and a side part, usually the preview. In a
 /// wide area they stand side by side and scroll on their own. In a narrow one,
 /// or at a large text size, the side part follows under the controls and both
@@ -142,7 +147,7 @@ pub(crate) fn split<S>(
     };
     let (mut controls, mut side) = (Some(controls), Some(side));
     let room = ui.available_rect_before_wrap();
-    if room.width() < SIDE_BY_SIDE {
+    if !side_by_side(ui) {
         scroll(ui, "page", &mut |ui| {
             if let Some(controls) = controls.take() {
                 controls(ui, state);
@@ -211,6 +216,8 @@ pub(crate) fn choice<T: Copy + PartialEq>(
         let mut changed = false;
         let mut response = egui::ComboBox::from_id_salt(name)
             .selected_text(shown)
+            // Room for a list without scrolling where the window has it.
+            .height(ui.ctx().content_rect().height() * 0.45)
             .show_ui(ui, |ui| {
                 for (option, text) in options {
                     changed |= ui.selectable_value(value, *option, *text).changed();
@@ -281,8 +288,22 @@ pub(crate) mod testing {
 
     impl User {
         pub(crate) fn new(width: f32, height: f32) -> Self {
+            use egui::{FontFamily, FontId, TextStyle};
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
+            // The sizes of the window (docs/ui-readability.md), larger than
+            // those of egui.
+            ctx.all_styles_mut(|style| {
+                for (name, size) in [
+                    (TextStyle::Small, 12.0),
+                    (TextStyle::Body, 14.0),
+                    (TextStyle::Button, 14.0),
+                    (TextStyle::Heading, 20.0),
+                ] {
+                    style.text_styles.insert(name, FontId::new(size, FontFamily::Proportional));
+                }
+                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            });
             User { ctx, size: egui::vec2(width, height) }
         }
 
