@@ -2094,6 +2094,9 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
         ),
         Err(e) => CheckLine::from_error(&store, &e.to_string()),
     });
+    if let Err(e) = rongta_usb::read_opted_in_usb_ids() {
+        lines.push(CheckLine::fail("allowed USB IDs", &format!("{e}. {}", e.advice())));
+    }
     // The old port monitor's store, read only, without following links.
     let old = format!(r"old store HKLM\{}\Ports", rongta_monreg::STORE_KEY);
     lines.push(match rongta_monreg::registry::legacy_ports_report() {
@@ -2118,7 +2121,8 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
     render_check_report(&needed, &lines)
 }
 
-/// The printers with a USB ID this tool handles.
+/// The printers with a USB ID this tool handles. When the list of allowed IDs
+/// is not used, only Rongta's own count, and the callers report the reason.
 fn handled_printers(printers: &[UsbPrinter]) -> Vec<&UsbPrinter> {
     let handled_ids = rongta_usb::opted_in_usb_ids();
     printers
@@ -3363,6 +3367,8 @@ fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> Insta
         }
         Err(e) => report.warnings.push(e),
     }
+    // Said first, because the driver step below can end the installation.
+    report.warnings.extend(crate::usb_opt_in::ignored_list_warning());
     // Only the driver variants of the connected printers this tool handles,
     // so a failure names the driver that matters. With none connected, all.
     let variants = driver_variants_for(printers);
@@ -3403,7 +3409,6 @@ fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> Insta
     // opt-in list. Since nothing uses the Ports key, report any removal
     // failure and continue installing.
     report.warnings.extend(rongta_monreg::legacy::install_messages(registry::remove_legacy_ports()));
-    report.warnings.extend(crate::usb_opt_in::ignored_list_warning());
     let opted_in = rongta_usb::opted_in_usb_ids();
     for printer in printers {
         if !rongta_usb::usb_ids::is_handled(printer.vid, printer.pid, &opted_in) {
