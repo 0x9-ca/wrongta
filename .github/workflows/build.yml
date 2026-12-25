@@ -146,78 +146,13 @@ jobs:
       - name: Build
         run: cargo xwin build --workspace --release --locked --target "$TARGET"
 
-      # Fail if a shipped binary depends on a non-OS runtime DLL (VC++
-      # redistributable, UCRT forwarders, mingw runtime): those are not on a
-      # clean Windows install and, when absent from System32, are searched
-      # for on %PATH% inside spoolsv.exe. Every binary must also carry CFG
-      # and System32-only dependent loading.
-      - name: Check PE imports and hardening
+      # Architecture, imports, exports, hardening flags, manifest and version:
+      # see the head of tools/check_pe.py.
+      - name: Check the binaries
         run: |
-          python3 -I - target/"$TARGET"/release/{wrongta-tool.exe,wrongta-gui.exe,wrongta_ui.dll} <<'PY'
-          import os, re, struct, sys
-
-          DENY = re.compile(r"^(vcruntime\d+.*|msvcp\d+.*|api-ms-win-crt-.*|ucrtbase.*|"
-                            r"libgcc_s.*|libstdc\+\+.*|libwinpthread.*|concrt\d+.*)\.dll$", re.I)
-          GUARD_CF = 0x4000
-          if not os.environ["TARGET"].endswith("-msvc"):
-              sys.exit("release binaries must be built for an MSVC target")
-          bad = False
-          for path in sys.argv[1:]:
-              d = open(path, "rb").read()
-              pe = struct.unpack_from("<I", d, 0x3C)[0]
-              if d[pe:pe + 4] != b"PE\0\0":
-                  sys.exit(f"{path}: not a PE image")
-              nsec, = struct.unpack_from("<H", d, pe + 6)
-              optsz, = struct.unpack_from("<H", d, pe + 20)
-              opt = pe + 24
-              magic, = struct.unpack_from("<H", d, opt)
-              dllch, = struct.unpack_from("<H", d, opt + 70)
-              dirs = opt + (96 if magic == 0x10B else 112)
-              secs = [struct.unpack_from("<8sIIII", d, opt + optsz + 40 * i) for i in range(nsec)]
-
-              def off(rva):
-                  for _, vs, va, rs, ra in secs:
-                      if va <= rva < va + max(vs, rs):
-                          return rva - va + ra
-                  sys.exit(f"{path}: RVA {rva:#x} outside sections")
-
-              def cstr(rva):
-                  o = off(rva)
-                  return d[o:d.index(b"\0", o)].decode("ascii", "replace")
-
-              imports = []
-              irva, = struct.unpack_from("<I", d, dirs + 8)
-              if irva:
-                  o = off(irva)
-                  while True:
-                      desc = struct.unpack_from("<5I", d, o)
-                      if desc[3] == 0:
-                          break
-                      imports.append(cstr(desc[3]))
-                      o += 20
-              subsys, = struct.unpack_from("<H", d, opt + 68)
-              print(f"{path}: Subsystem={subsys} DllCharacteristics={dllch:#06x} imports={imports}")
-              # wrongta-gui is a Windows GUI program (2: no console window),
-              # wrongta-tool a console program (3).
-              want = {"wrongta-gui.exe": 2, "wrongta-tool.exe": 3}.get(os.path.basename(path))
-              if want is not None and subsys != want:
-                  print(f"::error file={path}::PE subsystem is {subsys}, expected {want}")
-                  bad = True
-              for name in imports:
-                  if DENY.match(name):
-                      print(f"::error file={path}::imports non-OS runtime DLL {name}")
-                      bad = True
-              if not dllch & GUARD_CF:
-                  print(f"::error file={path}::built without Control Flow Guard")
-                  bad = True
-              lc_rva, = struct.unpack_from("<I", d, dirs + 8 * 10)
-              dlf_off = 0x4E if magic == 0x20B else 0x36
-              dlf = struct.unpack_from("<H", d, off(lc_rva) + dlf_off)[0] if lc_rva else 0
-              if not dlf & 0x800:
-                  print(f"::error file={path}::DependentLoadFlags lacks LOAD_LIBRARY_SEARCH_SYSTEM32")
-                  bad = True
-          sys.exit(1 if bad else 0)
-          PY
+          set -euo pipefail
+          python3 -I tools/check_pe.py --arch "$ARCH" --version "$(tools/cargo_version.sh)" \
+            target/"$TARGET"/release/{wrongta-tool.exe,wrongta-gui.exe,wrongta_ui.dll}
 
       - name: Package
         run: |
