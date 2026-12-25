@@ -36,8 +36,9 @@
 //!   shared version-3 file changed, the driver is deleted again and the
 //!   changed files are restored (with the spooler stopped if they are in
 //!   use). The backup is kept on failure and deleted on success. The installer
-//!   keeps an existing driver only if its registration and files match
-//!   this variant and the selected options.
+//!   never replaces an existing driver. It keeps the one this version or an
+//!   earlier published version installed and stops at any other, see
+//!   [`crate::installed`].
 //! * The OEM UI plug-in `wrongta_ui.dll` is not part of the driver by
 //!   default ([`DriverAddOptions::include_ui_plugin`]).
 //!
@@ -122,7 +123,7 @@ use rongta_usb::UsbPrinter;
 use crate::arch::{check_pe_machine, mismatch_message, Machine};
 use crate::driver_files::{
     after_add_problems, decide_placement, driver_file_names, driver_name_matches,
-    driver_settings_problems, dedupe_paths_ignore_case, existing_driver_problems,
+    driver_settings_problems, dedupe_paths_ignore_case, Difference, DifferenceKind,
     DriverRegistration, failures_text, hash_prefix,
     placement_text, render_check_report, run_plan, signature_text, version_text, CheckLine,
     PlanApply, RunOutcome, files_to_restore, microsoft_root_verdict, files_to_verify, hex_upper, version3_precheck,
@@ -132,6 +133,8 @@ use crate::driver_files::{
     UniDrvHashes, MICROSOFT_SIGNER, UNIDRV_FILES,
 };
 use crate::gpd::{generate_gpd, generate_ini, GpdConfig, OEM_UI_DLL};
+use crate::installed::{review_driver, unidrv_repair, OwnFiles};
+use crate::published::PUBLISHED_GPDS;
 use crate::models::{
     model_for_printer, queue_name, unique_queue_name, unsupported_model, variants_for,
     DriverVariant, DRIVER_VARIANTS,
@@ -149,6 +152,7 @@ use crate::secure_fs::{
 use crate::wide::{multi_sz, string_in_buffer, to_wide, wide_eq};
 
 pub use crate::driver_files::{DriverAddOptions, DEFAULT_DRIVER_ADD};
+pub use crate::installed::{DriverOrigin, DriverReview, DriverState, InstalledDriver};
 pub use crate::secure_fs::FileRemoval;
 
 /// Name under which the port monitor is registered with the spooler, and
@@ -1104,7 +1108,7 @@ fn inspect(path: &Path, file: &DriverFile) -> Result<Found, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Absent),
         Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
     };
-    let same_bytes = sha256(&read_all(&handle, path)?) == file.sha256;
+    let sha256 = sha256(&read_all(&handle, path)?);
     let signature = match file.kind {
         FileKind::MicrosoftUniDrv => signature_of(&handle, path)?,
         FileKind::Ours => Signature::none(),
@@ -1112,7 +1116,8 @@ fn inspect(path: &Path, file: &DriverFile) -> Result<Found, String> {
     Ok(Found::Present {
         microsoft: signature.microsoft,
         signer: signature.signer,
-        same_bytes,
+        same_bytes: sha256 == file.sha256,
+        sha256,
     })
 }
 
@@ -1144,16 +1149,9 @@ fn microsoft_file_at(path: &Path) -> Result<Option<(bool, Option<String>)>, Stri
     Ok(Some((signature.microsoft, signature.signer)))
 }
 
-/// Microsoft's UniDrv files to install: per name the version-3 copy when it
-/// is verified as Microsoft's, otherwise the verified Microsoft copy with
-/// the highest file version from the `ntprint.inf` driver store (or, on old
-/// Windows, `System32`). Every candidate is checked and gets a line in
-/// `lines`. Read-only.
-fn microsoft_unidrv_sources(
-    machine: Machine,
-    version3: &Path,
-    lines: &mut Vec<CheckLine>,
-) -> Result<Vec<DriverFile>, String> {
+/// Folders that can hold Microsoft's UniDrv files, each once: the version-3
+/// folder first, then the `ntprint.inf` driver store and `System32`.
+fn unidrv_folders(machine: Machine, version3: &Path) -> Result<Vec<PathBuf>, String> {
     let system = system_dir()?;
     let arch_dir = machine.driver_store_subdir();
     let mut store_dirs: Vec<PathBuf> = Vec::new();
@@ -1167,44 +1165,96 @@ fn microsoft_unidrv_sources(
     );
     store_dirs.push(system);
     // The same folder can be reached as System32 and system32: try it once.
-    let dirs = dedupe_paths_ignore_case(
+    Ok(dedupe_paths_ignore_case(
         std::iter::once(version3.to_path_buf())
             .chain(store_dirs)
             .collect(),
-    );
+    ))
+}
 
+/// Contents and signature of a UniDrv file, `None` when there is none at
+/// `path`. A file that cannot be read or is built for another architecture is
+/// an error.
+fn read_unidrv_file(
+    path: &Path,
+    name: &str,
+    machine: Machine,
+) -> Result<Option<(Vec<u8>, Signature)>, String> {
+    let file = match open_existing(path, FILE_GENERIC_READ) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(file) => file,
+    };
+    let bytes = read_all(&file, path)?;
+    // STDNAMES.GPD is text: only the DLLs are PE images.
+    if crate::driver_files::is_pe_name(name) {
+        check_pe_machine(&mut io::Cursor::new(&bytes), machine)?;
+    }
+    let signature = signature_of(&file, path)?;
+    Ok(Some((bytes, signature)))
+}
+
+/// The verified Microsoft copy of `name` with the highest version outside the
+/// version-3 folder, for a user who has to restore it there.
+fn microsoft_copy(machine: Machine, version3: &Path, name: &str) -> Option<PathBuf> {
+    let copies: Vec<(PathBuf, Option<u64>)> = unidrv_folders(machine, version3)
+        .ok()?
+        .into_iter()
+        .filter(|dir| dir != version3)
+        .filter_map(|dir| {
+            let path = dir.join(name);
+            let (bytes, signature) = read_unidrv_file(&path, name, machine).ok()??;
+            signature.microsoft.then(|| (path, pe_file_version(&bytes)))
+        })
+        .collect();
+    let versions: Vec<Option<u64>> = copies.iter().map(|(_, version)| *version).collect();
+    let index = pick_highest_version(&versions)?;
+    copies.into_iter().nth(index).map(|(path, _)| path)
+}
+
+/// [`unidrv_repair`] with the best source on this PC.
+fn unidrv_repair_here(machine: Machine, version3: &Path, name: &str) -> String {
+    let source = microsoft_copy(machine, version3, name);
+    unidrv_repair(
+        &version3.display().to_string(),
+        name,
+        source.as_deref().and_then(Path::to_str),
+    )
+}
+
+/// Microsoft's UniDrv files to install: per name the version-3 copy when it
+/// is verified as Microsoft's, otherwise the verified Microsoft copy with
+/// the highest file version from the `ntprint.inf` driver store (or, on old
+/// Windows, `System32`). Every candidate is checked and gets a line in
+/// `lines`. Read-only.
+fn microsoft_unidrv_sources(
+    machine: Machine,
+    version3: &Path,
+    lines: &mut Vec<CheckLine>,
+) -> Result<Vec<DriverFile>, String> {
+    let dirs = unidrv_folders(machine, version3)?;
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     for name in UNIDRV_FILES {
         let mut candidates: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
+        let mut unusable: Vec<String> = Vec::new();
         for dir in dirs.iter().map(PathBuf::as_path) {
             let path = dir.join(name);
             let check = format!("candidate {}", path.display());
-            let (file, bytes) = match open_existing(&path, FILE_GENERIC_READ) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    lines.push(CheckLine::from_error(&check, &e.to_string()));
-                    continue;
-                }
-                Ok(file) => match read_all(&file, &path) {
-                    Ok(bytes) => (file, bytes),
-                    Err(e) => {
-                        lines.push(CheckLine::from_error(&check, &e));
-                        continue;
-                    }
-                },
-            };
-            // STDNAMES.GPD is text: only the DLLs are PE images.
-            if crate::driver_files::is_pe_name(name) {
-                if let Err(e) = check_pe_machine(&mut io::Cursor::new(&bytes), machine) {
-                    lines.push(CheckLine::fail(&check, &e));
-                    continue;
-                }
-            }
-            let signature = match signature_of(&file, &path) {
-                Ok(signature) => signature,
-                Err(e) => {
+            let in_version3 = dir == version3;
+            let (bytes, signature) = match read_unidrv_file(&path, name, machine) {
+                Ok(None) => continue,
+                Ok(Some(read)) => read,
+                Err(e) if in_version3 => {
                     lines.push(CheckLine::from_error(&check, &e));
+                    continue;
+                }
+                // One bad copy elsewhere must not stop an install that has a
+                // good one. The source line below names it, because it may
+                // have been the newest.
+                Err(e) => {
+                    lines.push(CheckLine::pass(&check, &format!("not used: {e}")));
+                    unusable.push(path.display().to_string());
                     continue;
                 }
             };
@@ -1214,12 +1264,17 @@ fn microsoft_unidrv_sources(
                 version_text(pe_file_version(&bytes)),
                 hash_prefix(&sha256(&bytes))
             );
-            let in_version3 = dir == version3;
             // Another vendor's copy is only a failure in the version-3
             // folder, which the driver shares; elsewhere it is skipped.
             lines.push(match (signature.microsoft, in_version3) {
                 (true, _) => CheckLine::pass(&check, &detail),
-                (false, true) => CheckLine::fail(&check, &format!("not Microsoft's: {detail}")),
+                (false, true) => CheckLine::fail(
+                    &check,
+                    &format!(
+                        "not Microsoft's: {detail}. {}",
+                        unidrv_repair_here(machine, version3, name)
+                    ),
+                ),
                 (false, false) => {
                     CheckLine::pass(&check, &format!("not Microsoft's, not used: {detail}"))
                 }
@@ -1229,7 +1284,10 @@ fn microsoft_unidrv_sources(
             }
         }
         let chosen = match candidates.iter().position(|(_, _, v3)| *v3) {
-            Some(index) => Some(index),
+            Some(index) => {
+                unusable.clear();
+                Some(index)
+            }
             None => {
                 let versions: Vec<Option<u64>> = candidates
                     .iter()
@@ -1238,12 +1296,17 @@ fn microsoft_unidrv_sources(
                 pick_highest_version(&versions)
             }
         };
+        let skipped = if unusable.is_empty() {
+            String::new()
+        } else {
+            format!(" (unusable: {})", unusable.join(", "))
+        };
         let Some(chosen) = chosen else {
             lines.push(CheckLine::fail(
                 &format!("source {name}"),
                 &format!(
                     "no verified Microsoft {name} (signer \"{MICROSOFT_SIGNER}\", Microsoft \
-                     root) in {} or the Windows driver store",
+                     root) in {} or the Windows driver store{skipped}",
                     version3.display()
                 ),
             ));
@@ -1254,7 +1317,7 @@ fn microsoft_unidrv_sources(
         lines.push(CheckLine::pass(
             &format!("source {name}"),
             &format!(
-                "{}, version {}, SHA-256 {}",
+                "{}, version {}, SHA-256 {}{skipped}",
                 path.display(),
                 version_text(pe_file_version(&bytes)),
                 hash_prefix(&sha256(&bytes))
@@ -1734,9 +1797,9 @@ fn add_and_check(
                 check_spooler_object(&handle, &path, &target.spooler)?;
                 let bytes = read_all(&handle, &path)?;
                 let hash = sha256(&bytes);
-                let microsoft = match file.kind {
-                    FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?.microsoft,
-                    FileKind::Ours => false,
+                let signature = match file.kind {
+                    FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?,
+                    FileKind::Ours => Signature::none(),
                 };
                 saved.push(Saved {
                     name: file.name.clone(),
@@ -1744,7 +1807,8 @@ fn add_and_check(
                     sha256: hash,
                 });
                 Version3State::Present {
-                    microsoft,
+                    microsoft: signature.microsoft,
+                    signer: signature.signer,
                     sha256: hash,
                 }
             }
@@ -1862,8 +1926,23 @@ pub fn install_drivers_with(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
 ) -> Result<DriverInstall, String> {
+    install_drivers(variants, options, true)
+}
+
+/// [`install_drivers_with`] for a run that may have no printer connected (see
+/// [`plan_drivers`]).
+fn install_drivers(
+    variants: &[&'static DriverVariant],
+    options: DriverAddOptions,
+    printers_connected: bool,
+) -> Result<DriverInstall, String> {
     let mut lines = Vec::new();
-    match run_plan(&mut DriverSteps { variants, options }, false, &mut lines) {
+    let mut steps = DriverSteps {
+        variants,
+        options,
+        printers_connected,
+    };
+    match run_plan(&mut steps, false, &mut lines) {
         RunOutcome::Applied(result) => result,
         RunOutcome::PlanFailed | RunOutcome::Checked => Err(failures_text(&lines)),
     }
@@ -1876,11 +1955,21 @@ pub fn install_drivers_with(
 pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String, bool) {
     let mut lines = Vec::new();
     let variants = driver_variants_for(printers);
+    let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
     lines.push(CheckLine::pass(
         "driver variants",
-        &variants.iter().map(|v| v.name).collect::<Vec<_>>().join(", "),
+        &if names.is_empty() {
+            "none, no driver fits the connected printers".to_string()
+        } else {
+            names.join(", ")
+        },
     ));
-    let outcome = run_plan(&mut DriverSteps { variants: &variants, options }, true, &mut lines);
+    let mut steps = DriverSteps {
+        variants: &variants,
+        options,
+        printers_connected: !handled_printers(printers).is_empty(),
+    };
+    let outcome = run_plan(&mut steps, true, &mut lines);
     debug_assert!(matches!(outcome, RunOutcome::Checked));
     // The settings store root, read only: the same trust verdict every
     // writer of the store applies, against the live key. Nothing is created.
@@ -1921,20 +2010,26 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
     render_check_report(&lines)
 }
 
+/// The printers with a USB ID this tool handles.
+fn handled_printers(printers: &[UsbPrinter]) -> Vec<&UsbPrinter> {
+    let handled_ids = rongta_usb::opted_in_usb_ids();
+    printers
+        .iter()
+        .filter(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &handled_ids))
+        .collect()
+}
+
 /// The driver variants for the connected printers this tool handles; with
 /// none connected, all (see [`variants_for`]).
 pub fn driver_variants_for(printers: &[UsbPrinter]) -> Vec<&'static DriverVariant> {
-    let handled_ids = rongta_usb::opted_in_usb_ids();
-    variants_for(
-        printers
-            .iter()
-            .filter(|p| rongta_usb::usb_ids::is_handled(p.vid, p.pid, &handled_ids)),
-    )
+    variants_for(handled_printers(printers))
 }
 
 struct DriverSteps<'a> {
     variants: &'a [&'static DriverVariant],
     options: DriverAddOptions,
+    /// See [`plan_drivers`].
+    printers_connected: bool,
 }
 
 impl PlanApply for DriverSteps<'_> {
@@ -1942,7 +2037,7 @@ impl PlanApply for DriverSteps<'_> {
     type Applied = Result<DriverInstall, String>;
 
     fn plan(&mut self, lines: &mut Vec<CheckLine>) -> Option<DriverPlan> {
-        plan_drivers(self.variants, self.options, lines)
+        plan_drivers(self.variants, self.options, self.printers_connected, lines)
     }
 
     fn apply(&mut self, plan: DriverPlan) -> Result<DriverInstall, String> {
@@ -1960,6 +2055,8 @@ struct DriverPlan {
     ui_sha256: Option<[u8; 32]>,
     variants: Vec<VariantPlan>,
     kept_drivers: Vec<String>,
+    /// About the drivers kept or left alone.
+    warnings: Vec<String>,
 }
 
 struct VariantPlan {
@@ -2011,6 +2108,7 @@ fn plan_placement(
             microsoft,
             signer,
             same_bytes,
+            ..
         } => format!(
             "{} exists (signer {}, Microsoft {}, same bytes as ours {})",
             path.display(),
@@ -2044,18 +2142,122 @@ fn version3_state(
             .map_err(|e| format!("{} cannot be used: {e}", path.display()))?;
     }
     let sha256 = sha256(&bytes);
-    let microsoft = match kind {
-        FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?.microsoft,
-        FileKind::Ours => false,
+    let signature = match kind {
+        FileKind::MicrosoftUniDrv => signature_of(&handle, &path)?,
+        FileKind::Ours => Signature::none(),
     };
-    Ok(Version3State::Present { microsoft, sha256 })
+    Ok(Version3State::Present {
+        microsoft: signature.microsoft,
+        signer: signature.signer,
+        sha256,
+    })
+}
+
+/// Judge the registered driver `info` of `list` against this version's
+/// driver `variant`. `plugin` is the hash of the package's UI plug-in, when it
+/// was read. Read-only.
+fn review_registered(
+    list: &EnumBuffer,
+    info: &DRIVER_INFO_3W,
+    variant: &DriverVariant,
+    (machine, version3, version3_text): (Machine, &Path, &str),
+    spooler: &[String],
+    plugin: Option<[u8; 32]>,
+) -> DriverReview {
+    let registered = match read_registration(list.bytes(), info) {
+        Ok(registered) => registered,
+        Err(e) => {
+            return DriverReview::from_difference(Difference::new(DifferenceKind::Unverified, e))
+        }
+    };
+    let config = GpdConfig::for_variant(variant);
+    let (gpd, ini) = (config.file_name(), config.ini_file_name());
+    let own = OwnFiles {
+        gpd: (&gpd, sha256(generate_gpd(&config).as_bytes())),
+        ini: (&ini, sha256(generate_ini().as_bytes())),
+        plugin,
+    };
+    // Only this project's file names reach the file system, because
+    // registered paths may point outside the driver folder.
+    review_driver(
+        &registered,
+        (variant.name, machine.environment(), version3_text),
+        &own,
+        PUBLISHED_GPDS,
+        |name, kind| version3_state(version3, name, kind, machine, spooler),
+    )
+}
+
+/// How to repair the shared files among the differences of `review`.
+fn repairs_for(review: &DriverReview, machine: Machine, version3: &Path) -> Vec<String> {
+    review
+        .differences()
+        .iter()
+        .filter_map(|difference| match &difference.kind {
+            DifferenceKind::UniDrvFile { name } => {
+                Some(unidrv_repair_here(machine, version3, name))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Names of the local queues that use driver `name`.
+fn queues_using(printers: &[LocalPrinter], name: &str) -> Vec<String> {
+    printers
+        .iter()
+        .filter(|q| q.driver.eq_ignore_ascii_case(name))
+        .map(|q| q.name.clone())
+        .collect()
+}
+
+/// Every installed "Rongta Receipt" driver of this Windows architecture: how
+/// it compares with the one this version installs, and the queues that use it.
+///
+/// Read-only. What this account may not read is reported as a difference of
+/// kind [`DifferenceKind::Unverified`], not as an error.
+pub fn installed_rongta_drivers() -> Result<Vec<InstalledDriver>, String> {
+    let machine = check_architecture()?;
+    let list = installed_drivers(machine)?;
+    // SAFETY: The driver enumeration uses level 3.
+    let drivers = unsafe { list.entries::<DRIVER_INFO_3W>() };
+    let version3 = printer_driver_dir(machine)?.join("3");
+    let version3_text = version3
+        .to_str()
+        .ok_or("The version-3 path contains invalid Unicode.")?;
+    let spooler = spooler_sids();
+    let printers = enum_local_printers()?;
+    let mut found = Vec::new();
+    for info in drivers {
+        let Some(name) = string_in_buffer(list.bytes(), info.pName) else {
+            continue;
+        };
+        let Some(variant) = DRIVER_VARIANTS
+            .iter()
+            .find(|v| driver_name_matches(&name, v.name))
+        else {
+            continue;
+        };
+        let folder = (machine, version3.as_path(), version3_text);
+        found.push(InstalledDriver {
+            queues: queues_using(&printers, &name),
+            review: review_registered(&list, info, variant, folder, &spooler, None),
+            name,
+        });
+    }
+    Ok(found)
 }
 
 /// Check existing registrations before looking for sources or planning
 /// file placement because only missing variants need an add.
+///
+/// Without a connected printer (`printers_connected` false) the variants are
+/// only a precaution, so an installed one that differs is left alone with a
+/// warning when no queue uses it.
 fn plan_drivers(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
+    printers_connected: bool,
     lines: &mut Vec<CheckLine>,
 ) -> Option<DriverPlan> {
     let machine = match check_architecture() {
@@ -2131,6 +2333,7 @@ fn plan_drivers(
         return None;
     };
     let mut kept_drivers = Vec::new();
+    let mut warnings = Vec::new();
     let mut missing = Vec::new();
     for variant in variants.iter().copied() {
         let (names, own) = match variant_files(variant, options.include_ui_plugin) {
@@ -2148,59 +2351,42 @@ fn plan_drivers(
             missing.push((variant, names, own));
             continue;
         };
-        let problems = if matches.next().is_some() {
-            vec!["Several drivers have this name.".to_string()]
+        let review = if matches.next().is_some() {
+            DriverReview::from_difference(Difference::new(
+                DifferenceKind::Registration,
+                "Several drivers have this name.",
+            ))
         } else {
-            match read_registration(list.bytes(), info) {
-                Err(e) => vec![e],
-                Ok(registered) => {
-                    let expected: Vec<_> = own
-                        .iter()
-                        .chain(plugin.iter())
-                        .map(|file| (file.name.clone(), file.sha256))
-                        .collect();
-                    // Only installer names can reach the file system because
-                    // registered paths may point outside the driver folder.
-                    let states: Vec<_> = names
-                        .files
-                        .iter()
-                        .map(|(name, kind)| {
-                            (
-                                name.clone(),
-                                version3_state(&version3, name, *kind, machine, &spooler),
-                            )
-                        })
-                        .collect();
-                    existing_driver_problems(
-                        &registered,
-                        variant.name,
-                        machine.environment(),
-                        version3_text,
-                        &names,
-                        &expected,
-                        &states,
-                    )
-                }
-            }
+            let folder = (machine, version3.as_path(), version3_text);
+            review_registered(&list, info, variant, folder, &spooler, ui_sha256)
         };
-        if problems.is_empty() {
+        if review.is_usable() {
+            let notes = review.keep_warnings(variant.name, options.include_ui_plugin);
             lines.push(CheckLine::pass(
                 variant.name,
-                "The driver is already installed and will be kept.",
+                &std::iter::once("The driver is already installed and will be kept.".to_string())
+                    .chain(notes.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
             ));
+            warnings.extend(notes);
             kept_drivers.push(variant.name.to_string());
-        } else {
-            lines.push(CheckLine::fail(
-                variant.name,
-                &format!(
-                    "{} Windows requires removal of all queues that use this driver before the driver \
-                     can be removed. Note their names, sharing options and settings before removing \
-                     the queues. Then remove the driver in Print Management or run `printui /s /t2`. \
-                     The next installation creates new queues for connected printers.",
-                    problems.join(" ")
-                ),
-            ));
+            continue;
         }
+        let repairs = repairs_for(&review, machine, &version3);
+        let queues = enum_local_printers()
+            .ok()
+            .map(|printers| queues_using(&printers, variant.name));
+        if !printers_connected && queues.as_ref().is_some_and(Vec::is_empty) {
+            let text = review.unused_warning(variant.name, &repairs);
+            lines.push(CheckLine::pass(variant.name, &text));
+            warnings.push(text);
+            continue;
+        }
+        lines.push(CheckLine::fail(
+            variant.name,
+            &review.refusal(queues.as_deref(), &repairs),
+        ));
     }
     let mut common = Vec::new();
     if !missing.is_empty() {
@@ -2245,7 +2431,7 @@ fn plan_drivers(
                 Ok(state) => {
                     let state_text = match &state {
                         Version3State::Absent => "absent".to_string(),
-                        Version3State::Present { microsoft, sha256 } => format!(
+                        Version3State::Present { microsoft, sha256, .. } => format!(
                             "present, Microsoft {microsoft}, SHA-256 {}",
                             hash_prefix(sha256)
                         ),
@@ -2278,6 +2464,7 @@ fn plan_drivers(
         ui_sha256,
         variants: variant_plans,
         kept_drivers,
+        warnings,
     })
 }
 
@@ -2323,6 +2510,7 @@ fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
     };
     let mut install = DriverInstall {
         kept_drivers: plan.kept_drivers,
+        warnings: plan.warnings,
         ..DriverInstall::default()
     };
     for variant_plan in &plan.variants {
@@ -2864,7 +3052,7 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
     // Only the driver variants of the connected printers this tool handles,
     // so a failure names the driver that matters. With none connected, all.
     let variants = driver_variants_for(printers);
-    match install_drivers_with(&variants, options) {
+    match install_drivers(&variants, options, !handled_printers(printers).is_empty()) {
         Ok(install) => {
             report.drivers = install.drivers;
             report.kept_drivers = install.kept_drivers;

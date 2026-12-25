@@ -15,6 +15,7 @@
 //!   itself.
 
 use crate::gpd::OEM_UI_DLL;
+use crate::published::{published_since, PUBLISHED_GPDS};
 
 /// Every driver variant depends on these inbox Microsoft UniDrv files from
 /// `ntprint.inf`. The generated GPD includes the standard names from
@@ -126,6 +127,7 @@ pub enum Found {
         signer: Option<String>,
         /// Its bytes equal the file this installer would write.
         same_bytes: bool,
+        sha256: [u8; 32],
     },
 }
 
@@ -186,7 +188,21 @@ pub fn dedupe_paths_ignore_case(paths: Vec<std::path::PathBuf>) -> Vec<std::path
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version3State {
     Absent,
-    Present { microsoft: bool, sha256: [u8; 32] },
+    Present {
+        microsoft: bool,
+        /// Common name of the signer, verified or not (UniDrv files only).
+        signer: Option<String>,
+        sha256: [u8; 32],
+    },
+}
+
+/// What a file of ours that this run did not write, and that differs from the
+/// one it would write, most likely is.
+fn leftover_origin(name: &str, sha256: &[u8; 32]) -> String {
+    match published_since(PUBLISHED_GPDS, name, sha256) {
+        Some(since) => format!("It is the file of an older version (Wrongta {since})"),
+        None => "Another version of Wrongta or an interrupted installation left it".to_string(),
+    }
 }
 
 /// Before the add, each version-3 file the driver names must be absent,
@@ -202,7 +218,7 @@ pub fn version3_precheck(
 ) -> Result<(), String> {
     match (kind, state) {
         (_, Version3State::Absent) => Ok(()),
-        (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: true, sha256 })
+        (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: true, sha256, .. })
         | (FileKind::Ours, Version3State::Present { sha256, .. })
             if sha256 == passed =>
         {
@@ -211,6 +227,13 @@ pub fn version3_precheck(
         (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: false, .. }) => Err(format!(
             "{dir3}\\{name} is not verified as Microsoft's file. The add could replace a shared \
              file other drivers use, so no driver was added"
+        )),
+        // Only this project uses these names, so no other driver needs the file.
+        (FileKind::Ours, Version3State::Present { sha256, .. }) => Err(format!(
+            "{dir3}\\{name} differs from the file this installer passes. {}. No driver was \
+             added. If no installed \"Rongta Receipt\" driver uses the file, delete it from an \
+             administrator prompt with `del \"{dir3}\\{name}\"` and run install again",
+            leftover_origin(name, sha256)
         )),
         (_, Version3State::Present { sha256, .. }) => Err(format!(
             "{dir3}\\{name} differs from the file this installer passes (SHA-256 {} there, {} \
@@ -282,6 +305,7 @@ pub fn decide_placement(
         microsoft,
         signer,
         same_bytes,
+        sha256,
     } = found
     else {
         return Placement::CopyIn;
@@ -290,15 +314,22 @@ pub fn decide_placement(
         FileKind::MicrosoftUniDrv if version3_microsoft => Placement::UseVersion3Path,
         FileKind::MicrosoftUniDrv if *microsoft => Placement::UseInPlace,
         FileKind::MicrosoftUniDrv => Placement::Refuse(format!(
-            "{dir}\\{name} is not Microsoft's UniDrv file (signer: {}): another vendor's copy \
-             holds this name in the shared driver folder, and {dir}\\3 has no verified \
-             Microsoft copy of it. Nothing was overwritten and no driver was added",
-            signer_text(signer.as_deref())
+            "{dir}\\{name} is not Microsoft's UniDrv file (signer: {}): {} holds this name in \
+             the shared driver folder, and {dir}\\3 has no verified Microsoft copy of it. \
+             Nothing was overwritten and no driver was added",
+            signer_text(signer.as_deref()),
+            match signer {
+                Some(_) => "another vendor's copy",
+                None => "a damaged file or another vendor's copy",
+            }
         )),
         FileKind::Ours if *same_bytes => Placement::UseInPlace,
         FileKind::Ours => Placement::Refuse(format!(
-            "{dir}\\{name} already exists and differs from the file this installer writes. It \
-             was left alone and no driver was added"
+            "{dir}\\{name} already exists and differs from the file this installer writes. {}. \
+             It was left alone and no driver was added. If no other installation is running, \
+             delete it from an administrator prompt with `del \"{dir}\\{name}\"` and run install \
+             again",
+            leftover_origin(name, sha256)
         )),
     }
 }
@@ -402,8 +433,42 @@ pub struct DriverRegistration {
     pub help: Option<String>,
 }
 
-/// Windows can update shared UniDrv files, so their Microsoft signatures
-/// establish their origin. Our files must match the installer payload exactly.
+/// What a [`Difference`] is about, because each kind needs other advice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DifferenceKind {
+    /// The registration is not the one this version makes.
+    Registration,
+    /// A file of this project is missing (no hash) or has other contents.
+    OurFile {
+        name: String,
+        sha256: Option<[u8; 32]>,
+    },
+    /// A shared UniDrv file is missing or not Microsoft's. Removing the
+    /// driver does not repair that.
+    UniDrvFile { name: String },
+    /// Something could not be read or verified now, which says nothing
+    /// about its contents.
+    Unverified,
+}
+
+/// One way in which an installed driver is not what this version installs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    pub kind: DifferenceKind,
+    /// A full sentence for the user.
+    pub text: String,
+}
+
+impl Difference {
+    pub fn new(kind: DifferenceKind, text: impl Into<String>) -> Self {
+        Difference {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
+/// The texts of [`driver_differences`].
 pub fn existing_driver_problems(
     registered: &DriverRegistration,
     name: &str,
@@ -413,6 +478,23 @@ pub fn existing_driver_problems(
     expected: &[(String, [u8; 32])],
     states: &[(String, Result<Version3State, String>)],
 ) -> Vec<String> {
+    driver_differences(registered, name, environment, version3, names, expected, states)
+        .into_iter()
+        .map(|difference| difference.text)
+        .collect()
+}
+
+/// Windows can update shared UniDrv files, so their Microsoft signatures
+/// establish their origin. Our files must match the installer payload exactly.
+pub fn driver_differences(
+    registered: &DriverRegistration,
+    name: &str,
+    environment: &str,
+    version3: &str,
+    names: &DriverFileNames,
+    expected: &[(String, [u8; 32])],
+    states: &[(String, Result<Version3State, String>)],
+) -> Vec<Difference> {
     let mut problems = driver_settings_problems(
         registered.monitor.as_deref(),
         registered.datatype.as_deref(),
@@ -483,33 +565,64 @@ pub fn existing_driver_problems(
             "The dependent file {version3}\\{file} is missing from the registration."
         ));
     }
+    let mut differences: Vec<Difference> = problems
+        .into_iter()
+        .map(|text| Difference::new(DifferenceKind::Registration, text))
+        .collect();
     for (file, kind) in &names.files {
+        let ours = |sha256: Option<[u8; 32]>| DifferenceKind::OurFile {
+            name: file.clone(),
+            sha256,
+        };
+        let unidrv = || DifferenceKind::UniDrvFile { name: file.clone() };
         let state = states.iter().find(|(n, _)| n.eq_ignore_ascii_case(file));
-        match state {
-            None => problems.push(format!("The installer could not verify {file}.")),
-            Some((_, Err(error))) => {
-                problems.push(format!("Verification of {file} failed ({error})."))
-            }
-            Some((_, Ok(Version3State::Absent))) => problems.push(format!("{file} is missing.")),
-            Some((_, Ok(Version3State::Present { microsoft, sha256 }))) => match kind {
-                FileKind::MicrosoftUniDrv if !microsoft => {
-                    problems.push(format!("{file} lacks a valid Microsoft signature."));
-                }
-                FileKind::Ours => match expected.iter().find(|(n, _)| n.eq_ignore_ascii_case(file))
-                {
-                    Some((_, hash)) if hash == sha256 => {}
-                    Some(_) => problems.push(format!(
-                        "The SHA-256 hash of {file} differs from the installer copy."
-                    )),
-                    None => problems.push(format!(
-                        "The expected SHA-256 hash of {file} is unavailable."
-                    )),
+        let (what, text) = match state {
+            None => (
+                DifferenceKind::Unverified,
+                format!("The installer could not verify {file}."),
+            ),
+            Some((_, Err(error))) => (
+                DifferenceKind::Unverified,
+                format!("Verification of {file} failed ({error})."),
+            ),
+            Some((_, Ok(Version3State::Absent))) => (
+                match kind {
+                    FileKind::MicrosoftUniDrv => unidrv(),
+                    FileKind::Ours => ours(None),
                 },
-                FileKind::MicrosoftUniDrv => {}
+                format!("{file} is missing."),
+            ),
+            Some((
+                _,
+                Ok(Version3State::Present {
+                    microsoft,
+                    signer,
+                    sha256,
+                }),
+            )) => match kind {
+                FileKind::MicrosoftUniDrv if *microsoft => continue,
+                FileKind::MicrosoftUniDrv => (
+                    unidrv(),
+                    format!(
+                        "{file} is not Microsoft's file (signer: {}).",
+                        signer_text(signer.as_deref())
+                    ),
+                ),
+                FileKind::Ours => {
+                    let text = match expected.iter().find(|(n, _)| n.eq_ignore_ascii_case(file)) {
+                        Some((_, hash)) if hash == sha256 => continue,
+                        Some(_) => {
+                            format!("The SHA-256 hash of {file} differs from the installer copy.")
+                        }
+                        None => format!("The expected SHA-256 hash of {file} is unavailable."),
+                    };
+                    (ours(Some(*sha256)), text)
+                }
             },
-        }
+        };
+        differences.push(Difference::new(what, text));
     }
-    problems
+    differences
 }
 
 /// A file of the driver as the spooler lists it after the add.
@@ -988,6 +1101,7 @@ mod tests {
             microsoft,
             signer: signer.map(str::to_string),
             same_bytes,
+            sha256: [7; 32],
         }
     }
 
@@ -1062,6 +1176,7 @@ mod tests {
             panic!("not refused");
         };
         assert!(reason.contains("no valid signature"), "{reason}");
+        assert!(reason.contains("a damaged file or another vendor's copy"), "{reason}");
         // A Microsoft signature does not make a different file ours.
         let other = present(true, Some(MICROSOFT_SIGNER), false);
         for v3 in [false, true] {
@@ -1220,7 +1335,11 @@ mod tests {
         let (ours, other) = ([1u8; 32], [2u8; 32]);
         let v3 = "C:\\d\\x64\\3";
         let unidrv = FileKind::MicrosoftUniDrv;
-        let present = |microsoft, sha256| Version3State::Present { microsoft, sha256 };
+        let present = |microsoft, sha256| Version3State::Present {
+            microsoft,
+            signer: None,
+            sha256,
+        };
         // Absent: fine for every kind.
         for kind in [unidrv, FileKind::Ours] {
             assert!(version3_precheck(v3, "UNIDRV.DLL", kind, &Version3State::Absent, &ours).is_ok());
@@ -1239,7 +1358,38 @@ mod tests {
         // Our GPD: same bytes fine, different bytes refused.
         let gpd = "WRONGTA_80_203.GPD";
         assert!(version3_precheck(v3, gpd, FileKind::Ours, &present(false, ours), &ours).is_ok());
-        assert!(version3_precheck(v3, gpd, FileKind::Ours, &present(false, other), &ours).is_err());
+        let err = version3_precheck(v3, gpd, FileKind::Ours, &present(false, other), &ours)
+            .unwrap_err();
+        // Only this project uses the name, so there is a safe way out.
+        assert!(!err.contains("other drivers use"), "{err}");
+        assert!(err.contains(r#"`del "C:\d\x64\3\WRONGTA_80_203.GPD"`"#), "{err}");
+        assert!(err.contains("Another version of Wrongta"), "{err}");
+    }
+
+    #[test]
+    fn a_leftover_gpd_is_named_and_can_be_deleted() {
+        let refusal = |sha256| {
+            let found = Found::Present {
+                microsoft: false,
+                signer: None,
+                same_bytes: false,
+                sha256,
+            };
+            match decide_placement(DIR, "WRONGTA_80_203.GPD", FileKind::Ours, &found, false) {
+                Placement::Refuse(reason) => reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        let unknown = refusal([7; 32]);
+        assert!(unknown.contains("interrupted installation"), "{unknown}");
+        assert!(unknown.contains(&format!(r#"`del "{DIR}\WRONGTA_80_203.GPD"`"#)), "{unknown}");
+        let mut published = [0u8; 32];
+        for (index, byte) in published.iter_mut().enumerate() {
+            let hash = PUBLISHED_GPDS[2].sha256;
+            *byte = u8::from_str_radix(&hash[2 * index..2 * index + 2], 16).unwrap();
+        }
+        let known = refusal(published);
+        assert!(known.contains("(Wrongta 0.4.0)"), "{known}");
     }
 
     #[test]
@@ -1301,6 +1451,7 @@ mod tests {
                 .map(|(name, kind)| {
                     let state = Version3State::Present {
                         microsoft: *kind == FileKind::MicrosoftUniDrv,
+                        signer: None,
                         sha256: sha256(name.as_bytes()),
                     };
                     (name.clone(), Ok(state))
@@ -1369,6 +1520,7 @@ mod tests {
                     Ok(Version3State::Absent),
                     Ok(Version3State::Present {
                         microsoft: false,
+                        signer: None,
                         sha256: if *kind == FileKind::Ours {
                             [0; 32]
                         } else {
@@ -1383,6 +1535,7 @@ mod tests {
                 }
                 changed[index].1 = Ok(Version3State::Present {
                     microsoft: true,
+                    signer: None,
                     sha256: [1; 32],
                 });
                 assert_eq!(

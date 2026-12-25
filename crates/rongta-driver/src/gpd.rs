@@ -610,57 +610,6 @@ mod tests {
             .collect()
     }
 
-    /// SHA-256 of the GPDs that Wrongta 0.4.0 installed, by file name.
-    const GPDS_OF_0_4_0: [(&str, &str); 4] = [
-        (
-            "WRONGTA_58_203.GPD",
-            "ab44a097867336ee7cb46559cb2873f11e78ad4339af6d6091051a2ccc4da8b7",
-        ),
-        (
-            "WRONGTA_76_203.GPD",
-            "05b576e5882b0096c97f884609f5222a696a0c4ada7ebb0903c66fb3304aef78",
-        ),
-        (
-            "WRONGTA_80_203.GPD",
-            "a0d9c6cb87a99ab67a3f8ff0da28c0f6ad30c5dd5e3841aa12ad388a31fd5b14",
-        ),
-        (
-            "WRONGTA_80_180.GPD",
-            "954c63db2a1c611e36b39fe772a34961ebc1bc41fd79dea47ccd4677fac262d0",
-        ),
-    ];
-
-    /// The GPD is generated from the settings table, so a label edited for the
-    /// GUI also changes the driver. The installer never replaces an installed
-    /// driver, so such a change has a price that no other test shows.
-    #[test]
-    fn the_gpds_are_byte_identical_to_the_published_ones() {
-        use crate::driver_files::{hex, sha256};
-        let got: Vec<(String, String)> = DRIVER_VARIANTS
-            .iter()
-            .map(GpdConfig::for_variant)
-            .map(|config| (config.file_name(), hex(&sha256(generate_gpd(&config).as_bytes()))))
-            .collect();
-        let changed: Vec<String> = got
-            .iter()
-            .filter(|(name, hash)| !GPDS_OF_0_4_0.contains(&(name.as_str(), hash.as_str())))
-            .map(|(name, hash)| format!("{name} is now {hash}"))
-            .collect();
-        assert!(
-            changed.is_empty() && got.len() == GPDS_OF_0_4_0.len(),
-            "The generated GPDs differ from the ones Wrongta 0.4.0 installed: {}.\n\
-             Every PC that has the published driver keeps the old GPD, because Windows removes \
-             a driver only when no queue uses it, and deleting the queues loses their names, \
-             sharing, permissions and settings. An installer from before this change refuses \
-             the new driver, so going back to an older version costs the queues too.\n\
-             A changed label, default, option or command in rongta-settings SETTING_DEFS is \
-             enough to cause this. Undo it if you can. If the change is worth the cost, keep \
-             the old hashes on record as a published version, describe the upgrade in \
-             docs/design.md and only then update this list.",
-            changed.join(", ")
-        );
-    }
-
     #[test]
     fn every_command_byte_is_hex_inside_brackets() {
         for (variant, gpd) in all_gpds() {
