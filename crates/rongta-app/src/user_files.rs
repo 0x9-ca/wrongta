@@ -103,11 +103,14 @@ pub(crate) fn update(
 
 /// Read a settings file of at most [`MAX_FILE_BYTES`]. Links are followed.
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
-    // Opening a pipe would wait for its other end.
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::other("it is not a regular file"));
-    }
-    read_limited(File::open(path)?)
+    let file = retry_while_held(|| {
+        // Opening a pipe would wait for its other end.
+        if !fs::metadata(path)?.is_file() {
+            return Err(io::Error::other("it is not a regular file"));
+        }
+        File::open(path)
+    })?;
+    read_limited(file)
 }
 
 fn read_limited(file: File) -> io::Result<Vec<u8>> {
@@ -134,28 +137,42 @@ fn write_and_sync(file: &mut File, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Rename `from` over `to`. On Windows a virus scanner or indexer can hold a
-/// file that was just written for a moment, so a refusal is tried again.
-fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+/// Run `work` again for up to a third of a second while Windows refuses
+/// because of another program: a virus scanner or indexer holds a file that
+/// was just written, or a save replaces the file at this moment.
+fn retry_while_held<T>(work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    let held = |e: &io::Error| {
+        cfg!(windows)
+            && matches!(
+                e.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            )
+    };
+    retry_while(held, work)
+}
+
+/// Run `work` up to six times while it fails with an error that `passing`
+/// accepts.
+fn retry_while<T>(
+    passing: impl Fn(&io::Error) -> bool,
+    mut work: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut pause = std::time::Duration::from_millis(10);
     loop {
-        match fs::rename(from, to) {
-            Err(e)
-                if cfg!(windows)
-                    && matches!(
-                        e.raw_os_error(),
-                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-                    )
-                    && pause.as_millis() <= 160 =>
-            {
+        match work() {
+            Err(e) if passing(&e) && pause.as_millis() <= 160 => {
                 std::thread::sleep(pause);
                 pause *= 2;
             }
             result => return result,
         }
     }
+}
+
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    retry_while_held(|| fs::rename(from, to))
 }
 
 /// Write `contents` to a new file next to `target` and rename it over
@@ -627,10 +644,13 @@ mod win {
         }
 
         pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
-            let file = File::options()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(self.child(path)?)?;
+            let path = self.child(path)?;
+            let file = super::retry_while_held(|| {
+                File::options()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&path)
+            })?;
             Self::check_file(&file)?;
             super::read_limited(file)
         }
@@ -1485,6 +1505,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_held_for_a_moment_is_tried_again() {
+        let run = |failures: u32, kind: io::ErrorKind| {
+            let mut calls = 0;
+            let result = retry_while(
+                |e| e.kind() == io::ErrorKind::PermissionDenied,
+                || {
+                    calls += 1;
+                    if calls <= failures { Err(kind.into()) } else { Ok(calls) }
+                },
+            );
+            (result.map_err(|e| e.kind()), calls)
+        };
+        let held = io::ErrorKind::PermissionDenied;
+        assert_eq!(run(0, held), (Ok(1), 1));
+        assert_eq!(run(2, held), (Ok(3), 3));
+        // Bounded, and other errors are final.
+        assert_eq!(run(u32::MAX, held), (Err(held), 6));
+        assert_eq!(run(1, io::ErrorKind::NotFound), (Err(io::ErrorKind::NotFound), 1));
+    }
+
+    #[test]
     fn copies_are_numbered_and_bounded() {
         let dir = Directory::create("copies");
         let target = dir.0.join("profile.ini");
@@ -1571,6 +1612,8 @@ mod tests {
         };
         fs::create_dir(&target).unwrap();
         refused(&target);
+        // Found out before it is opened: opening a pipe would hang.
+        assert_eq!(read(&target).unwrap_err().to_string(), "it is not a regular file");
         let large = dir.0.join("large.ini");
         fs::write(&large, vec![b'\n'; MAX_FILE_BYTES as usize + 1]).unwrap();
         refused(&large);
