@@ -18,10 +18,6 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn matches(&self, name: &str) -> bool {
-        self.match_rank(name).is_some()
-    }
-
     /// How closely `name` names this model: `usize::MAX` for the exact name,
     /// otherwise the length of the longest alias in it.
     fn match_rank(&self, name: &str) -> Option<usize> {

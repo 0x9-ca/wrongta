@@ -106,15 +106,6 @@ impl Rotation {
             _ => None,
         }
     }
-
-    pub fn degrees(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Quarter => 90,
-            Self::Half => 180,
-            Self::ThreeQuarters => 270,
-        }
-    }
 }
 
 /// How shades of grey become black and white dots.
@@ -211,12 +202,16 @@ mod tests {
 
     #[test]
     fn rotations_are_quarter_turns() {
-        for degrees in [0, 90, 180, 270] {
-            let rotation = Rotation::from_degrees(degrees).unwrap();
-            assert_eq!(rotation.degrees(), degrees);
+        for (degrees, rotation) in [
+            (0, Some(Rotation::None)),
+            (90, Some(Rotation::Quarter)),
+            (180, Some(Rotation::Half)),
+            (270, Some(Rotation::ThreeQuarters)),
+            (45, None),
+            (360, None),
+        ] {
+            assert_eq!(Rotation::from_degrees(degrees), rotation, "{degrees}");
         }
-        assert_eq!(Rotation::from_degrees(45), None);
-        assert_eq!(Rotation::from_degrees(360), None);
     }
 
     #[test]

@@ -63,10 +63,6 @@ impl Raster {
     }
 
     /// The rows from top to bottom, high bit first, 1 = black.
-    pub fn rows(&self) -> &[u8] {
-        &self.rows
-    }
-
     pub fn into_rows(self) -> Vec<u8> {
         self.rows
     }

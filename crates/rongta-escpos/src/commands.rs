@@ -608,8 +608,6 @@ pub const RASTER_MAX_ROWS: u16 = 2303;
 /// Band height used by [`EscPos::raster_image`]; small enough for the
 /// receive buffer of every supported model.
 pub const RASTER_BAND_ROWS: u16 = 2047;
-/// Largest `ESC *` width in dots.
-pub const COLUMN_BITMAP_MAX_DOTS: u16 = 1023;
 
 fn check_range(
     what: &'static str,
@@ -1440,69 +1438,9 @@ impl EscPos {
         self.buf.extend_from_slice(data);
     }
 
-    /// `ESC * m nL nH d1..dk` - print one line of a column bitmap.
-    ///
-    /// `mode` is 0/1 (8-dot single/double density, one byte per column) or
-    /// 32/33 (24-dot single/double density, three bytes per column).
-    /// `width_dots` must be 1..=[`COLUMN_BITMAP_MAX_DOTS`] and `data.len()`
-    /// must match the mode; on error nothing is appended.
-    pub fn column_bitmap(
-        &mut self,
-        mode: u8,
-        width_dots: u16,
-        data: &[u8],
-    ) -> Result<&mut Self, EscPosError> {
-        let bytes_per_column = match mode {
-            0 | 1 => 1,
-            32 | 33 => 3,
-            other => {
-                return Err(EscPosError::OutOfRange {
-                    what: "column bitmap mode",
-                    value: usize::from(other),
-                    min: 0,
-                    max: 33,
-                })
-            }
-        };
-        check_range(
-            "column bitmap width (dots)",
-            usize::from(width_dots),
-            1,
-            usize::from(COLUMN_BITMAP_MAX_DOTS),
-        )?;
-        let expected = usize::from(width_dots) * bytes_per_column;
-        if data.len() != expected {
-            return Err(EscPosError::LengthMismatch {
-                what: "column bitmap data",
-                expected,
-                actual: data.len(),
-            });
-        }
-        let [n_l, n_h] = width_dots.to_le_bytes();
-        self.buf.extend_from_slice(&[ESC, b'*', mode, n_l, n_h]);
-        self.buf.extend_from_slice(data);
-        Ok(self)
-    }
-
     /// Query printer status with `DLE EOT n`.
     pub fn status_request(&mut self, n: u8) -> &mut Self {
         self.buf.extend_from_slice(&[crate::DLE, 4, n.clamp(1, 4)]);
-        self
-    }
-
-    /// Query status with `GS r n`: 1 or 49 is the paper sensor. Some models
-    /// also answer 2 or 50, the drawer connector. The answer does not have the
-    /// fixed bits of a `DLE EOT` answer, so [`crate::StatusReport`] cannot
-    /// hold it, and one POS-80XX manual limits the command to the serial
-    /// interface. Use [`EscPos::status_request`] over USB.
-    pub fn status_request_gs(&mut self, n: u8) -> &mut Self {
-        self.buf.extend_from_slice(&[GS, b'r', n]);
-        self
-    }
-
-    /// `ESC v` - transmit printer status (legacy).
-    pub fn status_request_legacy(&mut self) -> &mut Self {
-        self.buf.extend_from_slice(&[ESC, b'v']);
         self
     }
 
@@ -1668,22 +1606,6 @@ mod tests {
         let mut p = EscPos::new();
         assert!(p.raster_image(3, &[0; 7]).is_err());
         assert!(p.raster_image(3, &[]).is_err());
-        assert!(p.is_empty());
-    }
-
-    #[test]
-    fn column_bitmap_checks_mode_and_length() {
-        let mut p = EscPos::new();
-        p.column_bitmap(0, 4, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(p.as_bytes(), &[ESC, b'*', 0, 4, 0, 1, 2, 3, 4]);
-        let mut p = EscPos::new();
-        p.column_bitmap(33, 2, &[0; 6]).unwrap();
-        assert_eq!(p.len(), 5 + 6);
-        let mut p = EscPos::new();
-        assert!(p.column_bitmap(33, 2, &[0; 2]).is_err());
-        assert!(p.column_bitmap(2, 2, &[0; 2]).is_err());
-        assert!(p.column_bitmap(0, 0, &[]).is_err());
-        assert!(p.column_bitmap(0, 1024, &[0; 1024]).is_err());
         assert!(p.is_empty());
     }
 

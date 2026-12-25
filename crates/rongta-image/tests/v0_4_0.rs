@@ -3,8 +3,9 @@
 
 use image::{DynamicImage, GrayImage, Luma};
 use rongta_escpos::rp332::nv_logo_define;
-use rongta_image::logo;
+use rongta_escpos::Align;
 use rongta_image::stored_logos::LogoList;
+use rongta_image::{logo, ImageOptions};
 
 #[path = "../src/test_dir.rs"]
 mod test_dir;
@@ -76,7 +77,7 @@ fn stored_logos_keep_the_bytes_of_version_0_4_0() {
         for (img, expected) in cases(width, height, expected) {
             img.save(&path).unwrap();
             let mut list = LogoList::default();
-            list.add(&path, paper).unwrap();
+            list.add_with(&path, &ImageOptions::for_paper(paper)).unwrap();
             let command = nv_logo_define(&list.to_nv_logos().unwrap()).unwrap();
             assert_eq!(
                 digest(&command),
@@ -98,7 +99,9 @@ fn printed_images_keep_the_bytes_of_version_0_4_0() {
         (3001, 99, [0x5013_9024_2214_fd69; 2]),
     ] {
         for (img, expected) in cases(width, height, expected) {
-            let bytes = logo::escpos(&img, 80).unwrap();
+            let options = ImageOptions::for_paper(80);
+            let raster = logo::convert(&img, &options).unwrap();
+            let bytes = raster.to_escpos(Align::Center, options.max_width).unwrap();
             assert_eq!(
                 digest(&bytes),
                 expected,

@@ -68,16 +68,11 @@ pub fn is_remote_printer(printer_name: &str) -> bool {
 
 /// Decide which port the page edits, from the printer name and the
 /// spooler's `PRINTER_INFO_2.pPortName` (a comma separated list for pooled
-/// printers).
-pub fn classify_port(printer_name: &str, port_list: &str) -> PortTarget {
-    classify_port_with(printer_name, port_list, |_| None)
-}
-
-/// [`classify_port`] for queues on Windows' own USB ports: a `USBxxx`
-/// port counts as a Rongta port when `resolve_usb` names the connected
-/// printer on it (its RongtaUSB port name, found by USB enumeration). The
-/// page then edits that printer's settings in the user's profile.
-pub fn classify_port_with(
+/// printers). A `USBxxx` port of Windows counts as a Rongta port when
+/// `resolve_usb` names the connected printer on it (its RongtaUSB port name,
+/// found by USB enumeration). The page then edits that printer's settings in
+/// the user's profile.
+pub fn classify_port(
     printer_name: &str,
     port_list: &str,
     resolve_usb: impl Fn(&str) -> Option<String>,
@@ -121,19 +116,19 @@ mod usb_port_tests {
     #[test]
     fn usb_ports_map_to_their_printer_record() {
         assert_eq!(
-            classify_port_with("Receipt", "USB001", resolve),
+            classify_port("Receipt", "USB001", resolve),
             PortTarget::Single(KEY.to_string())
         );
         assert_eq!(
-            classify_port_with("Receipt", "USB003", resolve),
+            classify_port("Receipt", "USB003", resolve),
             PortTarget::NotRongta("USB003".to_string())
         );
         assert_eq!(
-            classify_port_with("Receipt", "LPT1:", resolve),
+            classify_port("Receipt", "LPT1:", resolve),
             PortTarget::NotRongta("LPT1:".to_string())
         );
         assert_eq!(
-            classify_port_with(r"\\server\Receipt", "USB001", resolve),
+            classify_port(r"\\server\Receipt", "USB001", resolve),
             PortTarget::Remote
         );
     }
@@ -143,11 +138,11 @@ mod usb_port_tests {
         // Each lookup lists all USB printers and can take seconds.
         let never = |port: &str| -> Option<String> { panic!("{port} was looked up") };
         assert_eq!(
-            classify_port_with("Receipt", "USB001,USB003", never),
+            classify_port("Receipt", "USB001,USB003", never),
             PortTarget::Pooled(Vec::new())
         );
         assert_eq!(
-            classify_port_with("Receipt", &format!("USB001,{KEY}"), never),
+            classify_port("Receipt", &format!("USB001,{KEY}"), never),
             PortTarget::Pooled(vec![KEY.to_string()])
         );
     }
@@ -165,7 +160,7 @@ mod usb_port_tests {
     fn a_bad_record_name_is_never_edited() {
         let bad = |_: &str| Some(r"..\Monitors".to_string());
         assert_eq!(
-            classify_port_with("Receipt", "USB001", bad),
+            classify_port("Receipt", "USB001", bad),
             PortTarget::NotRongta("USB001".to_string())
         );
     }
@@ -173,7 +168,7 @@ mod usb_port_tests {
     #[test]
     fn without_a_resolver_usb_ports_stay_read_only() {
         assert_eq!(
-            classify_port("Receipt", "USB001"),
+            classify_port("Receipt", "USB001", |_| None),
             PortTarget::NotRongta("USB001".to_string())
         );
     }
@@ -184,6 +179,11 @@ mod tests {
     use super::*;
 
     const PORT: &str = "RongtaUSB PORT:SN-12345678";
+
+    /// No printer is connected.
+    fn classify_port(printer_name: &str, port_list: &str) -> PortTarget {
+        super::classify_port(printer_name, port_list, |_| None)
+    }
 
     #[test]
     fn single_rongta_port_is_editable() {

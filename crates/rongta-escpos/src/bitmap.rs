@@ -92,14 +92,6 @@ impl Bitmap {
             && self.data[y * self.stride() + x / 8] & (0x80 >> (x % 8)) != 0
     }
 
-    /// The picture as a binary PBM file (`P4`), which most image viewers and
-    /// converters read.
-    pub fn to_pbm(&self) -> Vec<u8> {
-        let mut out = format!("P4\n{} {}\n", self.width, self.height()).into_bytes();
-        out.extend_from_slice(&self.data);
-        out
-    }
-
     /// Append white rows until there are `rows`.
     pub(crate) fn grow(&mut self, rows: usize) {
         let len = rows * self.stride();
@@ -132,7 +124,6 @@ mod tests {
         // The padding bits of the last byte are not part of the picture.
         assert!(!b.is_black(12, 1) && !b.is_black(0, 2));
         assert!(!b.is_black(0, usize::MAX) && !b.is_black(usize::MAX, 0));
-        assert_eq!(b.to_pbm(), b"P4\n12 2\n\x80\x10\x00\x00");
         assert!(Bitmap::new(0, vec![]).is_err());
         assert!(Bitmap::new(12, vec![0; 3]).is_err());
         assert_eq!(Bitmap::new(12, vec![]).unwrap().height(), 0);

@@ -118,12 +118,6 @@ impl LogoList {
         &self.entries
     }
 
-    /// Append an image file, converted with the default options for the
-    /// paper width.
-    pub fn add(&mut self, path: &str, paper_width_mm: u32) -> Result<(), String> {
-        self.add_with(path, &ImageOptions::for_paper(paper_width_mm))
-    }
-
     /// Append an image file. The logo can be blank or nearly black, see
     /// [`Entry::to_raster`].
     pub fn add_with(&mut self, path: &str, options: &ImageOptions) -> Result<(), String> {
@@ -784,7 +778,7 @@ mod tests {
         for (w, h) in [(10, 1), (16, 9), (576, 12), (800, 16)] {
             let path = temp.0.join(format!("{w}.png"));
             GrayImage::new(w, h).save(&path).unwrap();
-            list.add(path.to_str().unwrap(), 80).unwrap();
+            list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap();
         }
         assert_eq!(list.entries()[0].rows, [255, 192]);
         assert_eq!(list.entries()[3].width_bytes, 72);
@@ -968,7 +962,7 @@ mod tests {
         let mut list = load(&temp.0, "a").unwrap();
         assert_eq!(list.entries().len(), 64);
         assert_eq!(
-            list.add("extra.png", 80).unwrap_err(),
+            list.add_with("extra.png", &ImageOptions::default()).unwrap_err(),
             "The list already holds 64 logos. Remove one before adding another."
         );
         assert_eq!(list.entries().len(), 64);
@@ -1016,16 +1010,16 @@ mod tests {
         fs::write(&path, b"RIFF\x04\0\0\0WEBPVP8 ").unwrap();
         let mut list = LogoList::default();
         assert_eq!(
-            list.add(path.to_str().unwrap(), 80).unwrap_err(),
+            list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err(),
             "Cannot open shop.webp as an image: it is not a PNG, JPEG or BMP file."
         );
         let path = temp.0.join("roll.png");
         GrayImage::new(8, 8001).save(&path).unwrap();
-        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        let error = list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err();
         assert!(error.starts_with("Cannot convert roll.png to dots: "));
         assert!(error.contains("8001 dots tall"), "{error}");
         GrayImage::new(8, 2305).save(&path).unwrap();
-        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        let error = list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err();
         assert!(error.contains("2305 dots tall"), "{error}");
         assert!(list.entries().is_empty());
     }
@@ -1040,7 +1034,7 @@ mod tests {
         let path = path.to_str().unwrap();
         let mut list = LogoList::default();
         // A blank logo can be intended, so it is only reported.
-        list.add(path, 80).unwrap();
+        list.add_with(path, &ImageOptions::default()).unwrap();
         let warning = |list: &LogoList, index: usize| {
             let raster = list.entries()[index].to_raster().unwrap();
             raster.warning()

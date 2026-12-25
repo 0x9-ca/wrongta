@@ -25,11 +25,11 @@ use image::{
     DynamicImage, GrayImage, ImageBuffer, ImageDecoder, ImageError, ImageFormat, ImageReader,
     Limits, Luma, LumaA, Pixel,
 };
-use rongta_escpos::{Align, RASTER_MAX_WIDTH_BYTES};
+use rongta_escpos::RASTER_MAX_WIDTH_BYTES;
 
 use crate::dither;
 use crate::options::{Fit, ImageOptions, Rotation};
-use crate::raster::{Raster, RasterWarning};
+use crate::raster::Raster;
 
 /// The image formats that [`load`] reads, for messages and hints.
 pub const SUPPORTED_FORMATS: &str = "PNG, JPEG or BMP";
@@ -388,33 +388,6 @@ pub fn convert(img: &DynamicImage, options: &ImageOptions) -> Result<Raster, Str
     Ok(Raster::new(width, height, rows))
 }
 
-/// Convert an image to 1-bit raster rows (MSB first, 1 = black dot) with the
-/// default options.
-///
-/// Returns `(width_bytes, data)`, where `data.len()` is a multiple of
-/// `width_bytes`. Images wider than `max_width` dots are scaled down,
-/// keeping the aspect ratio; images taller than [`MAX_LOGO_ROWS`] after
-/// scaling are rejected.
-pub fn raster(img: &DynamicImage, max_width: u32) -> Result<(u16, Vec<u8>), String> {
-    let raster = convert(img, &ImageOptions::for_dots(max_width))?;
-    Ok((raster.width_bytes(), raster.into_rows()))
-}
-
-/// ESC/POS bytes that print `img` centred, followed by a short feed.
-///
-/// An image without any dark area is an error. It would only feed blank
-/// paper, and that looks like a fault of the printer.
-pub fn escpos(img: &DynamicImage, paper_width_mm: u32) -> Result<Vec<u8>, String> {
-    let options = ImageOptions::for_paper(paper_width_mm);
-    let raster = convert(img, &options)?;
-    if raster.warning() == Some(RasterWarning::Blank) {
-        return Err(
-            "the image has no dark areas, so the paper would stay blank; use a darker image".into(),
-        );
-    }
-    raster.to_escpos(Align::Center, options.max_width)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +395,21 @@ mod tests {
     use crate::test_dir::TestDir;
     use image::codecs::jpeg::JpegEncoder;
     use image::{ImageEncoder, RgbImage, Rgba, RgbaImage};
-    use rongta_escpos::{GS, RASTER_BAND_ROWS};
+    use crate::raster::RasterWarning;
+    use rongta_escpos::{Align, GS, RASTER_BAND_ROWS};
+
+    /// Width in bytes and rows of `img` with the default options.
+    fn raster(img: &DynamicImage, max_width: u32) -> Result<(u16, Vec<u8>), String> {
+        let raster = convert(img, &ImageOptions::for_dots(max_width))?;
+        Ok((raster.width_bytes(), raster.into_rows()))
+    }
+
+    /// The bytes that print `img` centred on paper of this width.
+    fn escpos(img: &DynamicImage, paper_width_mm: u32) -> Vec<u8> {
+        let options = ImageOptions::for_paper(paper_width_mm);
+        let raster = convert(img, &options).unwrap();
+        raster.to_escpos(Align::Center, options.max_width).unwrap()
+    }
 
     /// Offsets of `GS v 0` headers and the (width, height) they announce,
     /// walking the stream band by band (so pixel data is never misread as
@@ -477,7 +464,7 @@ mod tests {
     fn tall_images_are_banded_with_exact_headers() {
         let rows = u32::from(RASTER_BAND_ROWS) * 2 + 5;
         let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(64, rows, Luma([0])));
-        let bytes = escpos(&img, 80).unwrap();
+        let bytes = escpos(&img, 80);
         let bands = raster_bands(&bytes);
         assert_eq!(
             bands,
@@ -532,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_that_would_print_blank_is_refused() {
+    fn an_image_that_would_print_blank_is_noticed() {
         for colour in [
             [255, 255, 255, 255],
             [255, 200, 60, 255],
@@ -540,10 +527,8 @@ mod tests {
             [0; 4],
         ] {
             let img = DynamicImage::from(RgbaImage::from_pixel(64, 8, Rgba(colour)));
-            let error = escpos(&img, 80).unwrap_err();
-            assert!(error.contains("no dark areas"), "{error}");
-            // The logo list accepts it, because a blank logo can be intended.
-            assert!(raster(&img, 576).is_ok());
+            let raster = convert(&img, &ImageOptions::default()).unwrap();
+            assert_eq!(raster.warning(), Some(RasterWarning::Blank));
         }
     }
 
@@ -557,7 +542,7 @@ mod tests {
             (76, &[0x1B, b'@', 0x1D, b'W', 0x00, 0x02, 0x1B, b'a', 1]),
             (58, &[0x1B, b'@', 0x1D, b'W', 0x80, 0x01, 0x1B, b'a', 1]),
         ] {
-            let bytes = escpos(&img, paper).unwrap();
+            let bytes = escpos(&img, paper);
             assert_eq!(bytes[..start.len()], *start);
             assert_eq!(bytes[start.len()..][..raster.len()], raster);
         }

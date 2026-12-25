@@ -172,11 +172,6 @@ pub fn check_serials(printers: &[UsbPrinter]) -> Vec<SerialCheck> {
 
 /// Plain explanation of a [`SerialCheck`] for the person installing. It
 /// describes [`IGNORE_SERIAL_VALUE`] only where that would help.
-pub fn explain(check: &SerialCheck) -> String {
-    explain_with_flag(check, SerialFlag::NotSet)
-}
-
-/// [`explain`] for a known state of the flag.
 pub fn explain_with_flag(check: &SerialCheck, flag: SerialFlag) -> String {
     let mut out = format!(
         "The printers with USB ID {:04X}:{:04X} cannot all be told apart by serial number:\n",
@@ -279,7 +274,7 @@ mod tests {
         let alone = [printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E)];
         let check = &check_serials(&alone)[0];
         assert!(!check.flag_would_help);
-        assert!(!explain(check).contains(IGNORE_SERIAL_VALUE));
+        assert!(!explain_with_flag(check, SerialFlag::NotSet).contains(IGNORE_SERIAL_VALUE));
         // One of two uses its serial number, which the other may share.
         let mixed = [
             printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E),
@@ -287,7 +282,7 @@ mod tests {
         ];
         let check = &check_serials(&mixed)[0];
         assert!(check.flag_would_help);
-        let text = explain(check);
+        let text = explain_with_flag(check, SerialFlag::NotSet);
         assert!(text.contains(IGNORE_SERIAL_VALUE), "{text}");
         assert!(text.contains("only if the printers share a serial number"), "{text}");
         assert!(text.contains("may get another USB port"), "{text}");
@@ -332,7 +327,7 @@ mod tests {
                 instance: "5&2a5d1e1&0&2".into()
             }]
         );
-        let text = explain(&checks[0]);
+        let text = explain_with_flag(&checks[0], SerialFlag::NotSet);
         assert!(text.contains(r"usbflags\0FE6811E0100"));
         assert!(text.is_ascii());
     }
@@ -378,7 +373,7 @@ mod tests {
         b.revision = Some(0x0200);
         let checks = check_serials(&[a, b]);
         assert_eq!(checks[0].revision, None);
-        assert!(!explain(&checks[0]).contains("usbflags"));
+        assert!(!explain_with_flag(&checks[0], SerialFlag::NotSet).contains("usbflags"));
     }
 
     #[test]

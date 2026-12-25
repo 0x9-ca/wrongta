@@ -80,10 +80,6 @@ pub struct NetAddress {
 }
 
 impl NetAddress {
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
     /// The name this printer has in place of a USB port name. The settings
     /// profile is stored under it.
     pub fn port_name(&self) -> String {
@@ -325,10 +321,6 @@ impl NetBackend {
             }
         }
         NetBackend { addresses: unique }
-    }
-
-    pub fn addresses(&self) -> &[NetAddress] {
-        &self.addresses
     }
 }
 

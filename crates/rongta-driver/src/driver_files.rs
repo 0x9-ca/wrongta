@@ -543,22 +543,6 @@ impl Difference {
     }
 }
 
-/// The texts of [`driver_differences`].
-pub fn existing_driver_problems(
-    registered: &DriverRegistration,
-    name: &str,
-    environment: &str,
-    version3: &str,
-    names: &DriverFileNames,
-    expected: &[(String, [u8; 32])],
-    states: &[(String, Result<Version3State, String>)],
-) -> Vec<String> {
-    driver_differences(registered, name, environment, version3, names, expected, states)
-        .into_iter()
-        .map(|difference| difference.text)
-        .collect()
-}
-
 /// Windows can update shared UniDrv files, so their Microsoft signatures
 /// establish their origin. Our files must match the installer payload exactly.
 pub fn driver_differences(
@@ -1586,7 +1570,7 @@ mod tests {
                 .collect();
             let check =
                 |r: &DriverRegistration, files: &[(String, Result<Version3State, String>)]| {
-                    existing_driver_problems(
+                    driver_differences(
                         r,
                         "Variant",
                         "Windows x64",
@@ -1658,7 +1642,7 @@ mod tests {
                     changed[index].1 = state;
                     assert!(check(&registered, &changed)
                         .iter()
-                        .any(|p| p.contains(name)));
+                        .any(|p| p.text.contains(name)));
                 }
                 changed[index].1 = Ok(Version3State::Present {
                     microsoft: true,
@@ -1672,7 +1656,7 @@ mod tests {
                 let _ = changed.remove(index);
                 assert!(!check(&registered, &changed).is_empty());
             }
-            assert!(!existing_driver_problems(
+            assert!(!driver_differences(
                 &registered,
                 "Variant",
                 "Windows x64",

@@ -486,7 +486,7 @@ impl Bundle {
 
     /// Put the profile into the settings that `app` shows and return what
     /// changed. Nothing is saved or sent: the user checks the values and
-    /// uses [`App::save_settings`].
+    /// uses [`App::save_profile`].
     pub fn load_into(&self, app: &mut App, addresses: Addresses) -> Vec<SettingChange> {
         let merged = self.merged_into(&app.settings, addresses);
         let changes = diff(&app.settings, &merged);

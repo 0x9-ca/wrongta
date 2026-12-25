@@ -11,7 +11,7 @@
 //! answer. Everything else shows what the specification describes and not
 //! what an RP332 was observed to send.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -176,7 +176,6 @@ pub struct SimWrite {
 #[derive(Default)]
 struct Shared {
     state: SimState,
-    per_printer: BTreeMap<String, SimState>,
     fail_after: Option<usize>,
     fail_next_open: bool,
     writes: VecDeque<SimWrite>,
@@ -205,27 +204,13 @@ impl Sim {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Change the state of every printer without one of its own.
+    /// Change the state of every printer.
     pub fn set_state(&self, state: SimState) {
         self.lock().state = state;
     }
 
-    /// Give one printer (by port name) its own state, or remove it again.
-    pub fn set_printer_state(&self, port_name: &str, state: Option<SimState>) {
-        let mut shared = self.lock();
-        match state {
-            Some(state) => shared.per_printer.insert(port_name.to_string(), state),
-            None => shared.per_printer.remove(port_name),
-        };
-    }
-
-    pub fn state_of(&self, port_name: &str) -> SimState {
-        let shared = self.lock();
-        shared
-            .per_printer
-            .get(port_name)
-            .copied()
-            .unwrap_or(shared.state)
+    pub fn state(&self) -> SimState {
+        self.lock().state
     }
 
     /// Accept `bytes` more bytes in total, then fail every write, as if the
@@ -338,7 +323,8 @@ impl SimBackend {
     }
 
     /// The state and the record of these printers.
-    pub fn sim(&self) -> &Sim {
+    #[cfg(test)]
+    pub(crate) fn sim(&self) -> &Sim {
         &self.sim
     }
 }
@@ -393,7 +379,7 @@ impl Connection for SimConnection {
     /// tests and demos stay quick.
     fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
         self.sim.accept(&self.port_name, data, true)?;
-        let state = self.sim.state_of(&self.port_name);
+        let state = self.sim.state();
         let answer = &mut self.rest;
         self.scanner.feed(data, |request| {
             answer.extend(state.answer(request).unwrap_or_default());
@@ -525,20 +511,6 @@ mod tests {
         assert!(app.initialize(&mut backend).is_err());
         assert!(backend.sim().writes().is_empty());
         app.initialize(&mut backend).unwrap();
-    }
-
-    #[test]
-    fn one_printer_can_have_its_own_state() {
-        let (mut app, mut backend) = app(SimState::Ok);
-        let second = app.printers[1].port_name.clone();
-        backend
-            .sim()
-            .set_printer_state(&second, Some(SimState::PaperOut));
-        assert!(app.query_status(&mut backend).unwrap().printer.online);
-        app.select(1);
-        assert!(app.query_status(&mut backend).unwrap().paper.paper_end);
-        backend.sim().set_printer_state(&second, None);
-        assert!(app.query_status(&mut backend).unwrap().printer.online);
     }
 
     #[test]

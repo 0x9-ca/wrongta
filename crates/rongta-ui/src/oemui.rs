@@ -727,7 +727,7 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
     // SAFETY: guaranteed by the caller.
     let (printer, port_list) = unsafe { printer_and_ports(param) };
     let connected = RefCell::new(None);
-    let target = policy::classify_port_with(&printer, &port_list, |usb_port| {
+    let target = policy::classify_port(&printer, &port_list, |usb_port| {
         let found = printer_on_usb_port(usb_port)?;
         let name = found.port_name.clone();
         connected.replace(Some(found));

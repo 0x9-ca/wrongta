@@ -232,27 +232,6 @@ impl CodePage {
             .or_else(|| find(cedilla_form(c)?))
     }
 
-    /// Encode text for this page. Line feeds and tabs are kept, `CR LF`
-    /// becomes `LF`. Every other control character counts as not printable,
-    /// so text from outside can never carry a printer command.
-    pub fn encode(self, text: &str) -> Encoded {
-        let mut out = Encoded {
-            page: self,
-            bytes: Vec::with_capacity(text.len()),
-            missing: Vec::new(),
-        };
-        for c in without_cr(text) {
-            match plain_byte(c).or_else(|| self.encode_char(c)) {
-                Some(b) => out.bytes.push(b),
-                None => {
-                    out.bytes.push(REPLACEMENT);
-                    note_missing(&mut out.missing, c);
-                }
-            }
-        }
-        out
-    }
-
     /// The text that `bytes` print on this page. Line feeds and tabs are
     /// kept, undefined bytes and other control codes become U+FFFD.
     pub fn decode(self, bytes: &[u8]) -> String {
@@ -274,37 +253,6 @@ impl fmt::Display for CodePage {
 
 /// Printed in place of a character the page does not have.
 const REPLACEMENT: u8 = b'?';
-
-/// Result of [`CodePage::encode`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Encoded {
-    pub page: CodePage,
-    /// The text for `page`, without the commands that select it. Characters
-    /// listed in `missing` are `?` here.
-    pub bytes: Vec<u8>,
-    /// Characters the page cannot print, each once, in order of appearance.
-    pub missing: Vec<char>,
-}
-
-impl Encoded {
-    /// The bytes to send: `FS .`, `ESC t n`, then the text.
-    pub fn to_escpos(&self) -> Vec<u8> {
-        let mut out = self.page.select().to_vec();
-        out.extend_from_slice(&self.bytes);
-        out
-    }
-
-    /// The bytes to send, or the characters that cannot be printed.
-    pub fn complete(&self) -> Result<Vec<u8>, Unprintable> {
-        if self.missing.is_empty() {
-            Ok(self.to_escpos())
-        } else {
-            Err(Unprintable {
-                chars: self.missing.clone(),
-            })
-        }
-    }
-}
 
 /// Text contains characters that no selected code page can print.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,39 +674,30 @@ mod tests {
 
     #[test]
     fn known_bytes() {
-        assert_eq!(CodePage::Pc858.encode("\u{20AC}").bytes, [0xD5]);
-        assert_eq!(CodePage::Wpc1252.encode("\u{20AC}").bytes, [0x80]);
-        assert_eq!(
-            CodePage::Pc437.encode("Käse").bytes,
-            [b'K', 0x84, b's', b'e']
-        );
-        assert_eq!(CodePage::Pc866.encode("Чек").bytes, [0x97, 0xA5, 0xAA]);
-        assert_eq!(CodePage::Wpc1253.encode("ΦΠΑ").bytes, [0xD6, 0xD0, 0xC1]);
-        assert_eq!(
-            CodePage::Pc852.encode("Łódź").bytes,
-            [0x9D, 0xA2, b'd', 0xAB]
-        );
-        assert_eq!(CodePage::Katakana.encode("ｶﾅ").bytes, [0xB6, 0xC5]);
+        for (page, text, want) in [
+            (CodePage::Pc858, "\u{20AC}", &[0xD5][..]),
+            (CodePage::Wpc1252, "\u{20AC}", &[0x80]),
+            (CodePage::Pc437, "Käse", &[b'K', 0x84, b's', b'e']),
+            (CodePage::Pc866, "Чек", &[0x97, 0xA5, 0xAA]),
+            (CodePage::Wpc1253, "ΦΠΑ", &[0xD6, 0xD0, 0xC1]),
+            (CodePage::Pc852, "Łódź", &[0x9D, 0xA2, b'd', 0xAB]),
+            (CodePage::Katakana, "ｶﾅ", &[0xB6, 0xC5]),
+        ] {
+            let bytes: Vec<u8> = text.chars().filter_map(|c| page.encode_char(c)).collect();
+            assert_eq!(bytes, want, "{text}");
+        }
         assert_eq!(CodePage::Pc866.decode(&[0x97, 0xA5, 0xAA, b'\n']), "Чек\n");
         assert_eq!(CodePage::Wpc1252.decode(&[0x81, 0x1B]), "\u{FFFD}\u{FFFD}");
     }
 
     #[test]
-    fn encoded_text_is_introduced_by_the_page() {
-        let e = CodePage::Pc858.encode("5 \u{20AC}");
-        assert_eq!(
-            e.to_escpos(),
-            [0x1C, 0x2E, 0x1B, 0x74, 19, b'5', b' ', 0xD5]
-        );
-        assert_eq!(e.complete().unwrap(), e.to_escpos());
-    }
-
-    #[test]
     fn missing_characters_are_listed_once_and_named() {
-        let e = CodePage::Pc437.encode("5 \u{20AC} + 3 \u{20AC} \u{6F22}");
-        assert_eq!(e.bytes, b"5 ? + 3 ? ?");
-        assert_eq!(e.missing, ['\u{20AC}', '\u{6F22}']);
-        let text = e.complete().unwrap_err().to_string();
+        let mut out = Vec::new();
+        let text = "5 \u{20AC} + 3 \u{20AC} \u{6F22}";
+        let chars = TextEncoder::fixed(CodePage::Pc437).push(&mut out, text);
+        assert_eq!(out, b"5 ? + 3 ? ?");
+        assert_eq!(chars, ['\u{20AC}', '\u{6F22}']);
+        let text = Unprintable { chars }.to_string();
         assert!(text.contains("\u{20AC} (U+20AC)") && text.contains("U+6F22"));
         let many = Unprintable {
             chars: ('\u{4E00}'..'\u{4E0A}').collect(),
@@ -778,9 +717,10 @@ mod tests {
         ] {
             assert!(encode_text(bad).is_err(), "{bad:?}");
             for page in CodePage::ALL {
-                let e = page.encode(bad);
-                assert!(!e.missing.is_empty() || !bad.is_ascii(), "{bad:?}");
-                assert!(e.bytes.iter().all(|b| *b >= 0x20), "{bad:?}");
+                let mut out = Vec::new();
+                let missing = TextEncoder::fixed(page).push(&mut out, bad);
+                assert!(!missing.is_empty(), "{bad:?}");
+                assert!(out.iter().all(|b| *b >= 0x20), "{bad:?}");
             }
         }
         assert_eq!(encode_text("a\r\nb\tc").unwrap(), b"a\nb\tc");
