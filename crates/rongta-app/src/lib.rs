@@ -125,7 +125,7 @@ pub trait Backend {
 /// again as the last step, because verifying the identity in between can take
 /// seconds. A job that starts after the last check can still interleave with
 /// commands. The backend verifies the selected device's identity while the
-/// handle is open (see [`open_in_order`] for what that proves).
+/// handle is open (see `open_in_order` for what that proves).
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
