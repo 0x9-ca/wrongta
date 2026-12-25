@@ -9,15 +9,20 @@
 #![allow(dead_code)]
 
 pub(crate) mod codes;
+pub(crate) mod image;
 pub(crate) mod preview;
 pub(crate) mod raw;
+pub(crate) mod receipt;
+pub(crate) mod sheets;
 pub(crate) mod text;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use eframe::egui;
+use rongta_driver::models::{dots_for, identify_model, model_for_printer};
+use rongta_escpos::guard::{inspect, Policy};
 use rongta_settings::PrinterSettings;
 use rongta_usb::UsbPrinter;
 
@@ -291,6 +296,76 @@ pub(crate) fn typed_path(text: &str) -> &str {
     text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).trim()
 }
 
+/// Take the files dropped on the window. Only the page that is shown may
+/// call this.
+pub(crate) fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
+    let files = ui
+        .ctx()
+        .input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+    files.iter().map(|file| file.path().to_path_buf()).collect()
+}
+
+/// Dots per inch of the print head. 203 for an unknown printer.
+pub(crate) fn dpi(printer: Option<&UsbPrinter>) -> u32 {
+    printer.map_or(203, |printer| model_for_printer(printer).dpi)
+}
+
+/// Printable dots across the paper, for [`PageEnv::width_dots`]: the paper
+/// width of the settings with the resolution of the printer's model. 80 mm
+/// paper has 576 dots, but only 512 in a model with 180 dpi.
+pub(crate) fn printable_dots(printer: Option<&UsbPrinter>, settings: &PrinterSettings) -> u16 {
+    let dots = dots_for(settings.get_u32("paper_width"), dpi(printer));
+    u16::try_from(dots).unwrap_or(u16::MAX)
+}
+
+/// Tell the user when the settings name another paper than the printer's
+/// model takes. Pictures and lines would be too wide or too narrow then.
+pub(crate) fn paper_remark(env: &PageEnv<'_>) -> Option<String> {
+    let model = identify_model(env.printer?)?;
+    let set = env.settings.get_u32("paper_width");
+    (model.paper_width_mm != set).then(|| {
+        format!(
+            "This printer is a model for {} mm paper, but its settings say {set} mm. Check the \
+             paper width on the Settings tab before you print.",
+            model.paper_width_mm
+        )
+    })
+}
+
+/// Whether this program must leave the user's files alone. The designs and
+/// the logo copies are in a folder that every program of the user can change.
+/// While this program has administrator rights and the others do not, one of
+/// them could redirect the folder and have other files read or changed.
+#[cfg(windows)]
+pub(crate) fn user_files_blocked() -> bool {
+    rongta_app::elevate::shares_profile_with_unelevated().unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn user_files_blocked() -> bool {
+    false
+}
+
+/// Check data that a page built itself. It has no reason to hold a command
+/// that needs a question, so anything of that kind is an error. The text in
+/// `Ok` is a remark for the user.
+pub(crate) fn check_print(data: &[u8]) -> Result<Option<String>, String> {
+    let report = inspect(data);
+    match report.policy() {
+        Policy::Send => Ok(None),
+        Policy::Warn => Ok(Some(format!(
+            "Some bytes of the pictures or codes equal printer commands ({} found). If the \
+             printer does something odd while it prints this, change the size or the brightness \
+             of the picture a little.",
+            report.findings().len() + report.omitted()
+        ))),
+        policy @ (Policy::Confirm | Policy::Refuse) => {
+            let finding = report.with_policy(policy).next();
+            Err(finding.map_or_else(String::new, |f| format!("This cannot be printed: {f}")))
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     //! Helpers for the tests of the pages.
@@ -538,6 +613,63 @@ pub(crate) mod testing {
         }
     }
 
+    /// Demo printer of a model, with the serial number `S1`.
+    pub(crate) fn printer(model: &str) -> UsbPrinter {
+        let path = format!(r"\\?\usb#vid_0fe6&pid_811e#S1#{model}");
+        let id = rongta_usb::Ieee1284Id::parse(&format!("MFG:Rongta;MDL:{model};"));
+        let mut printer = UsbPrinter::new(path, "S1".into(), 0x0FE6, 0x811E, Some(&id));
+        printer.usb_port = Some("USB001".into());
+        printer
+    }
+
+    /// A folder for the files of one test, deleted at its end.
+    pub(crate) struct TestDir(PathBuf);
+
+    impl TestDir {
+        /// `tag` must be unique among the tests of the program.
+        pub(crate) fn new(tag: &str) -> Self {
+            let name = format!("wrongta-pages-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            TestDir(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A file dropped on the window.
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("the pages use the path")
+        }
+    }
+
+    /// The input of a frame in which `files` are dropped on the window.
+    pub(crate) fn dropped(files: &[&Path]) -> egui::RawInput {
+        egui::RawInput {
+            dropped_files: files
+                .iter()
+                .map(|file| std::sync::Arc::new(Dropped(file.to_path_buf())) as _)
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     /// Draw `page` once in a window of `size` and return what it asked for.
     pub(crate) fn draw(
         ctx: &egui::Context,
@@ -738,6 +870,44 @@ mod tests {
         assert!(second.rect.min.y - first.rect.max.y < 20.0, "{first:?} {second:?}");
         user.choose("Second", "two", &mut page);
         assert_eq!(b, 1);
+    }
+
+    #[test]
+    fn the_print_width_follows_the_paper_and_the_model() {
+        let mut settings = PrinterSettings::default();
+        let rp332 = testing::printer("80Series2");
+        assert_eq!(printable_dots(None, &settings), 576);
+        assert_eq!(printable_dots(Some(&rp332), &settings), 576);
+        assert_eq!(printable_dots(Some(&testing::printer("RP807")), &settings), 512);
+        for (mm, dots) in [(58, 384), (76, 512), (80, 576)] {
+            settings.set("paper_width", rongta_settings::SettingValue::Number(mm)).unwrap();
+            assert_eq!(printable_dots(Some(&rp332), &settings), dots);
+            assert_eq!(Some(dots), rongta_settings::paper_width_dots(mm));
+        }
+    }
+
+    #[test]
+    fn other_paper_than_the_model_takes_is_mentioned() {
+        let remark = |model: &str| {
+            let printer = testing::printer(model);
+            let fixture = testing::Fixture { printer, ..Default::default() };
+            paper_remark(&fixture.env())
+        };
+        assert_eq!(remark("80Series2"), None);
+        assert_eq!(remark("Something else"), None);
+        let text = remark("RP58").unwrap();
+        assert!(text.contains("58 mm paper") && text.contains("80 mm"), "{text}");
+    }
+
+    #[test]
+    fn a_page_cannot_send_what_needs_a_question() {
+        assert_eq!(check_print(b"\x1B@Hello\n"), Ok(None));
+        // A picture whose dots equal DLE DC4, one that opens a drawer.
+        let picture = b"\x1Dv0\x00\x05\x00\x01\x00\x10\x14\x01\x00\x01";
+        assert!(check_print(picture).unwrap().unwrap().contains("(1 found)"));
+        for refused in [&b"\x1Fw\x01"[..], b"\x1Dv0\x00\x05", b"\x10\x14\x01\x00\x01"] {
+            assert!(check_print(refused).unwrap_err().contains("cannot be printed"));
+        }
     }
 
     #[test]
