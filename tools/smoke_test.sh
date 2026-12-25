@@ -12,7 +12,7 @@
 # program without a console window.
 set -euo pipefail
 
-if (( $# != 3 )) || [[ "$3" != native && "$3" != wow64 ]]; then
+if (( $# != 3 )) || [[ -z "$2" || ( "$3" != native && "$3" != wow64 ) ]]; then
   echo "usage: smoke_test.sh FOLDER VERSION native|wow64" >&2
   exit 2
 fi
