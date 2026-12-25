@@ -39,6 +39,7 @@ use std::time::Instant;
 use eframe::egui;
 use egui::RichText;
 
+use rongta_app::sim::Sim;
 use rongta_app::{default_settings_dir, App};
 use rongta_driver::queues::QueueInfo;
 use rongta_settings::Section;
@@ -49,7 +50,7 @@ use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
 use printers::{port_line, printer_label, HEADING_LINE_SPACE};
 use queue_panel::QueuePanel;
 use settings_page::{Part, SaveButtonLayout, SettingsLayout};
-use style::{apply_style, error_ui, ACCENT, TEXT_BODY};
+use style::{apply_style, error_ui, TEXT_BODY};
 use tools_page::ToolState;
 
 /// The program's own name. Wrongta is this project, not Rongta's software:
@@ -272,7 +273,7 @@ impl RongtaGui {
         let mut gui = RongtaGui {
             app: App::new(default_settings_dir()),
             backend: if demo {
-                BackendKind::Demo
+                BackendKind::Demo(Sim::new(demo::FIRST_STATE))
             } else {
                 BackendKind::Usb
             },
@@ -348,9 +349,7 @@ impl RongtaGui {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(APP_TITLE);
-                if self.demo {
-                    ui.label(RichText::new("DEMO").color(ACCENT).strong());
-                }
+                self.demo_control(ui);
                 if !self.jobs.is_idle() {
                     ui.separator();
                     ui.spinner();

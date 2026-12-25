@@ -10,6 +10,7 @@ use rongta_driver::queues::QueueInfo;
 use rongta_settings::{defs_in, Section};
 use rongta_usb::UsbPrinter;
 
+use super::jobs::BackendKind;
 use super::queue_panel::{queue_of_printer, QueueOutcome, QueueView};
 use super::{RongtaGui, Tab};
 
@@ -20,6 +21,14 @@ pub(super) fn demo_gui(tag: &str) -> RongtaGui {
     let _ = std::fs::remove_dir_all(&dir);
     gui.app.settings_dir = dir;
     gui
+}
+
+/// The simulated printers behind `gui`.
+pub(super) fn sim(gui: &RongtaGui) -> &rongta_app::sim::Sim {
+    match &gui.backend {
+        BackendKind::Demo(sim) => sim,
+        BackendKind::Usb => panic!("not a demo"),
+    }
 }
 
 /// The ticket models a Windows queue with one feature per known queue

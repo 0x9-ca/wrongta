@@ -4,13 +4,14 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use rongta_app::sim::{demo_printers, Sim};
 use rongta_app::StoredLogoError;
 use rongta_image::stored_logos;
 use rongta_image::stored_logos::LogoList;
 use rongta_settings::Section;
 use rongta_usb::UsbPrinter;
 
-use super::demo::DemoBackend;
+use super::demo::FIRST_STATE;
 use super::jobs::{BackendKind, DeviceOp, JobKey, JobOutput};
 use super::style::ERROR;
 use super::{RongtaGui, Tab};
@@ -117,8 +118,8 @@ pub(super) fn logos_unsafe() -> bool {
 impl RongtaGui {
     pub(super) fn prepare_logo_check(&mut self) -> Result<LogoConfirmation, String> {
         if self.app.printers.is_empty() {
-            self.app.printers = DemoBackend::new().printers;
-            self.backend = BackendKind::Demo;
+            self.app.printers = demo_printers();
+            self.backend = BackendKind::Demo(Sim::new(FIRST_STATE));
         }
         if self.app.selected_printer().is_none() {
             self.app.selected = Some(0);
@@ -505,9 +506,8 @@ impl RongtaGui {
 
 #[cfg(test)]
 mod tests {
-    use super::super::demo::{DEMO_WRITES, FAIL_DEMO_OPEN, FAIL_DEMO_WRITE};
     use super::super::jobs::run_device_op;
-    use super::super::testing::{draw_once, logo_gui, sized};
+    use super::super::testing::{draw_once, logo_gui, sim, sized};
     use super::*;
     use egui::Color32;
     use rongta_settings::SettingValue;
@@ -521,7 +521,7 @@ mod tests {
             assert_eq!(gui.app.printers.len(), count);
             gui.app.selected = None;
             let expected = if count == 0 {
-                DemoBackend::new().printers
+                demo_printers()
             } else {
                 gui.app.printers.clone()
             };
@@ -820,15 +820,17 @@ mod tests {
                 ],
             ),
         ] {
-            DEMO_WRITES.with_borrow_mut(Vec::clear);
+            sim(&gui).clear_writes();
             let outcome = run_device_op(
-                BackendKind::Demo,
+                gui.backend.clone(),
                 gui.app.printers[0].clone(),
                 gui.app.timeout,
                 op,
             );
             outcome.result.unwrap();
-            DEMO_WRITES.with_borrow(|writes| assert_eq!(writes, &[expected]));
+            // The status queries around the command are not part of it.
+            let port = &gui.app.printers[0].port_name;
+            assert_eq!(sim(&gui).written(port), expected);
         }
         std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }
@@ -962,7 +964,7 @@ mod tests {
                 draft.uncertain = uncertain;
                 draft.dirty = dirty;
                 arm_logo(&mut gui, action);
-                FAIL_DEMO_OPEN.set(true);
+                sim(&gui).fail_next_open();
                 gui.confirm_logos();
                 gui.poll_jobs();
                 let draft = &gui.logo_drafts[&port];
@@ -999,9 +1001,11 @@ mod tests {
             draft.dirty = false;
             draft.uncertain = false;
             arm_logo(&mut gui, action);
-            FAIL_DEMO_WRITE.set(true);
+            // The status query of three bytes still gets through.
+            sim(&gui).fail_after(Some(3));
             gui.confirm_logos();
             gui.poll_jobs();
+            sim(&gui).fail_after(None);
             let draft = &gui.logo_drafts[&port];
             assert!(draft.uncertain);
             let error = gui.app.last_error.as_ref().unwrap();

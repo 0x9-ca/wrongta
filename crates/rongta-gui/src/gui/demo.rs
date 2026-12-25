@@ -1,105 +1,98 @@
-//! Simulated printers for `--demo`.
+//! The state of the simulated printers of `--demo`, chosen in the title row.
 
-use std::time::Duration;
+use eframe::egui;
+use egui::RichText;
 
-use rongta_app::{Backend, Connection};
-use rongta_usb::{Ieee1284Id, UsbPrinter};
+use rongta_app::sim::{Sim, SimState};
 
-pub(super) struct DemoBackend {
-    pub(super) printers: Vec<UsbPrinter>,
+use super::jobs::BackendKind;
+use super::style::ACCENT;
+use super::RongtaGui;
+
+/// What the printers report when the demo starts: a state that shows a
+/// warning on the Status tab while everything still prints.
+pub(super) const FIRST_STATE: SimState = SimState::NearEnd;
+
+fn state_label(state: SimState) -> &'static str {
+    match state {
+        SimState::Ok => "Ready",
+        SimState::NearEnd => "Paper low",
+        SimState::PaperOut => "Out of paper",
+        SimState::CoverOpen => "Cover open",
+        SimState::Offline => "Offline",
+        SimState::CutterError => "Cutter error",
+        SimState::Silent => "Does not answer",
+        SimState::Garbage => "Answers with other data",
+    }
 }
 
-impl DemoBackend {
-    pub(super) fn new() -> Self {
-        let make = |serial: &str, port: u8, model: &str, vid: u16, pid: u16| {
-            let path = format!(
-                r"\\?\usb#vid_{vid:04x}&pid_{pid:04x}#5&2a5d1e1&0&{port}#{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}"
-            );
-            let instance = format!(r"USB\VID_{vid:04X}&PID_{pid:04X}\5&2a5d1e1&0&{port}");
-            let id1284 =
-                Ieee1284Id::parse(&format!("MFG:Rongta;MDL:{model};CMD:ESC/POS;SN:{serial};"));
-            UsbPrinter::new(path, instance, vid, pid, Some(&id1284))
+impl RongtaGui {
+    /// The DEMO mark and the choice of what the simulated printers report.
+    pub(super) fn demo_control(&mut self, ui: &mut egui::Ui) {
+        let BackendKind::Demo(sim) = &self.backend else {
+            return;
         };
-        let mut printers = vec![
-            make("DEMO0001", 1, "RP80", 0x0dd4, 0x0285),
-            // Two clones with the same serial number.
-            make("CLONE", 2, "RP80", 0x0dd4, 0x0285),
-            make("CLONE", 3, "RP58", 0x0fe6, 0x811e),
-        ];
-        // What rongta_usb::enumerate() does for shared serials.
-        for printer in printers.iter_mut().skip(1) {
-            printer.serial_conflict = true;
-            printer.id = printer.instance_id();
-            printer.port_name = printer.id.port_name();
-        }
-        DemoBackend { printers }
+        let label = ui.label(RichText::new("DEMO").color(ACCENT).strong());
+        state_choice(ui, sim, label.id);
     }
 }
 
-impl Backend for DemoBackend {
-    fn printers(&mut self) -> Result<Vec<UsbPrinter>, String> {
-        Ok(self.printers.clone())
-    }
-    fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
-        #[cfg(test)]
-        if FAIL_DEMO_OPEN.replace(false) {
-            return Err("The simulated printer could not be opened.".into());
-        }
-        Ok(Box::new(DemoConnection {
-            path: printer.path.clone(),
-        }))
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static FAIL_DEMO_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static FAIL_DEMO_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static DEMO_WRITES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct DemoConnection {
-    path: String,
-}
-
-impl Connection for DemoConnection {
-    fn write_all(&mut self, _data: &[u8]) -> Result<(), String> {
-        #[cfg(test)]
-        if FAIL_DEMO_WRITE.replace(false) {
-            return Err("The simulated write failed.".into());
-        }
-        #[cfg(test)]
-        DEMO_WRITES.with_borrow_mut(|writes| writes.push(_data.to_vec()));
-        Ok(())
-    }
-    fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
-        // Valid DLE EOT answers (fixed bits 0x12): online, no errors,
-        // paper near end.
-        let request = data.last().copied().unwrap_or(0);
-        Ok(vec![match request {
-            4 => 0x1E,
-            _ => 0x12,
-        }])
-    }
-    fn device_path(&self) -> &str {
-        &self.path
+fn state_choice(ui: &mut egui::Ui, sim: &Sim, label: egui::Id) {
+    // No printer has this name, so this is the state of all of them.
+    let now = sim.state_of("");
+    let mut chosen = now;
+    egui::ComboBox::from_id_salt("demo_state")
+        .selected_text(state_label(now))
+        .show_ui(ui, |ui| {
+            for state in SimState::ALL {
+                ui.selectable_value(&mut chosen, state, state_label(state));
+            }
+        })
+        .response
+        .labelled_by(label)
+        .on_hover_text(
+            "What the simulated printers report. Press \"Query status\" to read it. Nothing is \
+             sent to a real printer.",
+        );
+    if chosen != now {
+        sim.set_state(chosen);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::jobs::DeviceOp;
+    use super::super::testing::demo_gui;
     use super::*;
-    use rongta_escpos::is_status_byte;
 
     #[test]
-    fn demo_status_answers_are_valid() {
-        let mut conn = DemoConnection {
-            path: String::new(),
+    fn the_demo_reports_the_chosen_state() {
+        let mut gui = demo_gui("demo_state");
+        gui.select_printer(0);
+        let BackendKind::Demo(sim) = gui.backend.clone() else {
+            panic!("the demo uses the simulator");
         };
-        for request in 1..=4u8 {
-            let answer = conn.query(&[0x10, 0x04, request], Duration::ZERO).unwrap();
-            assert_eq!(answer.len(), 1);
-            assert!(is_status_byte(answer[0]), "request {request}");
-        }
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.poll_jobs();
+        let report = gui.app.status.unwrap();
+        assert!(report.printer.online && report.paper.near_end);
+
+        sim.set_state(SimState::CoverOpen);
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.poll_jobs();
+        assert!(!gui.app.status.unwrap().printer.online);
+
+        sim.set_state(SimState::Silent);
+        gui.start_device_op("Query status", DeviceOp::QueryStatus);
+        gui.poll_jobs();
+        assert!(gui.app.last_error.is_some());
+    }
+
+    #[test]
+    fn every_state_has_a_name_of_its_own() {
+        let mut names: Vec<_> = SimState::ALL.into_iter().map(state_label).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), SimState::ALL.len());
     }
 }

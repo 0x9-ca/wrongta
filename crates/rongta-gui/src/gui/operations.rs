@@ -42,7 +42,7 @@ impl RongtaGui {
 
     pub(super) fn refresh(&mut self) {
         self.pending_logo = None;
-        let kind = self.backend;
+        let kind = self.backend.clone();
         if let Err(e) = self.jobs.start(JobKey::Enumerate, "Refresh", move || {
             let printers = kind.make().printers();
             JobOutput::Enumerated(printers, kind.queues())
@@ -71,7 +71,7 @@ impl RongtaGui {
                 return;
             }
         };
-        let (kind, timeout) = (self.backend, self.app.timeout);
+        let (kind, timeout) = (self.backend.clone(), self.app.timeout);
         let dir = self.app.settings_dir.clone();
         let result = self.jobs.start(JobKey::device(&printer), label, move || {
             let mut outcome = run_device_op(kind, printer, timeout, op);
@@ -243,7 +243,6 @@ impl RongtaGui {
 
 #[cfg(test)]
 mod tests {
-    use super::super::jobs::BackendKind;
     use super::super::testing::demo_gui;
     use super::*;
     use rongta_app::LogKind;
@@ -299,7 +298,7 @@ mod tests {
         let other = gui.printer_name(&gui.app.printers[1]);
         let mut check = |op, index: usize, expected: &str| {
             let printer = gui.app.printers[index].clone();
-            let outcome = run_device_op(BackendKind::Demo, printer, gui.app.timeout, op);
+            let outcome = run_device_op(gui.backend.clone(), printer, gui.app.timeout, op);
             assert_eq!(outcome.result, Ok(()));
             gui.finish_device_op("Apply", outcome);
             assert_eq!(gui.toast.take().unwrap().message, expected);

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use rongta_app::sim::{demo_printers, Sim, SimBackend};
 use rongta_app::{App, Backend, Connection, LogEntry, StoredLogoError, TestPage, UsbBackend};
 use rongta_driver::queues::QueueInfo;
 use rongta_escpos::{CutMode, StatusReport};
@@ -17,32 +18,32 @@ use rongta_image::stored_logos::LogoList;
 use rongta_settings::PrinterSettings;
 use rongta_usb::{normalize_device_key, UsbPrinter};
 
-use super::demo::DemoBackend;
 use super::logos::{LogoAttempt, LogoChange, LogoDraft};
 use super::queue_panel::{list_rongta_queue_infos, QueueOutcome};
 
 /// Which backend new jobs use. Each job creates its own backend on its
 /// worker thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) enum BackendKind {
     Usb,
-    Demo,
+    /// Simulated printers. Every job gets the same state and record.
+    Demo(Sim),
 }
 
 impl BackendKind {
-    pub(super) fn make(self) -> Box<dyn Backend> {
+    pub(super) fn make(&self) -> Box<dyn Backend> {
         match self {
             BackendKind::Usb => Box::new(UsbBackend),
-            BackendKind::Demo => Box::new(DemoBackend::new()),
+            BackendKind::Demo(sim) => Box::new(SimBackend::with(demo_printers(), sim.clone())),
         }
     }
 
     /// The Rongta print queues as Windows has them now (current names and
     /// ports). The demo has none.
-    pub(super) fn queues(self) -> Result<Vec<QueueInfo>, String> {
+    pub(super) fn queues(&self) -> Result<Vec<QueueInfo>, String> {
         match self {
             BackendKind::Usb => list_rongta_queue_infos(),
-            BackendKind::Demo => Ok(Vec::new()),
+            BackendKind::Demo(_) => Ok(Vec::new()),
         }
     }
 }
@@ -425,7 +426,7 @@ mod tests {
         gui.select_printer(0);
         let print = |slot| {
             run_device_op(
-                BackendKind::Demo,
+                gui.backend.clone(),
                 gui.app.printers[0].clone(),
                 gui.app.timeout,
                 DeviceOp::PrintStoredLogo(slot),
