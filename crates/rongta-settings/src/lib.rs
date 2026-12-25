@@ -1807,8 +1807,16 @@ impl PrinterSettings {
         ini::decode_with_notes(text)
     }
 
+    /// Load a saved profile, skipping values that cannot be used, with the
+    /// problems apart from the notes about keys skipped on purpose (see
+    /// [`ini::load`]).
+    pub fn load_ini(text: &str) -> ini::Loaded {
+        ini::load(text)
+    }
+
     /// Parse an INI file, skipping values that cannot be used; returns one
-    /// message per skipped line (see [`ini::decode_lenient`]).
+    /// message per skipped line (see [`ini::decode_lenient`]). Notes and
+    /// problems share the list; [`PrinterSettings::load_ini`] separates them.
     pub fn from_ini_lenient(text: &str) -> (Self, Vec<String>) {
         ini::decode_lenient(text)
     }
