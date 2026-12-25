@@ -75,9 +75,8 @@ pub struct Facts {
     pub usb_port: Option<String>,
     /// Another connected printer has the same serial number.
     pub serial_conflict: bool,
-    /// Connected USB printers that Wrongta knows but may not use yet.
-    /// [`gather`] leaves this empty, because `rongta_usb` does not report
-    /// them. A caller that knows them can fill it in.
+    /// The USB IDs of connected printers that Wrongta knows but may not use
+    /// yet ([`rongta_usb::not_allowed_printers`]).
     pub blocked_usb_ids: Vec<(u16, u16)>,
     pub spooler: Spooler,
     /// The queues on the printer's port.
@@ -836,19 +835,23 @@ pub fn read_status(app: &mut App, backend: &mut dyn Backend) -> StatusFact {
 /// [`read_status`], or is [`StatusFact::NotAsked`].
 pub fn gather(printer: &UsbPrinter, status: StatusFact) -> Facts {
     let network = crate::net::is_network_printer(printer);
-    let port = printer.usb_port.as_deref();
     let queues = if network {
         Ok(Vec::new())
     } else {
-        queue_facts(|queue| port.is_some_and(|port| queue.uses_port(port)))
+        queue_facts(|queue| prints_to(queue, printer))
+    };
+    // The port of a queue that stands for its printer.
+    let queue_port = match (&queues, crate::raw_queue::is_queue_printer(printer)) {
+        (Ok(queues), true) => queues.iter().flat_map(|q| &q.queue.ports).next().cloned(),
+        _ => None,
     };
     Facts {
         printer: printer.port_name.clone(),
         presence: Presence::Found,
         network,
-        usb_port: printer.usb_port.clone(),
+        usb_port: printer.usb_port.clone().or(queue_port),
         serial_conflict: printer.serial_conflict,
-        blocked_usb_ids: Vec::new(),
+        blocked_usb_ids: blocked_usb_ids(),
         spooler: spooler_state(),
         queues,
         default_printer: jobs::default_printer(),
@@ -868,7 +871,7 @@ pub fn gather_missing(name: &str) -> Facts {
         network: false,
         usb_port: None,
         serial_conflict: false,
-        blocked_usb_ids: Vec::new(),
+        blocked_usb_ids: blocked_usb_ids(),
         spooler: spooler_state(),
         queues: queue_facts(|queue| queue.driver.to_ascii_lowercase().contains("rongta")),
         default_printer: jobs::default_printer(),
@@ -876,6 +879,31 @@ pub fn gather_missing(name: &str) -> Facts {
         elevated: elevated(),
         now: jobs::now(),
     }
+}
+
+/// Whether documents in `queue` come out of `printer`.
+fn prints_to(queue: &Queue, printer: &UsbPrinter) -> bool {
+    match crate::raw_queue::queue_name(printer) {
+        Some(name) => queue.name.eq_ignore_ascii_case(name),
+        None => printer
+            .usb_port
+            .as_deref()
+            .is_some_and(|port| queue.uses_port(port)),
+    }
+}
+
+/// Empty as well when Windows does not say, since this is only a hint.
+fn blocked_usb_ids() -> Vec<(u16, u16)> {
+    let printers = rongta_usb::not_allowed_printers().unwrap_or_default();
+    distinct(printers.iter().map(|p| (p.vid, p.pid)))
+}
+
+/// Several printers of one model need only one hint.
+fn distinct(ids: impl Iterator<Item = (u16, u16)>) -> Vec<(u16, u16)> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 pub(crate) fn queue_facts(wanted: impl Fn(&Queue) -> bool) -> Result<Vec<QueueFacts>, String> {
@@ -1329,6 +1357,36 @@ mod tests {
         ] {
             assert_eq!(span(Duration::from_secs(seconds)), text);
         }
+    }
+
+    #[test]
+    fn queues_are_matched_by_port_or_by_name() {
+        let queue = Queue {
+            name: "Receipts".into(),
+            ports: vec!["USB001".into()],
+            ..Queue::default()
+        };
+        let mut usb = crate::sim::demo_printers().remove(0);
+        usb.usb_port = Some("usb001".into());
+        assert!(prints_to(&queue, &usb));
+        usb.usb_port = Some("USB002".into());
+        assert!(!prints_to(&queue, &usb));
+        usb.usb_port = None;
+        assert!(!prints_to(&queue, &usb));
+        for (name, same) in [("receipts", true), ("Receipts 2", false)] {
+            let mut backend = crate::raw_queue::QueueBackend::new(name.into());
+            let printer = backend.printers().unwrap().remove(0);
+            assert_eq!(prints_to(&queue, &printer), same);
+        }
+    }
+
+    #[test]
+    fn a_blocked_usb_id_is_named_once() {
+        let ids = [(0x0FE6, 0x8800), (0x0DD4, 0x0285), (0x0FE6, 0x8800)];
+        assert_eq!(
+            distinct(ids.into_iter()),
+            [(0x0DD4, 0x0285), (0x0FE6, 0x8800)]
+        );
     }
 
     #[test]
