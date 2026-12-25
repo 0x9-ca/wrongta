@@ -10,7 +10,9 @@
 //! Windows can start a document between the idle check and the query, and
 //! the status request would then end up inside that document. The more
 //! often a probe asks, the more likely that becomes. Without the query the
-//! verdict covers the USB connection, the queue and stuck documents.
+//! verdict covers the USB connection, the queue and stuck documents. For a
+//! network printer the query is the only check, so without it the verdict is
+//! [`Health::Unknown`].
 //!
 //! A document counts as stuck by its age. That is the only sign of missing
 //! paper that Windows gave with an RP332: it showed the document as
@@ -23,6 +25,7 @@ use std::fmt::{self, Write};
 use rongta_escpos::StatusReport;
 
 use crate::diagnose::{self, Facts, Limits, Presence, Severity, Spooler, StatusFact};
+use crate::jobs::JobState;
 
 /// State of a printer, as monitoring systems know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,8 +90,10 @@ pub struct Reason {
 pub struct QueueNumbers {
     pub name: String,
     pub documents: u32,
-    pub stuck: u32,
-    /// Age of the oldest document in the queue.
+    /// `None` when the documents could not be read.
+    pub stuck: Option<u32>,
+    /// Age of the oldest document that is not finished. `None` when there is
+    /// none or the documents could not be read.
     pub oldest_seconds: Option<u64>,
     pub paused: bool,
     pub offline: bool,
@@ -101,7 +106,8 @@ pub struct Verdict {
     pub health: Health,
     /// The most serious reason first. Empty when the printer is OK.
     pub reasons: Vec<Reason>,
-    /// `None` when it could not be read.
+    /// `None` when it could not be read. A network printer counts as
+    /// connected when it accepted a connection for the status query.
     pub connected: Option<bool>,
     /// `None` when it could not be read or does not matter.
     pub spooler_running: Option<bool>,
@@ -122,7 +128,9 @@ pub fn evaluate(facts: &Facts, limits: &Limits) -> Verdict {
                     | "documents-unreadable"
                     | "spooler-unknown",
                     _,
-                ) => Health::Unknown,
+                )
+                // Only for a network printer, about which nothing is known then.
+                | ("status-not-read", Severity::Warning) => Health::Unknown,
                 (_, Severity::Problem) => Health::Critical,
                 (_, Severity::Warning) => Health::Warning,
                 (_, Severity::Info) => return None,
@@ -140,23 +148,31 @@ pub fn evaluate(facts: &Facts, limits: &Limits) -> Verdict {
     // The list is sorted by severity already. Only the unreadable checks
     // have to move behind the real findings.
     reasons.sort_by_key(|reason| reason.health == Health::Unknown);
+    let unreachable = reasons.iter().any(|reason| reason.code == "not-reachable");
     let queues = facts
         .queues
         .iter()
         .flatten()
         .map(|entry| {
-            let jobs = entry.jobs.as_deref().unwrap_or_default();
-            let stuck = diagnose::stuck_documents(&entry.queue, jobs, facts.now, limits).len();
+            let paused = entry.queue.is_paused();
+            let stuck = entry.jobs.as_ref().ok().map(|jobs| {
+                let stuck = diagnose::stuck_documents(&entry.queue, jobs, facts.now, limits);
+                u32::try_from(stuck.len()).unwrap_or(u32::MAX)
+            });
             QueueNumbers {
                 name: entry.queue.name.clone(),
                 documents: entry.queue.jobs,
-                stuck: u32::try_from(stuck).unwrap_or(u32::MAX),
-                oldest_seconds: jobs
+                stuck,
+                // Windows can keep printed documents for years.
+                oldest_seconds: entry
+                    .jobs
                     .iter()
+                    .flatten()
+                    .filter(|job| job.state(paused) != JobState::Finished)
                     .filter_map(|job| job.age(facts.now))
                     .max()
                     .map(|age| age.as_secs()),
-                paused: entry.queue.is_paused(),
+                paused,
                 offline: entry.queue.is_offline(),
             }
         })
@@ -166,6 +182,10 @@ pub fn evaluate(facts: &Facts, limits: &Limits) -> Verdict {
         health,
         reasons,
         connected: match facts.presence {
+            Presence::Found if facts.network => match facts.status {
+                StatusFact::Answered(_) | StatusFact::NoAnswer(_) => Some(true),
+                _ => unreachable.then_some(false),
+            },
             Presence::Found => Some(true),
             Presence::Missing => Some(false),
             Presence::Unknown(_) => None,
@@ -245,12 +265,18 @@ pub fn nagios(verdicts: &[Verdict], limits: &Limits) -> String {
             .replace('=', "-")
             .replace('\'', "''");
         let limit = limits.stuck_after.as_secs();
+        // "U" is Nagios' word for a value that could not be read.
+        let (stuck, oldest) = match queue.stuck {
+            Some(stuck) => (
+                stuck.to_string(),
+                format!("{}s", queue.oldest_seconds.unwrap_or(0)),
+            ),
+            None => ("U".into(), "U".into()),
+        };
         let _ = write!(
             data,
-            " 'documents {name}'={};;;0 'stuck {name}'={};;0;0 'oldest {name}'={}s;{limit};;0",
+            " 'documents {name}'={};;;0 'stuck {name}'={stuck};;0;0 'oldest {name}'={oldest};{limit};;0",
             queue.documents,
-            queue.stuck,
-            queue.oldest_seconds.unwrap_or(0)
         );
     }
     if !data.is_empty() {
@@ -381,12 +407,12 @@ pub fn prometheus(verdicts: &[Verdict], now: i64) -> String {
         &mut out,
         "wrongta_queue_stuck_documents",
         "Documents that should have been printed long ago.",
-        queues(|q| Some(q.stuck.into())),
+        queues(|q| q.stuck.map(u64::from)),
     );
     family(
         &mut out,
         "wrongta_queue_oldest_document_age_seconds",
-        "Age of the oldest document in the queue.",
+        "Age of the oldest document that is not finished.",
         queues(|q| q.oldest_seconds),
     );
     family(
@@ -424,7 +450,7 @@ pub fn prometheus(verdicts: &[Verdict], now: i64) -> String {
 mod tests {
     use super::*;
     use crate::diagnose::{healthy, online, with_documents, QueueFacts};
-    use crate::jobs::{Queue, PAPEROUT, PRINTING, RETAINED};
+    use crate::jobs::{Queue, PAPEROUT, PRINTED, PRINTING, RETAINED};
     use std::time::Duration;
 
     fn verdict(facts: &Facts) -> Verdict {
@@ -520,13 +546,13 @@ mod tests {
         let queue = &stuck.queues[0];
         assert_eq!(
             (queue.documents, queue.stuck, queue.oldest_seconds),
-            (2, 1, Some(150))
+            (2, Some(1), Some(150))
         );
         let patient = Limits {
             stuck_after: Duration::from_secs(600),
         };
         let busy = evaluate(&facts, &patient);
-        assert_eq!((busy.health, busy.queues[0].stuck), (Health::Ok, 0));
+        assert_eq!((busy.health, busy.queues[0].stuck), (Health::Ok, Some(0)));
     }
 
     #[test]
@@ -541,6 +567,32 @@ mod tests {
         let mixed = verdict(&facts);
         assert_eq!(mixed.health, Health::Warning);
         assert_eq!(codes(&mixed), ["paper-near-end", "documents-unreadable"]);
+    }
+
+    #[test]
+    fn documents_that_could_not_be_read_have_no_numbers() {
+        let mut facts = healthy();
+        with_documents(&mut facts, &[(PRINTING, 900)]);
+        facts.queues.as_mut().unwrap()[0].jobs = Err("access denied".into());
+        let unread = [verdict(&facts)];
+        assert_eq!(unread[0].health, Health::Unknown);
+        let text = prometheus(&unread, 0);
+        assert!(text.contains("wrongta_queue_documents{"));
+        assert!(!text.contains("wrongta_queue_stuck_documents"), "{text}");
+        assert!(!text.contains("wrongta_queue_oldest"), "{text}");
+        let text = nagios(&unread, &Limits::default());
+        assert!(
+            text.ends_with("'documents Till'=1;;;0 'stuck Till'=U;;0;0 'oldest Till'=U;120;;0\n")
+        );
+    }
+
+    #[test]
+    fn printed_documents_that_windows_keeps_do_not_age() {
+        let mut facts = healthy();
+        with_documents(&mut facts, &[(PRINTED | RETAINED, 90_000), (PRINTING, 30)]);
+        let kept = verdict(&facts);
+        assert_eq!(kept.health, Health::Ok);
+        assert_eq!(kept.queues[0].oldest_seconds, Some(30));
     }
 
     #[test]
@@ -656,9 +708,21 @@ mod tests {
         facts.queues = Ok(Vec::new());
         facts.spooler = Spooler::Unknown;
         assert_eq!(verdict(&facts).health, Health::Ok);
+        assert_eq!(verdict(&facts).connected, Some(true));
         facts.status = StatusFact::Refused("no route".into());
         let gone = verdict(&facts);
         assert_eq!(gone.health, Health::Critical);
+        assert_eq!(gone.connected, Some(false));
         assert_eq!(gone.spooler_running, None);
+        facts.status = StatusFact::NoAnswer("timed out".into());
+        assert_eq!(verdict(&facts).connected, Some(true));
+        // Nothing was checked, so nothing is known to be good.
+        facts.status = StatusFact::NotAsked;
+        let unasked = verdict(&facts);
+        assert_eq!((unasked.health, unasked.connected), (Health::Unknown, None));
+        let busy = format!("tcp:192.0.2.1:9100 {}.", crate::net::BUSY);
+        facts.status = StatusFact::Refused(busy);
+        let busy = verdict(&facts);
+        assert_eq!((busy.health, busy.connected), (Health::Warning, None));
     }
 }

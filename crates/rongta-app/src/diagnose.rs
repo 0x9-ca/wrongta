@@ -281,6 +281,17 @@ impl Rules<'_> {
 
     fn status(&mut self) {
         let report = match &self.facts.status {
+            StatusFact::NotAsked if self.facts.network => {
+                self.add(
+                    Severity::Warning,
+                    "status-not-read",
+                    "The printer itself was not asked",
+                    "Nothing else shows whether a network printer can be reached.",
+                    "Read the printer status.",
+                    Some(Fix::QueryStatus),
+                );
+                return;
+            }
             StatusFact::NotAsked => {
                 if self.facts.presence == Presence::Found {
                     self.add(
@@ -294,8 +305,9 @@ impl Rules<'_> {
                 }
                 return;
             }
-            // Nothing but the connection can fail here for a network printer.
-            StatusFact::Refused(reason) if self.facts.network => {
+            StatusFact::Refused(reason)
+                if self.facts.network && !reason.contains(crate::net::BUSY) =>
+            {
                 self.add(
                     Severity::Problem,
                     "not-reachable",
@@ -553,6 +565,17 @@ impl Rules<'_> {
                 None,
             );
         }
+        let problems = entry.queue.problems();
+        if !problems.is_empty() {
+            self.add(
+                severity,
+                "queue-fault",
+                format!("Windows reports a problem with {name}"),
+                format!("Windows reports: {}.", problems.join(", ")),
+                CHECK_PRINTER,
+                None,
+            );
+        }
         let jobs = match &entry.jobs {
             Ok(jobs) => jobs,
             Err(reason) => {
@@ -591,7 +614,11 @@ impl Rules<'_> {
             let sent = age.map_or_else(String::new, |age| {
                 format!(" It was sent to the queue {} ago.", span(age))
             });
-            let behind = match jobs.len() - index - 1 {
+            let paused = queue.is_paused();
+            let waiting = jobs[index + 1..]
+                .iter()
+                .filter(|job| !matches!(job.state(paused), JobState::Finished | JobState::Kept));
+            let behind = match waiting.count() {
                 0 => String::new(),
                 1 => " One more document is behind it.".to_string(),
                 n => format!(" {n} more documents are behind it."),
@@ -612,6 +639,14 @@ impl Rules<'_> {
                         cancel,
                     );
                 }
+                "document-stuck" if job.status & jobs::DELETING != 0 => self.add(
+                    Severity::Problem,
+                    code,
+                    format!("Document {id} in {name} could not be removed yet"),
+                    format!("Windows still shows it as being cancelled.{sent}{behind}"),
+                    "Switch the printer off and on. If the document stays, restart Windows.",
+                    None,
+                ),
                 "document-stuck" => self.add(
                     Severity::Problem,
                     code,
@@ -724,7 +759,10 @@ fn judge<'a>(queue: &Queue, jobs: &'a [Job], now: i64, limits: &Limits) -> Vec<J
                 code,
             });
         }
-        blocked |= !matches!(state, JobState::Finished | JobState::Paused);
+        blocked |= !matches!(
+            state,
+            JobState::Finished | JobState::Paused | JobState::Kept
+        );
     }
     found
 }
@@ -793,8 +831,9 @@ pub fn read_status(app: &mut App, backend: &mut dyn Backend) -> StatusFact {
     }
 }
 
-/// The facts about a connected printer. `status` comes from [`read_status`],
-/// or is [`StatusFact::NotAsked`].
+/// The facts about a connected printer. Refresh the list of printers first,
+/// because `printer` is taken as connected. `status` comes from
+/// [`read_status`], or is [`StatusFact::NotAsked`].
 pub fn gather(printer: &UsbPrinter, status: StatusFact) -> Facts {
     let network = crate::net::is_network_printer(printer);
     let port = printer.usb_port.as_deref();
@@ -1140,6 +1179,11 @@ mod tests {
             codes(&documents(&[(PRINTED | RETAINED, 900), (0, 180)])),
             ["document-not-starting", "documents-finished"]
         );
+        // Neither does one that is only kept.
+        assert_eq!(
+            codes(&documents(&[(RETAINED, 900), (0, 180)])),
+            ["document-not-starting", "document-kept"]
+        );
     }
 
     #[test]
@@ -1220,6 +1264,46 @@ mod tests {
         assert_eq!(codes(&facts), ["ok"]);
         facts.status = StatusFact::Refused("no route".into());
         assert_eq!(codes(&facts), ["not-reachable"]);
+        // Another Wrongta program is talking to it, so it can be reached.
+        let busy = format!("tcp:192.0.2.1:9100 {}.", crate::net::BUSY);
+        facts.status = StatusFact::Refused(busy);
+        assert_eq!(codes(&facts), ["status-refused"]);
+    }
+
+    #[test]
+    fn a_fault_that_windows_reports_for_the_queue_is_passed_on() {
+        let mut facts = healthy();
+        // PRINTER_STATUS_PAPER_OUT and PRINTER_STATUS_DOOR_OPEN.
+        facts.queues.as_mut().unwrap()[0].queue.status = 0x0040_0010;
+        let advice = diagnose(&facts);
+        assert_eq!(advice[0].code, "queue-fault");
+        assert_eq!(advice[0].severity, Severity::Warning);
+        let text = &advice[0].explanation;
+        assert!(text.contains("out of paper, the printer's cover is open"));
+        with_documents(&mut facts, &[(0, 5)]);
+        assert_eq!(diagnose(&facts)[0].severity, Severity::Problem);
+        // "Busy", "printing" and "power save" are not faults.
+        facts.queues.as_mut().unwrap()[0].queue.status = 0x0100_0600;
+        assert_eq!(codes(&facts), ["ok"]);
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_removed_is_not_to_be_cancelled_again() {
+        for status in [DELETING, PRINTING | DELETING] {
+            let advice = diagnose(&documents(&[(status, 180)]));
+            assert_eq!(advice[0].code, "document-stuck");
+            assert_eq!(advice[0].fix, None);
+            assert!(advice[0].action.contains("restart Windows"));
+            assert!(!advice[0].action.contains("cancel"));
+        }
+    }
+
+    #[test]
+    fn printed_documents_do_not_count_as_waiting() {
+        let kept = PRINTED | RETAINED;
+        let advice = diagnose(&documents(&[(PRINTING, 180), (kept, 170), (0, 160)]));
+        let text = &advice[0].explanation;
+        assert!(text.contains("One more document is behind it"), "{text}");
     }
 
     #[test]

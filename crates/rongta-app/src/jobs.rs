@@ -220,6 +220,26 @@ impl Queue {
             || self.status & PRINTER_STATUS_OFFLINE != 0
     }
 
+    /// The faults Windows reports for the printer itself, in plain words.
+    /// With an RP332 it reported none when the paper ran out.
+    pub fn problems(&self) -> Vec<&'static str> {
+        // PRINTER_STATUS flags from Winspool.h.
+        const FAULTS: [(u32, &str); 7] = [
+            (0x10, "the printer is out of paper"),
+            (0x40_0000, "the printer's cover is open"),
+            (0x8, "paper is jammed"),
+            (0x40, "there is a problem with the paper"),
+            (0x10_0000, "user action is needed"),
+            (0x1000, "the printer is not available"),
+            (0x2, "a printer error has occurred"),
+        ];
+        FAULTS
+            .iter()
+            .filter(|&&(flag, _)| self.status & flag != 0)
+            .map(|&(_, text)| text)
+            .collect()
+    }
+
     /// True when the queue prints to `port` (`USB001`).
     pub fn uses_port(&self, port: &str) -> bool {
         self.ports.iter().any(|p| p.eq_ignore_ascii_case(port))
