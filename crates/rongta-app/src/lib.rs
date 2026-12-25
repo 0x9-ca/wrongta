@@ -15,7 +15,7 @@ use rongta_escpos::{
     OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
 };
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
-use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
+use rongta_usb::{DeviceId, DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
 pub mod backup;
 pub mod diagnose;
@@ -73,6 +73,13 @@ pub trait Connection {
     fn check_idle(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// What the user should know about the state in which an earlier program
+    /// may have left the printer. [`App`] logs it once per connection. The
+    /// default is nothing.
+    fn notice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Device access used by [`App`]. The real implementation is [`UsbBackend`];
@@ -115,7 +122,7 @@ pub trait Backend {
 /// again as the last step, because verifying the identity in between can take
 /// seconds. A job that starts after the last check can still interleave with
 /// commands. The backend verifies the selected device's identity while the
-/// handle is open.
+/// handle is open (see [`open_in_order`] for what that proves).
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
@@ -156,7 +163,7 @@ impl std::error::Error for StoredLogoError {}
 struct UsbConnection {
     // Field order matters: the handle is closed before the lock is released.
     conn: rongta_usb::Connection,
-    _lock: DeviceLock,
+    lock: DeviceLock,
     /// The record of the device as it was when the handle was opened.
     printer: UsbPrinter,
     status_only: bool,
@@ -226,6 +233,22 @@ impl Connection for UsbConnection {
     fn check_idle(&mut self) -> Result<(), String> {
         spooler::check_idle(&self.printer, self.status_only)
     }
+
+    fn notice(&self) -> Option<String> {
+        self.lock
+            .was_abandoned()
+            .then(|| abandoned_notice(&self.printer.port_name))
+    }
+}
+
+/// For a lock whose holder died. Only a program that was already waiting for
+/// the lock learns of that ([`DeviceLock::was_abandoned`]), so no text may
+/// suggest that every crash is noticed.
+fn abandoned_notice(port: &str) -> String {
+    format!(
+        "Another Wrongta program stopped while it was using {port}. If the next printout is \
+         wrong, switch the printer off and on."
+    )
 }
 
 impl Backend for UsbBackend {
@@ -279,14 +302,14 @@ impl UsbBackend {
                     .map_err(|e| format!("cannot open {port}: {e}"))
             },
             || {
-                rongta_usb::enumerate()
+                rongta_usb::enumerate_for_check()
                     .map_err(|e| format!("cannot verify the identity of {port}: {e}"))
             },
         )?;
         conn.set_timeout(timeout);
         Ok(Box::new(UsbConnection {
             conn,
-            _lock: lock,
+            lock,
             printer,
             status_only,
         }))
@@ -303,9 +326,11 @@ fn open_in_order<C>(
 ) -> Result<(C, UsbPrinter), String> {
     check_idle(printer)?;
     let conn = open()?;
-    // Check after opening: the handle now pins the device, so a device
-    // that still answers with the expected identity at this path is the
-    // one the handle refers to.
+    // Check after opening: the handle now pins the device, so the device
+    // listed at this path is the one the handle refers to. A known device is
+    // not asked for its ID again. The list holds the ID it gave since Windows
+    // last reported its arrival, so a printer that took its place without a
+    // new arrival would go unnoticed.
     let mut now = same_device(printer, &enumerate()?)?.clone();
     // Windows can have given the printer another USB port, and with it
     // another queue, since the last refresh. Reading the number can also
@@ -655,7 +680,8 @@ impl App {
     ///
     /// A printer can get another port name while it stays connected: its
     /// serial number stops identifying it when a second printer with the
-    /// same one is connected. It stays selected and keeps unsaved edits.
+    /// same one is connected, and so does its USB instance when another model
+    /// has the same one. It stays selected and keeps unsaved edits.
     ///
     /// When the printers cannot be listed and none was selected, the default
     /// profile is loaded before the error is returned, so a caller that goes
@@ -698,11 +724,21 @@ impl App {
                     }
                 }
                 None => {
+                    let silent = self
+                        .printers
+                        .iter()
+                        .any(|p| p.id_query_failed && same_path(p, &old));
                     let name = old.port_name;
                     self.selected = None;
                     self.clear_status();
-                    self.log
-                        .push(LogEntry::info(format!("{name} is no longer connected")));
+                    self.log.push(LogEntry::info(if silent {
+                        format!(
+                            "The printer at the USB connection of {name} did not answer its ID \
+                             request, so it may be another one. Refresh again to find {name}"
+                        )
+                    } else {
+                        format!("{name} is no longer connected")
+                    }));
                     if self.dirty {
                         self.log
                             .push(LogEntry::info("Unsaved setting changes were kept"));
@@ -751,15 +787,26 @@ impl App {
         self.printers.iter().position(|p| p.port_name == port)
     }
 
-    /// The position of `old` in the current list: by port name, else the
-    /// printer at the same USB connection with the same serial number.
+    /// The position of `old` in the current list: the printer at the same USB
+    /// connection unless its serial number shows that it is another one, else
+    /// the printer with the same port name.
+    ///
+    /// The connection comes first because a port name can pass from one
+    /// printer to another while both are connected: two models can share a
+    /// USB instance, and a printer that did not answer its ID request is
+    /// named after its USB instance only until it answers.
     fn position_of_device(&self, old: &UsbPrinter) -> Option<usize> {
-        self.position_of(&old.port_name).or_else(|| {
-            let serial = old.serial_id()?;
-            self.printers
-                .iter()
-                .position(|p| same_path(p, old) && p.serial_id().as_ref() == Some(&serial))
-        })
+        let same_device = |p: &UsbPrinter| {
+            same_path(p, old)
+                && (p.port_name == old.port_name
+                    // Only its connection was known, and that is the same.
+                    || old.id_query_failed
+                    || (!p.id_query_failed && p.serial_id() == old.serial_id()))
+        };
+        self.printers
+            .iter()
+            .position(same_device)
+            .or_else(|| self.position_of(&old.port_name))
     }
 
     fn clear_status(&mut self) {
@@ -816,15 +863,22 @@ impl App {
     /// A profile saved for the selected printer under its other name, when
     /// it has none under the current one: a printer is named after its serial
     /// number, but after its USB connection while another printer with the
-    /// same serial number is connected. It can belong to that other printer,
-    /// so it is not loaded unless the user says so
+    /// same serial number is connected, and that name is longer while another
+    /// model has the same USB instance. The profile can belong to that other
+    /// printer, so it is not loaded unless the user says so
     /// ([`App::use_profile`]).
     pub fn other_identity_profile(&self) -> Option<Profile> {
         let printer = self.selected_printer()?;
         if self.load_profile(&printer.port_name).is_some() {
             return None;
         }
-        let names = [printer.serial_id(), Some(printer.instance_id())];
+        let names = [
+            printer.serial_id(),
+            Some(printer.instance_id()),
+            // instance_id() includes the USB ID while another model has the
+            // same USB instance.
+            Some(DeviceId::instance(&printer.instance)),
+        ];
         names
             .into_iter()
             .flatten()
@@ -1117,8 +1171,13 @@ impl App {
     /// the device lock until it is dropped and uses [`App::timeout`] for
     /// the lock wait, writes and reads.
     fn open(&mut self, backend: &mut dyn Backend) -> Result<Box<dyn Connection>, String> {
-        let printer = self.require_printer()?.clone();
-        backend.open_with_timeout(&printer, self.timeout)
+        let conn = backend.open_with_timeout(self.require_printer()?, self.timeout)?;
+        self.log_notice(conn.as_ref());
+        Ok(conn)
+    }
+
+    fn log_notice(&mut self, conn: &dyn Connection) {
+        self.log.extend(conn.notice().map(LogEntry::error));
     }
 
     /// Send `data` to the selected printer in one write.
@@ -1270,10 +1329,11 @@ impl App {
         wait: Duration,
         pause: Duration,
     ) -> Result<(), StoredLogoError> {
-        let printer = self.require_printer().map_err(StoredLogoError::NotSent)?;
-        let mut conn = backend
-            .open_with_timeout(printer, self.timeout)
-            .map_err(StoredLogoError::NotSent)?;
+        let printer = self
+            .require_printer()
+            .map_err(StoredLogoError::NotSent)?
+            .clone();
+        let mut conn = self.open(backend).map_err(StoredLogoError::NotSent)?;
         const NOT_READY: &str = "The printer is not ready, so nothing was sent.";
         let status = logo_readiness(conn.as_mut(), self.timeout, pause)
             .map_err(|cause| StoredLogoError::NotSent(format!("{NOT_READY} {cause}")))?;
@@ -1315,7 +1375,7 @@ impl App {
             };
             return Err(StoredLogoError::MayHaveSent(format!("{message} {cause}")));
         }
-        let result = wait_for_logo_status(backend, printer, conn, wait, pause);
+        let result = wait_for_logo_status(backend, &printer, conn, wait, pause);
         self.log
             .push(LogEntry::sent(format!("Sent {description}.")));
         result.map_err(StoredLogoError::Unconfirmed)
@@ -1456,6 +1516,7 @@ impl App {
     /// when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
         let mut conn = backend.open_for_status(self.require_printer()?, self.timeout)?;
+        self.log_notice(conn.as_ref());
         let mut report = StatusReport::default();
         let mut raw = [None; 4];
         let mut failures = Vec::new();
@@ -2364,6 +2425,7 @@ struct MockDevice {
     late_job: bool,
     /// Results of the reads that follow an answer.
     more: std::collections::VecDeque<Result<Vec<u8>, String>>,
+    notice: Option<String>,
 }
 
 /// Backend used by tests: a fixed printer list and an in-memory device.
@@ -2447,6 +2509,9 @@ impl Connection for MockConnection {
             return Err("The print queue is busy.".into());
         }
         Ok(())
+    }
+    fn notice(&self) -> Option<String> {
+        self.device.borrow().notice.clone()
     }
 }
 
@@ -3655,6 +3720,97 @@ mod tests {
             assert_eq!(app.settings.get_u32("density"), 3);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A printer named after a USB instance that another model has as well.
+    #[test]
+    fn a_name_that_passes_to_another_model_does_not_take_the_selection() {
+        const PLAIN: &str = "RongtaUSB PORT:ID-5&1&0&1";
+        let at = |vid: u16, serial: Option<&str>| {
+            let mut p = printer_at(serial, "5&1&0&1");
+            p.vid = vid;
+            p.path = p.path.replace("vid_0dd4", &format!("vid_{vid:04x}"));
+            p
+        };
+        let list = |mut printers: Vec<UsbPrinter>| {
+            rongta_usb::resolve_identities(&mut printers);
+            printers
+        };
+        // Neither has a serial number, so both get longer names.
+        let dir = temp_dir("shared-instance");
+        let mut app = App::new(&dir);
+        let mut backend = MockBackend::new(list(vec![at(0x0DD4, None)]));
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, PLAIN);
+        app.set_setting("density", SettingValue::Number(3)).unwrap();
+        app.save_settings().unwrap();
+        backend.printers = list(vec![at(0x0FE6, None), at(0x0DD4, None)]);
+        app.refresh(&mut backend).unwrap();
+        let now = app.selected_printer().unwrap();
+        assert_eq!(now.vid, 0x0DD4);
+        assert_ne!(now.port_name, PLAIN);
+        // The profile can also be the other model's, so it is only offered.
+        assert_eq!(app.settings, PrinterSettings::default());
+        assert_eq!(app.other_identity_profile().unwrap().path, app.settings_path(PLAIN));
+
+        // The selected printer did not answer at first. Once it does, only
+        // the other model still needs the plain name.
+        let mut silent = at(0x0DD4, None);
+        silent.id_query_failed = true;
+        let mut app = App::new(&dir);
+        let mut backend = MockBackend::new(list(vec![silent]));
+        app.refresh(&mut backend).unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        backend.printers = list(vec![at(0x0FE6, None), at(0x0DD4, Some("A1"))]);
+        assert_eq!(backend.printers[0].port_name, PLAIN);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+        assert_eq!(app.settings.get_u32("density"), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_or_unknown_printer_at_the_same_connection_is_not_selected() {
+        let (mut app, mut backend) = app_with_one("same-connection");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        let mut silent = printer_at(None, "A1");
+        silent.id_query_failed = true;
+        backend.printers = vec![silent];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+        assert!(app.has_unsaved_changes());
+        let said = |app: &App, text: &str| app.log.iter().any(|e| e.message.contains(text));
+        assert!(said(&app, "did not answer its ID request"));
+        assert!(!said(&app, "no longer connected"));
+        // It answers again.
+        backend.printers = vec![printer("A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        backend.printers = vec![printer_at(Some("B2"), "A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+        assert!(said(&app, "no longer connected"));
+    }
+
+    #[test]
+    fn a_connection_notice_is_logged_once_per_operation() {
+        let (mut app, mut backend) = app_with_one("notice");
+        let count = |app: &App| {
+            let notices = app.log.iter().filter(|e| e.message.contains("switch the printer off"));
+            notices.count()
+        };
+        app.initialize(&mut backend).unwrap();
+        assert_eq!(count(&app), 0);
+        backend.device.borrow_mut().notice = Some(abandoned_notice(PORT_A1));
+        app.initialize(&mut backend).unwrap();
+        assert_eq!(count(&app), 1);
+        for _ in 0..6 {
+            backend.answer(&[HEALTHY]);
+        }
+        app.query_status(&mut backend).unwrap();
+        assert_eq!(count(&app), 2);
+        clear_without_pauses(&mut app, &mut backend).unwrap();
+        assert_eq!(count(&app), 3);
     }
 
     #[test]
