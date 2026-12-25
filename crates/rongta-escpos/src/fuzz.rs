@@ -35,13 +35,13 @@ impl Rng {
 /// inside of the parsers: introducers with likely letters and small numbers
 /// between runs of random bytes and text.
 pub(crate) fn escpos(rng: &mut Rng, max: usize) -> Vec<u8> {
-    const LETTERS: &[u8] = b"@!$%&*-23456789=?BCDEFGHIJKLMPQRSTUVWZ\\^abcdefghikmpqrstuvwz{(:;/ \x04\x05\x14\x1B\x1F\x0C\x77\x73\x69";
+    const LETTERS: &[u8] = b"@!$%&*-23456789=?BCDEFGHIJKLMPQRSTUVWZ\\^abcdefghikmpqrstuvwxz{(:;/ \x04\x05\x14\x1B\x1F\x0C\x77\x73\x69";
     let len = rng.below(max + 1);
     let mut out = Vec::with_capacity(len + 16);
     while out.len() < len {
         match rng.below(10) {
             0..=4 => {
-                out.push([ESC, GS, GS, FS, DLE, 0x1F][rng.below(6)]);
+                out.push([ESC, GS, GS, FS, DLE, 0x1F, 0x12][rng.below(7)]);
                 out.push(LETTERS[rng.below(LETTERS.len())]);
                 for _ in 0..rng.below(8) {
                     let small = rng.below(4) as u8;

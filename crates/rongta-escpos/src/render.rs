@@ -583,6 +583,10 @@ impl<'a> Renderer<'a> {
                 self.note("opens the cash drawer");
             }
             Kind::Buzzer { .. } => self.note("beeps"),
+            Kind::Listening(true) => {}
+            Kind::Listening(false) => {
+                self.note("a printer ignores everything after ESC = 0 until ESC = 1");
+            }
             Kind::Italic(true) => self.note("italic is not drawn; ESC/POS does not have it"),
             Kind::UpsideDown(true) => self.note("upside-down printing is drawn upright"),
             Kind::Rotate(n) if small(n, 2) != Some(0) => {
@@ -1474,6 +1478,7 @@ mod tests {
             (b"lost\x1B@".as_slice(), "discards the text"),
             (b"\x1Bp\x00\x19\xFA", "cash drawer"),
             (b"\x1BL", "page mode"),
+            (b"\x1B=\x00", "ignores everything"),
             (b"\x1BV\x01", "turned"),
             (b"\x1B{\x01", "upside-down"),
             (b"\x1D/\x00", "no image is loaded"),

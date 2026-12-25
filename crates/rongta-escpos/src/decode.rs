@@ -25,6 +25,8 @@ use crate::{DLE, ESC, FS, GS};
 
 /// US (0x1F), the introducer of Rongta's configuration frames.
 const US: u8 = 0x1F;
+/// DC2 (0x12), which Rongta uses for the test page only.
+const DC2: u8 = 0x12;
 
 /// One command, control code or run of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,8 +192,11 @@ pub enum Kind<'a> {
     Buzzer { times: u8, duration: u8 },
     /// `ESC c 5 n`.
     PanelButtons(bool),
-    /// `GS ( A`: the built-in self test.
+    /// `GS ( A` and `DC2 T` (Rongta): the built-in self test.
     SelfTest,
+    /// `ESC = n`. A printer that is switched off this way ignores everything
+    /// except real-time commands until it is switched on again.
+    Listening(bool),
 
     /// The printer answers this, for example `DLE EOT n`.
     Query(&'static str),
@@ -367,6 +372,8 @@ fn parse(d: &[u8]) -> Parsed<'_> {
         FS => parse_fs(d),
         DLE => parse_dle(d),
         US => parse_us(d),
+        // Any other DC2 is a control code without a function.
+        DC2 if head(d)? == [DC2, b'T'] => Ok((2, Kind::SelfTest)),
         b'\n' => Ok((1, Kind::LineFeed)),
         b'\r' => Ok((1, Kind::CarriageReturn)),
         b'\t' => Ok((1, Kind::Tab)),
@@ -401,8 +408,8 @@ fn parse_esc(d: &[u8]) -> Parsed<'_> {
         b'v' => Kind::Query("paper sensor status (old form)"),
         b'<' => Kind::Other("return the print head to its start"),
         0x0C => Kind::Other("print the page in page mode"),
-        b' ' | b'!' | b'%' | b'-' | b'3' | b'=' | b'?' | b'E' | b'G' | b'J' | b'K' | b'M'
-        | b'R' | b'T' | b'U' | b'V' | b'a' | b'd' | b'e' | b'r' | b't' | b'u' | b'{' => {
+        b' ' | b'!' | b'%' | b'-' | b'3' | b'9' | b'=' | b'?' | b'E' | b'G' | b'J' | b'K'
+        | b'M' | b'R' | b'T' | b'U' | b'V' | b'a' | b'd' | b'e' | b'r' | b't' | b'u' | b'{' => {
             let [_, _, n] = head(d)?;
             return Ok((3, esc_with_one(c, n)));
         }
@@ -432,6 +439,10 @@ fn parse_esc(d: &[u8]) -> Parsed<'_> {
                     off,
                 },
             ));
+        }
+        b'C' => {
+            let _: [u8; 5] = head(d)?;
+            return Ok((5, Kind::Other("beep and flash the alarm light")));
         }
         b'W' => {
             let _: [u8; 10] = head(d)?;
@@ -489,8 +500,9 @@ fn esc_with_one<'a>(c: u8, n: u8) -> Kind<'a> {
         b't' => Kind::CodePage(n),
         b'{' => Kind::UpsideDown(on(n)),
         b'u' => Kind::Query("drawer status"),
+        b'=' => Kind::Listening(on(n)),
         b'%' => Kind::Other("user-defined characters on or off"),
-        b'=' => Kind::Other("select which device listens"),
+        b'9' => Kind::Other("encoding of Chinese characters"),
         b'?' => Kind::Other("delete a user-defined character"),
         b'T' => Kind::Other("print direction in page mode"),
         b'U' => Kind::Other("one-way printing"),
@@ -555,7 +567,7 @@ fn parse_gs(d: &[u8]) -> Parsed<'_> {
     let [_, c] = head(d)?;
     match c {
         b'!' | b'/' | b'B' | b'E' | b'H' | b'I' | b'T' | b'Z' | b'a' | b'b' | b'f' | b'h'
-        | b'r' | b'w' => {
+        | b'r' | b'w' | b'x' => {
             let [_, _, n] = head(d)?;
             Ok((3, gs_with_one(c, n)))
         }
@@ -666,6 +678,7 @@ fn gs_with_one<'a>(c: u8, n: u8) -> Kind<'a> {
         b'r' => Kind::Query("paper or drawer status"),
         b'w' => Kind::BarcodeWidth(n),
         b'E' => Kind::Other("print head control"),
+        b'x' => Kind::Other("left margin of barcodes"),
         _ => Kind::Other("go to the start of the line"),
     }
 }
@@ -731,13 +744,14 @@ fn parse_barcode(d: &[u8]) -> Parsed<'_> {
     }
 }
 
-/// `GS C 0 m n`, `GS C 1 ..` and `GS C ; .. ;` set up the serial number
-/// counter. The last form holds five decimal numbers, each ended by `;`.
+/// `GS C 0 m n`, `GS C 1 ..`, `GS C 2 nL nH` and `GS C ; .. ;` set up the
+/// serial number counter. The last form holds five decimal numbers, each
+/// ended by `;`.
 fn parse_counter(d: &[u8]) -> Parsed<'_> {
     let [_, _, f] = head(d)?;
     let kind = Kind::Other("set up the counter");
     match f {
-        b'0' => head::<5>(d).map(|_| (5, kind)),
+        b'0' | b'2' => head::<5>(d).map(|_| (5, kind)),
         b'1' => head::<9>(d).map(|_| (9, kind)),
         b';' => {
             let mut left = 5;
@@ -983,7 +997,7 @@ impl<'a> Command<'a> {
         };
         let mut out = control_name(first);
         let mut params = rest;
-        if matches!(first, ESC | GS | FS | DLE | US) {
+        if matches!(first, ESC | GS | FS | DLE | US) || self.kind == Kind::SelfTest {
             if let [c, more @ ..] = rest {
                 out.push(' ');
                 out.push_str(&match c {
@@ -1180,6 +1194,8 @@ impl<'a> Command<'a> {
             }
             Kind::PanelButtons(on) => switch("panel buttons", on),
             Kind::SelfTest => "print the self test".into(),
+            Kind::Listening(true) => "listen to the computer".into(),
+            Kind::Listening(false) => "IGNORE EVERYTHING until ESC = 1".into(),
             Kind::Query(what) => format!("query: {what}"),
             Kind::RealTime(what) => what.describe(),
             Kind::Setup(what) => format!("CHANGES THE PRINTER'S SETTINGS: {what}"),
@@ -1279,6 +1295,7 @@ fn control_name(b: u8) -> String {
         0x0C => "FF",
         0x0D => "CR",
         0x10 => "DLE",
+        0x12 => "DC2",
         0x14 => "DC4",
         0x18 => "CAN",
         0x1B => "ESC",
@@ -1544,6 +1561,13 @@ mod tests {
             (b"\x1DC;1;2;3;4;5;", 1),
             (b"\x1Cg1\0\0\0\0\0\x02\0ab", 1),
             (b"\x1B&\x03AB\x01abc\x00", 1),
+            // From Rongta's manuals.
+            (b"\x12T", 1),
+            (b"\x1B9\x01", 1),
+            (b"\x1BC\x02\x02\x01", 1),
+            (b"\x1B=\x01", 1),
+            (b"\x1Dx\x40", 1),
+            (b"\x1DC2\x05\x00", 1),
         ] {
             let mut data = data.to_vec();
             if data.starts_with(b"\x1C2") {
@@ -1593,6 +1617,9 @@ mod tests {
             b"\x1BW\0\0\0\0\0\0\0\0".to_vec(),
             b"\x10\x04\x01".to_vec(),
             b"\x1DV\x42\0".to_vec(),
+            b"\x12T".to_vec(),
+            b"\x1BC\x02\x02\x01".to_vec(),
+            b"\x1DC2\x05\0".to_vec(),
         ]);
         for full in commands {
             assert_eq!(complete_len(&full), full.len());
@@ -1654,6 +1681,7 @@ mod tests {
             ]
         );
         let show = |data: &[u8]| decode(data).next().unwrap().to_string();
+        assert!(show(b"\x12T").contains("DC2 T "));
         assert!(show(b"\x1F\x77").contains("US w") && show(b"\x1F\x77").contains("FORBIDDEN"));
         assert!(show(b"\x1Bt\x11").ends_with("code page WPC1253 (Greek, Windows)"));
         assert!(show(b"\x1Dv0\0\x02\0\x02\0a").contains("at least 3 more bytes missing"));

@@ -43,6 +43,9 @@ pub enum Class {
     /// even there. The RP332 did not when they were part of `FS q`, which is
     /// therefore not reported; other commands have not been tested.
     RealTimeInData,
+    /// `ESC = 0`: the printer ignores everything after it, the next receipts
+    /// included, until `ESC = 1` or until it is switched off and on.
+    StopsListening,
     /// Not a known command. The printer may print its parameters as text.
     Unknown,
 }
@@ -68,7 +71,9 @@ impl Class {
     pub const fn policy(self) -> Policy {
         match self {
             Class::Forbidden | Class::Unfinished => Policy::Refuse,
-            Class::Configuration | Class::NvWrite | Class::RealTime => Policy::Confirm,
+            Class::Configuration | Class::NvWrite | Class::RealTime | Class::StopsListening => {
+                Policy::Confirm
+            }
             Class::RealTimeInData | Class::Unknown => Policy::Warn,
         }
     }
@@ -82,6 +87,7 @@ impl Class {
             Class::NvWrite => "writes printer memory",
             Class::RealTime => "acts at once",
             Class::RealTimeInData => "image or code data that may act as a command",
+            Class::StopsListening => "makes the printer ignore what follows",
             Class::Unknown => "unknown command",
         }
     }
@@ -175,7 +181,7 @@ pub fn inspect(data: &[u8]) -> Report {
             let detail = format!("{}: {}", command.notation(), command.describe());
             report.add(class, command.offset, detail);
         }
-        inspect_parameters(&command, &mut report);
+        inspect_parameters(data, &command, &mut report);
     }
     report
 }
@@ -190,6 +196,7 @@ pub fn classify(command: &Command<'_>) -> Option<Class> {
         // Asking for a status changes nothing.
         Kind::RealTime(RealTime::SendStatus) => None,
         Kind::RealTime(_) => Some(Class::RealTime),
+        Kind::Listening(false) => Some(Class::StopsListening),
         Kind::Unknown if command.bytes[0] == FORBIDDEN_PREFIX[0] => Some(Class::Configuration),
         Kind::Unknown => Some(Class::Unknown),
         _ => None,
@@ -197,7 +204,7 @@ pub fn classify(command: &Command<'_>) -> Option<Class> {
 }
 
 /// Look inside a command for bytes the printer might not take as data.
-fn inspect_parameters(command: &Command<'_>, report: &mut Report) {
+fn inspect_parameters(data: &[u8], command: &Command<'_>, report: &mut Report) {
     match command.kind {
         // `1F 77` in these is data: the RP332 knows the command and its
         // length, or it is one of Rongta's own frames (an address can hold
@@ -215,7 +222,22 @@ fn inspect_parameters(command: &Command<'_>, report: &mut Report) {
         // bytes, and then `1F 77` in its data starts a command. An
         // unfinished command may turn out not to be one either.
         _ => {
-            let inside = command.bytes.windows(2).position(|w| w == FORBIDDEN_PREFIX);
+            // In `1D 45 1F 77` the last byte is the text "w" only for a printer
+            // that knows `GS E`. Rongta's manuals do not have all of these.
+            let uncertain = matches!(
+                command.kind,
+                Kind::Unknown
+                    | Kind::Other(_)
+                    | Kind::ReverseLines(_)
+                    | Kind::ReverseDots(_)
+                    | Kind::Smoothing(_)
+                    | Kind::Graphics { .. }
+                    | Kind::NvWrite(_)
+            );
+            let end = command.offset + command.bytes.len() + usize::from(uncertain);
+            let inside = data[command.offset..end.min(data.len())]
+                .windows(2)
+                .position(|w| w == FORBIDDEN_PREFIX);
             if let Some(at) = inside {
                 report.add(
                     Class::Forbidden,
@@ -305,6 +327,21 @@ mod tests {
         let report = inspect(b"\x1D(Z\x03\0\x1F\x77\x01");
         assert_eq!(report.findings()[0].class, Class::Forbidden);
         assert_eq!(report.findings()[0].offset, 5);
+        // The last parameter of a command the RP332 may not know, and what
+        // follows as text if it does.
+        for unsure in [
+            &b"\x1DE\x1Fw\x01"[..],
+            b"\x1Db\x1Fw",
+            b"\x1BK\x1Fw",
+            b"\x1DV\x1Fw",
+        ] {
+            let report = inspect(unsure);
+            let refused: Vec<_> = report.with_policy(Policy::Refuse).collect();
+            assert_eq!(refused.len(), 1, "{unsure:02X?}");
+            assert_eq!(refused[0].offset, 2);
+        }
+        // Feeding 31 dots before a word with w is an ordinary receipt.
+        assert_eq!(inspect(b"\x1BJ\x1Fwelcome\n").policy(), Policy::Send);
         // The same in an unfinished image.
         let report = inspect(b"\x1Dv0\0\x48\0\x18\0\0\x1F\x77");
         assert!(report.has(Class::Forbidden) && report.has(Class::Unfinished));
@@ -360,6 +397,8 @@ mod tests {
         assert!(inspect(b"\x10\x14\x02\x01\x08").findings()[0]
             .to_string()
             .contains("switch the printer off"));
+        assert_eq!(classes(b"\x1B=\x00Hello\n"), [Class::StopsListening]);
+        assert_eq!(inspect(b"\x1B=\x01Hello\n").policy(), Policy::Send);
     }
 
     #[test]
