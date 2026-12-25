@@ -36,7 +36,7 @@ pub fn display_value(def: &SettingDef, raw: &str) -> String {
             .and_then(|value| choices.iter().find(|c| c.value == value))
             .map(|c| c.label.to_string())
             .unwrap_or_else(|| raw.to_string()),
-        Kind::Number { unit, .. } => {
+        Kind::Number { unit, .. } | Kind::Signed { unit, .. } => {
             if unit.is_empty() {
                 raw.to_string()
             } else {

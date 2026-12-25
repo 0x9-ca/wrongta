@@ -64,6 +64,7 @@ fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String 
                     }
                 }
                 SettingValue::Number(n) => n.to_string(),
+                SettingValue::Signed(n) => n.to_string(),
                 SettingValue::Text(s) => encode_text(s),
             };
             out.push_str(&format!("{}={}\n", def.id, encoded));

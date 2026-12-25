@@ -73,8 +73,11 @@ impl Section {
         }
     }
 
+    /// The section with this INI name, in any case.
     pub fn from_key(key: &str) -> Option<Self> {
-        Section::ALL.into_iter().find(|s| s.key() == key)
+        Section::ALL
+            .into_iter()
+            .find(|s| s.key().eq_ignore_ascii_case(key))
     }
 }
 
@@ -99,10 +102,18 @@ pub enum Kind {
         step: u32,
         unit: &'static str,
     },
+    /// Numeric value whose range includes negative numbers. Never part of the
+    /// GPD, whose option names are built from unsigned values.
+    Signed {
+        min: i32,
+        max: i32,
+        step: u32,
+        unit: &'static str,
+    },
     /// Free text (network names, keys, ...).
     ///
-    /// `max_len` is in UTF-8 bytes. Secret values are never written to the
-    /// registry or included in [`PrinterSettings::to_ini_without_secrets`].
+    /// `max_len` is in UTF-8 bytes. Secret values are never included in
+    /// [`PrinterSettings::to_ini_without_secrets`].
     Text {
         max_len: usize,
         secret: bool,
@@ -144,7 +155,7 @@ pub enum Apply {
     EscPos,
     /// Part of a command that needs more than one setting (handled together).
     Composite,
-    /// Stored only (INI profile and port registry). There is no ESC/POS
+    /// Stored only (INI profile). There is no ESC/POS
     /// encoder for these settings, so nothing in this version sends them to
     /// the printer. (`auto_cut` gates the cut in
     /// [`PrinterSettings::action_escpos`] and the GPD's default cut option,
@@ -165,15 +176,30 @@ pub enum Apply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingValue {
     Number(u32),
+    /// Value of a [`Kind::Signed`] setting.
+    Signed(i32),
     Bool(bool),
     Text(String),
 }
 
 impl SettingValue {
+    /// The value as an unsigned number; `None` for text and negative numbers.
     pub fn as_u32(&self) -> Option<u32> {
         match self {
             SettingValue::Number(n) => Some(*n),
+            SettingValue::Signed(n) => u32::try_from(*n).ok(),
             SettingValue::Bool(b) => Some(u32::from(*b)),
+            SettingValue::Text(_) => None,
+        }
+    }
+
+    /// The value as a signed number; `None` for text and numbers above
+    /// [`i32::MAX`].
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            SettingValue::Number(n) => i32::try_from(*n).ok(),
+            SettingValue::Signed(n) => Some(*n),
+            SettingValue::Bool(b) => Some(i32::from(*b)),
             SettingValue::Text(_) => None,
         }
     }
@@ -182,6 +208,7 @@ impl SettingValue {
         match self {
             SettingValue::Bool(b) => *b,
             SettingValue::Number(n) => *n != 0,
+            SettingValue::Signed(n) => *n != 0,
             SettingValue::Text(s) => !s.is_empty(),
         }
     }
@@ -198,6 +225,7 @@ impl fmt::Display for SettingValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SettingValue::Number(n) => write!(f, "{n}"),
+            SettingValue::Signed(n) => write!(f, "{n}"),
             SettingValue::Bool(b) => write!(f, "{}", if *b { "on" } else { "off" }),
             SettingValue::Text(s) => write!(f, "{s}"),
         }
@@ -236,8 +264,8 @@ impl SettingDef {
 
     /// Returns true for settings stored only in the Windows queue. The print
     /// ticket holds document settings, and printer properties hold printer
-    /// settings. They are never written to the INI profile or the port
-    /// registry, and values for them found there are dropped.
+    /// settings. They are never written to the INI profile, and values for
+    /// them found there are dropped.
     pub fn in_queue(&self) -> bool {
         self.queue_feature().is_some()
     }
@@ -277,9 +305,8 @@ impl SettingDef {
 /// choice not to cut) in the queue.
 pub const QUEUE_FEATURE_PAPER_CUT: &str = "PaperCut";
 
-/// Keys of earlier versions that are no longer settings and are removed
-/// from the port registry: the feed is `feed_mm` now, itself a queue
-/// setting.
+/// Keys of earlier versions that are no longer settings and are skipped when
+/// a profile is read: the feed is `feed_mm` now, itself a queue setting.
 pub const RETIRED_KEYS: &[&str] = &["feed_lines", "line_spacing"];
 
 /// Where the Windows queue keeps a queue setting.
@@ -304,8 +331,9 @@ pub fn queue_defs() -> impl Iterator<Item = &'static SettingDef> {
     SETTING_DEFS.iter().filter(|d| d.in_queue())
 }
 
-/// True for the keys that must not stay in the port registry: secret
-/// settings, queue settings and [`RETIRED_KEYS`].
+/// True for the keys that must not be stored where other users can read them
+/// or beside the Windows queue: secret settings, queue settings and
+/// [`RETIRED_KEYS`].
 pub fn is_unstored_key(id: &str) -> bool {
     is_secret(id) || in_queue(id) || RETIRED_KEYS.contains(&id)
 }
@@ -616,6 +644,18 @@ macro_rules! def {
     };
 }
 
+/// Every setting.
+///
+/// The queue settings also become features of the installed driver, and print
+/// tickets, printer properties and scripts select their options by name
+/// (`V` and the option's value). Options are therefore only ever added: a
+/// value never gets another meaning, and the value of a removed option stays
+/// unused. A test pins the name and command of each option.
+///
+/// The installer refuses a PC that has another version of the driver files,
+/// so the label, default, options and commands of a setting with a GPD feature
+/// cannot change without a new driver file. The help texts can; they are not
+/// part of it.
 pub const SETTING_DEFS: &[SettingDef] = &[
     // Base --------------------------------------------------------------
     def!(
@@ -671,7 +711,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "code_page",
         Base,
         "Code page",
-        "Character table used for single-byte text.",
+        "Character table used for single-byte text. For the option named PC866 (17), Rongta's command set lists Windows-1253 (Greek); print a sample before relying on it.",
         Kind::Enum(CODE_PAGE_CHOICES),
         "0",
         DocumentProperty,
@@ -693,7 +733,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "chinese_mode",
         Base,
         "Chinese mode",
-        "Multi-byte Chinese character mode.",
+        "Multi-byte Chinese character mode. The printer stays in this mode after a job. Turn it off if another program prints accented letters without choosing the mode itself.",
         Kind::Toggle,
         "on",
         DocumentProperty,
@@ -808,7 +848,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "left_margin",
         Paper,
         "Left margin",
-        "Left margin in dots.",
+        "Moves the print to the right, in dots (8 dots are 1 mm at 203 dpi). The page keeps its width, so whatever no longer fits on the right is not printed. Use it with a paper size narrower than the roll.",
         Kind::Number {
             min: 0,
             max: 255,
@@ -849,7 +889,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "buzzer",
         Control,
         "Buzzer",
-        "Beep after printing.",
+        "Beep after printing. The driver asks for beep times above the 1 to 9 that Rongta documents, so how long the printer beeps, or whether it does, depends on the model.",
         Kind::Enum(BUZZER_CHOICES),
         "0",
         DocumentProperty,
@@ -1017,9 +1057,9 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "black_mark_print_position",
         BlackMark,
         "Print start position",
-        "Offset from the mark to the print position.",
-        Kind::Number {
-            min: 0,
+        "Offset from the mark to the print position. Negative: before the mark.",
+        Kind::Signed {
+            min: -100,
             max: 100,
             step: 1,
             unit: "mm"
@@ -1033,9 +1073,9 @@ pub const SETTING_DEFS: &[SettingDef] = &[
         "black_mark_cut_position",
         BlackMark,
         "Cut position",
-        "Offset from the mark to the cut position.",
-        Kind::Number {
-            min: 0,
+        "Offset from the mark to the cut position. Negative: before the mark.",
+        Kind::Signed {
+            min: -100,
             max: 100,
             step: 1,
             unit: "mm"
@@ -1266,10 +1306,10 @@ pub const SETTING_DEFS: &[SettingDef] = &[
 
 /// Rongta configuration settings that are sent together by one explicit
 /// "Apply" of the user. Each group's frames come from
-/// [`rongta_escpos::rp332`]: what Rongta's PrinterTool V2.63.0 sends, with
-/// the RP332's response NOT verified until a printer test says so. The
-/// printer cannot report any of these values back, so the app keeps the
-/// values it last wrote.
+/// [`rongta_escpos::rp332`]: what Rongta's PrinterTool sends. A printer test
+/// showed the effect of some groups on the RP332 ([`ConfigGroup::confirmed`]);
+/// the response to the others is NOT verified. The printer cannot report any
+/// of these values back, so the app keeps the values it last wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigGroup {
     BlackMark,
@@ -1357,7 +1397,7 @@ impl ConfigGroup {
         match self {
             ConfigGroup::BlackMark => "Rongta's setting manual says to power the printer off and on after enabling black mark. With black mark on and plain receipt paper the printer may feed looking for a mark. Restore: apply again with black mark off.",
             ConfigGroup::PaperSave => "Restore: apply again with all five values off or None (Rongta's own defaults in its tool).",
-            ConfigGroup::PrintWidth => "A 58 mm mode on 80 mm paper prints narrow receipts. Restore: apply again with the old width.",
+            ConfigGroup::PrintWidth => "A 58 mm mode on 80 mm paper prints narrow receipts. Windows queues keep printing at their own paper size: set Paper Size to 58 mm in each queue of this printer, or the right side of the page is cut off. Restore: apply again with the old width.",
             ConfigGroup::Ethernet => "A wrong address can make a network printer unreachable over the network (USB keeps working). Applying a static address turns DHCP off first. Restore: apply the old address or DHCP again over USB.",
             ConfigGroup::EthernetMac => "A duplicate MAC address breaks the network for two devices. Restore: apply the old MAC address, printed on the self-test page.",
             ConfigGroup::Alarms => "Restore: apply again with the old values.",
@@ -1375,7 +1415,7 @@ impl PrinterSettings {
             u16::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
         };
         let mmi16 = |id: &str| -> Result<i16, String> {
-            i16::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
+            i16::try_from(self.get_i32(id)).map_err(|_| format!("{id} is too large"))
         };
         let rate = |id: &str| -> Result<u8, String> {
             u8::try_from(self.get_u32(id)).map_err(|_| format!("{id} is too large"))
@@ -1437,7 +1477,7 @@ impl PrinterSettings {
                 if text.is_empty() {
                     return Err("no MAC address is set".to_string());
                 }
-                let mac = parse_mac(&text).ok_or_else(|| "network_mac is not a MAC address".to_string())?;
+                let mac = parse_mac(text).ok_or_else(|| "network_mac is not a MAC address".to_string())?;
                 vec![rp332::ethernet_mac(mac).map_err(e)?]
             }
             ConfigGroup::Alarms => vec![
@@ -1449,6 +1489,34 @@ impl PrinterSettings {
             rp332::check_frame(f).map_err(e)?;
         }
         Ok(frames)
+    }
+
+    /// What looks wrong in the values of `group` although they can be sent,
+    /// to show next to its Apply button. Empty when nothing does.
+    pub fn group_hints(&self, group: ConfigGroup) -> Vec<String> {
+        let mut hints = Vec::new();
+        if group == ConfigGroup::Ethernet && !self.get_bool("network_dhcp") {
+            let address = |id: &str| self.get_str(id).parse::<std::net::Ipv4Addr>().ok();
+            if let (Some(ip), Some(mask), Some(gateway)) = (
+                address("network_ip"),
+                address("network_mask"),
+                address("network_gateway"),
+            ) {
+                let subnet = |a: std::net::Ipv4Addr| a.to_bits() & mask.to_bits();
+                if gateway == ip {
+                    hints.push(format!(
+                        "The gateway {gateway} is the printer's own address. Other subnets \
+                         cannot reach the printer; use 0.0.0.0 if there is no gateway."
+                    ));
+                } else if !gateway.is_unspecified() && subnet(gateway) != subnet(ip) {
+                    hints.push(format!(
+                        "The gateway {gateway} is outside the printer's subnet, so only \
+                         devices in that subnet can reach the printer."
+                    ));
+                }
+            }
+        }
+        hints
     }
 }
 
@@ -1479,9 +1547,25 @@ pub fn defs_in(section: Section) -> impl Iterator<Item = &'static SettingDef> {
 // ---------------------------------------------------------------------------
 
 /// A complete set of printer settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PrinterSettings {
     values: BTreeMap<&'static str, SettingValue>,
+}
+
+/// Lists the values, but not those of secret settings, so that a log line or a
+/// failed assertion does not reveal the Wi-Fi key.
+impl fmt::Debug for PrinterSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (id, value) in &self.values {
+            if is_secret(id) {
+                map.entry(id, &self.display(id));
+            } else {
+                map.entry(id, value);
+            }
+        }
+        map.finish()
+    }
 }
 
 impl Default for PrinterSettings {
@@ -1501,6 +1585,7 @@ fn default_value(def: &SettingDef) -> SettingValue {
         Kind::Enum(_) | Kind::Number { .. } => {
             SettingValue::Number(def.default.parse().unwrap_or(0))
         }
+        Kind::Signed { .. } => SettingValue::Signed(def.default.parse().unwrap_or(0)),
     }
 }
 
@@ -1518,6 +1603,11 @@ impl PrinterSettings {
         self.get(id).and_then(SettingValue::as_u32).unwrap_or(0)
     }
 
+    /// The value of a number that may be negative ([`Kind::Signed`]).
+    pub fn get_i32(&self, id: &str) -> i32 {
+        self.get(id).and_then(SettingValue::as_i32).unwrap_or(0)
+    }
+
     pub fn get_bool(&self, id: &str) -> bool {
         self.get(id).map(SettingValue::as_bool).unwrap_or(false)
     }
@@ -1529,7 +1619,8 @@ impl PrinterSettings {
     /// Set a value after checking it against the definition.
     ///
     /// The value is stored in the canonical type of the setting (toggles as
-    /// [`SettingValue::Bool`], numbers and enums as [`SettingValue::Number`]).
+    /// [`SettingValue::Bool`], numbers and enums as [`SettingValue::Number`],
+    /// numbers that may be negative as [`SettingValue::Signed`]).
     pub fn set(&mut self, id: &str, value: SettingValue) -> Result<(), String> {
         let def = def(id).ok_or_else(|| format!("unknown setting {id}"))?;
         let value = validate(def, value)?;
@@ -1554,7 +1645,8 @@ impl PrinterSettings {
         *self = Self::default();
     }
 
-    /// Pretty label for a value, using the choice table when there is one.
+    /// Pretty label for a value, using the choice table when there is one. A
+    /// secret shows only whether it is set.
     pub fn display(&self, id: &str) -> String {
         let Some(value) = self.get(id) else {
             return String::new();
@@ -1575,21 +1667,16 @@ impl PrinterSettings {
                     "Off".into()
                 }
             }
-            Kind::Number { unit, .. } => {
-                let n = value.as_u32().unwrap_or(0);
-                if unit.is_empty() {
-                    n.to_string()
-                } else {
-                    format!("{n} {unit}")
-                }
-            }
-            Kind::Text { secret, .. } => {
-                if secret {
+            Kind::Number { unit, .. } | Kind::Signed { unit, .. } => with_unit(value, unit),
+            Kind::Text { secret: true, .. } => {
+                if value.as_bool() {
+                    // One length for every key.
                     "********".into()
                 } else {
-                    value.to_string()
+                    "(not set)".into()
                 }
             }
+            Kind::Text { .. } => value.to_string(),
         }
     }
 
@@ -1727,12 +1814,68 @@ impl PrinterSettings {
     }
 }
 
+/// `n` followed by its unit, if it has one.
+fn with_unit(n: impl fmt::Display, unit: &str) -> String {
+    if unit.is_empty() {
+        n.to_string()
+    } else {
+        format!("{n} {unit}")
+    }
+}
+
+/// `text` from a file or a user for use in a message: at most 60 characters,
+/// with control characters escaped so that they cannot act on a terminal.
+pub(crate) fn shown(text: &str) -> String {
+    const MAX: usize = 60;
+    let mut out = String::new();
+    for c in text.chars().take(MAX) {
+        if matches!(c, '"' | '\'' | '\\') {
+            out.push(c);
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    if text.chars().nth(MAX).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The options of an enumerated setting, for an error message.
+fn choice_list(choices: &[Choice]) -> String {
+    let list: Vec<String> = choices
+        .iter()
+        .map(|c| {
+            let value = c.value.to_string();
+            if c.label == value {
+                value
+            } else {
+                format!("{value} = {}", c.label)
+            }
+        })
+        .collect();
+    list.join(", ")
+}
+
+/// A number, optionally followed by the setting's own unit as in the lists
+/// (`200 mm`).
+fn parse_number<T: std::str::FromStr>(text: &str, unit: &str) -> Option<T> {
+    let text = text.trim();
+    let split = text.len().checked_sub(unit.len()).filter(|_| !unit.is_empty());
+    let number = match split.and_then(|at| text.split_at_checked(at)) {
+        Some((number, end)) if end.eq_ignore_ascii_case(unit) => number.trim_end(),
+        _ => text,
+    };
+    number.parse().ok()
+}
+
 /// Parse a user supplied value for a setting.
 ///
 /// Enumerated settings accept either the numeric value or the option label
 /// (case-insensitive); toggles accept on/off/true/false/yes/no/1/0. Numeric
-/// input is trimmed; text is taken verbatim (leading and trailing spaces are
-/// significant in SSIDs and keys).
+/// input is trimmed and may end with the setting's unit; text is taken
+/// verbatim (leading and trailing spaces are significant in SSIDs and keys).
+/// A rejected number or option is reported with the values that are allowed.
 pub fn parse_value(id: &str, text: &str) -> Result<SettingValue, String> {
     let def = def(id).ok_or_else(|| format!("unknown setting {id}"))?;
     let value = match def.kind {
@@ -1742,11 +1885,16 @@ pub fn parse_value(id: &str, text: &str) -> Result<SettingValue, String> {
             "off" | "false" | "no" | "0" => SettingValue::Bool(false),
             _ => return Err(format!("{id} expects on/off")),
         },
-        Kind::Number { .. } => SettingValue::Number(
-            text.trim()
-                .parse()
-                .map_err(|_| format!("{id} expects a number"))?,
-        ),
+        Kind::Number { min, max, unit, .. } => {
+            SettingValue::Number(parse_number(text, unit).ok_or_else(|| {
+                format!("{id} expects a number from {min} to {}", with_unit(max, unit))
+            })?)
+        }
+        Kind::Signed { min, max, unit, .. } => {
+            SettingValue::Signed(parse_number(text, unit).ok_or_else(|| {
+                format!("{id} expects a number from {min} to {}", with_unit(max, unit))
+            })?)
+        }
         Kind::Enum(choices) => {
             let text = text.trim();
             if let Ok(n) = text.parse::<u32>() {
@@ -1755,7 +1903,11 @@ pub fn parse_value(id: &str, text: &str) -> Result<SettingValue, String> {
             {
                 SettingValue::Number(choice.value)
             } else {
-                return Err(format!("{id}: unknown option {text}"));
+                return Err(format!(
+                    "{id}: unknown option {}; choose one of {}",
+                    shown(text),
+                    choice_list(choices)
+                ));
             }
         }
     };
@@ -1778,10 +1930,14 @@ fn validate(def: &SettingDef, value: SettingValue) -> Result<SettingValue, Strin
             if choices.iter().any(|c| c.value == v) {
                 Ok(SettingValue::Number(v))
             } else {
-                Err(format!("{} has no option {v}", def.id))
+                Err(format!(
+                    "{} has no option {v}; choose one of {}",
+                    def.id,
+                    choice_list(choices)
+                ))
             }
         }
-        Kind::Number { min, max, .. } => {
+        Kind::Number { min, max, unit, .. } => {
             let v = match value {
                 SettingValue::Number(n) => n,
                 _ => return Err(format!("{} expects a number", def.id)),
@@ -1789,7 +1945,24 @@ fn validate(def: &SettingDef, value: SettingValue) -> Result<SettingValue, Strin
             if (min..=max).contains(&v) {
                 Ok(SettingValue::Number(v))
             } else {
-                Err(format!("{} must be between {min} and {max}", def.id))
+                Err(format!(
+                    "{} must be between {min} and {}",
+                    def.id,
+                    with_unit(max, unit)
+                ))
+            }
+        }
+        Kind::Signed { min, max, unit, .. } => {
+            if matches!(value, SettingValue::Bool(_) | SettingValue::Text(_)) {
+                return Err(format!("{} expects a number", def.id));
+            }
+            match value.as_i32().filter(|v| (min..=max).contains(v)) {
+                Some(v) => Ok(SettingValue::Signed(v)),
+                None => Err(format!(
+                    "{} must be between {min} and {}",
+                    def.id,
+                    with_unit(max, unit)
+                )),
             }
         }
         Kind::Text {
@@ -1855,7 +2028,8 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
-/// Every selectable value of a setting.
+/// Every selectable value of a setting. Empty for text and for numbers that
+/// may be negative ([`Kind::Signed`]).
 pub fn option_values(def: &SettingDef) -> Vec<u32> {
     match def.kind {
         Kind::Enum(choices) => choices.iter().map(|c| c.value).collect(),
@@ -1869,7 +2043,7 @@ pub fn option_values(def: &SettingDef) -> Vec<u32> {
             }
             values
         }
-        Kind::Text { .. } => Vec::new(),
+        Kind::Signed { .. } | Kind::Text { .. } => Vec::new(),
     }
 }
 
@@ -1888,13 +2062,7 @@ pub fn option_label(def: &SettingDef, value: u32) -> String {
             }
         }
         Kind::Number { .. } if def.id == "feed_mm" && value == 0 => "None".into(),
-        Kind::Number { unit, .. } => {
-            if unit.is_empty() {
-                value.to_string()
-            } else {
-                format!("{value} {unit}")
-            }
-        }
+        Kind::Number { unit, .. } | Kind::Signed { unit, .. } => with_unit(value, unit),
         Kind::Text { .. } => String::new(),
     }
 }
@@ -1928,6 +2096,18 @@ pub fn feed_command(dots: u32) -> Vec<u8> {
     out
 }
 
+/// Dots across the print area of a paper roll at [`DEFAULT_DPI`], `None` for
+/// a width that is not a `paper_width` option. For
+/// [`rongta_escpos::SymbolWidth::fits`].
+pub fn paper_width_dots(mm: u32) -> Option<u16> {
+    match mm {
+        58 => Some(384),
+        76 => Some(512),
+        80 => Some(576),
+        _ => None,
+    }
+}
+
 /// ESC/POS command bytes for one setting value, if the setting is printable.
 ///
 /// `current` supplies the other settings for commands that carry more than
@@ -1941,11 +2121,7 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
     let mut out = Vec::new();
     match id {
         "paper_width" => {
-            let dots: u16 = match value {
-                58 => 384,
-                76 => 512,
-                _ => 576,
-            };
+            let dots = paper_width_dots(value)?;
             out.extend_from_slice(&[0x1D, 0x57, (dots & 0xFF) as u8, (dots >> 8) as u8]);
         }
         "code_page" => out.extend_from_slice(&[0x1B, 0x74, value as u8]),
@@ -1964,6 +2140,10 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
         "cut_mode" => out.extend_from_slice(&[0x1D, 0x56, u8::from(value != 0)]),
         "buzzer" => {
             // 0 = off: no command at all rather than "beep 0 times".
+            // Rongta documents a duration of 1 to 9 (units of about 50 ms), so
+            // 50 and 120 are out of range. They stay because the installed
+            // driver file holds the same bytes (see SETTING_DEFS). Programs
+            // that beep directly use `rongta_escpos::EscPos::beep`.
             let (times, duration) = match value {
                 0 => return Some(out),
                 1 => (1, 50),
@@ -2105,6 +2285,139 @@ mod tests {
             s.group_frames(ConfigGroup::Alarms).unwrap(),
             vec![vec![0x1F, 0x1B, 0x1F, 0x19, 0x02, 0x00], vec![0x1F, 0x1B, 0x1F, 0x19, 0x03, 0x00]]
         );
+    }
+
+    #[test]
+    fn black_mark_positions_may_be_negative() {
+        let mut s = PrinterSettings::default();
+        s.set("black_mark_cut_position", SettingValue::Signed(-5)).unwrap();
+        s.set("black_mark_print_position", parse_value("black_mark_print_position", "-100 mm").unwrap())
+            .unwrap();
+        let frames = s.group_frames(ConfigGroup::BlackMark).unwrap();
+        // -100 mm = -800 dots = 0xFCE0 and -5 mm = -40 dots = 0xFFD8.
+        assert_eq!(frames[2], [0x1D, 0x28, 0x46, 0x04, 0x00, 0x01, 0x00, 0xFC, 0xE0]);
+        assert_eq!(frames[3], [0x1D, 0x28, 0x46, 0x04, 0x00, 0x02, 0x00, 0xFF, 0xD8]);
+        assert_eq!(s.display("black_mark_cut_position"), "-5 mm");
+        assert_eq!((s.get_i32("black_mark_cut_position"), s.get_u32("black_mark_cut_position")), (-5, 0));
+        // Unsigned callers keep working.
+        s.set_u32("black_mark_cut_position", 7).unwrap();
+        assert_eq!(s.get("black_mark_cut_position"), Some(&SettingValue::Signed(7)));
+        assert_eq!(s.get_u32("black_mark_cut_position"), 7);
+        for bad in [SettingValue::Signed(-101), SettingValue::Signed(101), SettingValue::Number(u32::MAX), SettingValue::Bool(true)] {
+            assert!(s.set("black_mark_cut_position", bad.clone()).is_err(), "{bad:?}");
+        }
+        assert!(parse_value("black_mark_length", "-1").is_err());
+    }
+
+    #[test]
+    fn a_gateway_outside_the_subnet_is_a_hint_and_not_an_error() {
+        let mut s = PrinterSettings::default();
+        assert!(s.group_hints(ConfigGroup::Ethernet).is_empty(), "DHCP is on");
+        s.set_bool("network_dhcp", false).unwrap();
+        for (gateway, hint) in [
+            ("192.168.1.1", None),
+            ("0.0.0.0", None),
+            ("10.0.0.1", Some("outside the printer's subnet")),
+            ("192.168.1.100", Some("own address")),
+        ] {
+            s.set_text("network_gateway", gateway).unwrap();
+            assert!(s.group_frames(ConfigGroup::Ethernet).is_ok(), "{gateway}");
+            let hints = s.group_hints(ConfigGroup::Ethernet);
+            assert_eq!(hints.len(), usize::from(hint.is_some()), "{hints:?}");
+            assert!(hint.is_none_or(|h| hints[0].contains(h)), "{hints:?}");
+        }
+        s.set_text("network_gateway", "255.255.255.255").unwrap();
+        assert!(s.group_frames(ConfigGroup::Ethernet).is_err());
+        s.set_text("network_gateway", "192.168.1.1").unwrap();
+        s.set_text("network_ip", "192.168.1.255").unwrap();
+        assert!(s.group_frames(ConfigGroup::Ethernet).is_err());
+    }
+
+    #[test]
+    fn secrets_are_masked_and_an_empty_one_is_visible() {
+        let mut s = PrinterSettings::default();
+        assert_eq!(s.display("wifi_key"), "(not set)");
+        s.set_text("wifi_key", "hunter22").unwrap();
+        assert_eq!(s.display("wifi_key"), "********");
+        s.set_text("wifi_ssid", "shop").unwrap();
+        let debug = format!("{s:?}");
+        assert!(!debug.contains("hunter22"), "{debug}");
+        assert!(debug.contains("shop") && debug.contains("density"), "{debug}");
+        s.set_text("wifi_key", "").unwrap();
+        assert_eq!(s.display("wifi_key"), "(not set)");
+    }
+
+    #[test]
+    fn rejected_values_name_the_allowed_ones() {
+        let error = |id, text| parse_value(id, text).unwrap_err();
+        assert_eq!(
+            error("print_width_mode", "76"),
+            "print_width_mode has no option 76; choose one of 80 = 80 mm, 58 = 58 mm"
+        );
+        assert_eq!(
+            error("paper_save_barcode", "half"),
+            "paper_save_barcode: unknown option half; choose one of 0 = None, 1 = 25%, 2 = 50%, 3 = 75%"
+        );
+        assert!(error("serial_baud", "4800").ends_with("choose one of 9600, 19200, 38400, 57600, 115200"));
+        assert_eq!(error("density", "x"), "density expects a number from 0 to 15");
+        assert_eq!(error("density", "16"), "density must be between 0 and 15");
+        assert_eq!(error("black_mark_length", "2000"), "black_mark_length must be between 0 and 1000 mm");
+        assert_eq!(error("black_mark_cut_position", "-200"), "black_mark_cut_position must be between -100 and 100 mm");
+    }
+
+    #[test]
+    fn displayed_numbers_and_options_parse_back() {
+        let s = PrinterSettings::default();
+        for def in SETTING_DEFS.iter().filter(|d| !matches!(d.kind, Kind::Text { .. })) {
+            let shown = s.display(def.id);
+            assert_eq!(parse_value(def.id, &shown).as_ref(), Ok(s.get(def.id).unwrap()), "{shown}");
+        }
+        assert_eq!(parse_value("black_mark_length", "150MM"), Ok(SettingValue::Number(150)));
+        // Only the setting's own unit, once and after a number.
+        for bad in ["mm", "15 cm", "15 mm mm", "15 m", "1\u{e9}"] {
+            assert!(parse_value("black_mark_length", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn queue_option_names_keep_their_meaning() {
+        // Print tickets, printer properties and scripts select an option by
+        // the feature name and "V" plus the value. Add options here; never
+        // change what a name sends.
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        let settings = PrinterSettings::default();
+        let mut got = String::new();
+        for feature in settings.gpd_features().iter().chain(&settings.action_gpd_features()) {
+            got.push_str(&feature.name);
+            for option in &feature.options {
+                got.push_str(&format!(" V{}={}", option.value, hex(&option.command)));
+            }
+            got.push('\n');
+        }
+        // Dots of 0 to 30 mm at 203 dpi, and margins in steps of 8 dots.
+        let feed: String = (0..=30u32)
+            .map(|mm| match (mm * 203 * 10 + 127) / 254 {
+                0 => " V0=".to_string(),
+                dots => format!(" V{mm}=1B4A{dots:02X}"),
+            })
+            .collect();
+        let margin: String = (0..32).map(|i| format!(" V{0}=1D4C{0:02X}00", i * 8)).collect();
+        let want = [
+            "PaperWidth V58=1D578001 V76=1D570002 V80=1D574002",
+            "CodePage V0=1B7400 V1=1B7401 V2=1B7402 V3=1B7403 V4=1B7404 V5=1B7405 V16=1B7410 \
+             V17=1B7411 V18=1B7412 V19=1B7413 V255=1B74FF",
+            "Font V0=1B4D00 V1=1B4D01",
+            "ChineseMode V0=1C2E V1=1C26",
+            &format!("LeftMargin{margin}"),
+            "PanelButtons V0=1B633501 V1=1B633500",
+            "Alignment V0=1B6100 V1=1B6101 V2=1B6102",
+            "Inverse V0=1D4200 V1=1D4201",
+            &format!("FeedAfterPrint{feed}"),
+            "CutMode V0=1D5600 V1=1D5601",
+            "Buzzer V0= V1=1B420132 V2=1B420378",
+            "CashDrawer V0= V1=1B700019FF",
+        ];
+        assert_eq!(got.lines().collect::<Vec<_>>(), want);
     }
 
     #[test]

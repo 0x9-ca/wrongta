@@ -370,6 +370,7 @@ pub fn setting_text(value: &SettingValue) -> String {
     match value {
         SettingValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
         SettingValue::Number(n) => n.to_string(),
+        SettingValue::Signed(n) => n.to_string(),
         SettingValue::Text(s) => s.clone(),
     }
 }
