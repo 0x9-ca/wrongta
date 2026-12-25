@@ -21,6 +21,7 @@ pub mod elevate;
 pub mod emulator;
 #[cfg(any(windows, test))]
 pub mod installed;
+pub mod jobs;
 pub mod net;
 pub mod printer_props;
 pub mod queue;

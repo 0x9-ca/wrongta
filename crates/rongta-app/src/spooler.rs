@@ -38,7 +38,7 @@
 #[cfg(any(windows, test))]
 mod policy {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Job {
+    pub(crate) enum Job {
         Finished,
         Paused,
         Stopped,
@@ -61,7 +61,7 @@ mod policy {
         (BLOCKED_DEVQ, "the printer driver cannot print the job"),
     ];
 
-    pub(super) fn classify(status: u32, queue_paused: bool) -> Job {
+    pub(crate) fn classify(status: u32, queue_paused: bool) -> Job {
         const PAUSED: u32 = 0x0001;
         const SPOOLING: u32 = 0x0008;
         const PRINTED: u32 = 0x0080;
@@ -172,6 +172,10 @@ mod policy {
         error == Some(RPC_S_SERVER_UNAVAILABLE) && state == Some(SERVICE_STOPPED)
     }
 }
+
+// The document list in `jobs` is tested against the rules of this module.
+#[cfg(test)]
+pub(crate) use policy::{classify, Job as JobClass};
 
 #[cfg(any(windows, test))]
 fn uses_port(ports: &str, usb_port: &str) -> bool {
