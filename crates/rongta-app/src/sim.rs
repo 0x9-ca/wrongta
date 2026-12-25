@@ -301,7 +301,7 @@ pub fn demo_printers() -> Vec<UsbPrinter> {
         let path = format!(
             r"\\?\usb#vid_{vid:04x}&pid_{pid:04x}#5&2a5d1e1&0&{socket}#{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}"
         );
-        let instance = format!(r"USB\VID_{vid:04X}&PID_{pid:04X}\5&2a5d1e1&0&{socket}");
+        let instance = format!("5&2a5d1e1&0&{socket}");
         let id = Ieee1284Id::parse(&format!("MFG:Rongta;MDL:{model};CMD:ESC/POS;SN:{serial};"));
         UsbPrinter::new(path, instance, vid, pid, Some(&id))
     };
