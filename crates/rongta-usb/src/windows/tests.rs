@@ -196,12 +196,11 @@ fn a_device_lock_has_one_holder() {
         .was_abandoned());
 }
 
-#[test]
-fn a_lock_whose_holder_died_is_acquired_and_says_so() {
-    let name = lock_name();
-    let name_w = wide(&name);
+/// A handle to the lock `name`, created when it does not exist.
+fn open_mutex(name: &str) -> OwnedHandle {
+    let name_w = wide(name);
     // SAFETY: default security attributes and a NUL-terminated name.
-    let mutex = OwnedHandle::from_object(unsafe {
+    OwnedHandle::from_object(unsafe {
         CreateMutexExW(
             null(),
             name_w.as_ptr(),
@@ -209,22 +208,40 @@ fn a_lock_whose_holder_died_is_acquired_and_says_so() {
             SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
         )
     })
-    .unwrap();
-    // A thread that ends while it owns the mutex leaves it as a crashed
-    // program does. `mutex` keeps the object itself alive.
-    let mutex = std::thread::spawn(move || {
+    .unwrap()
+}
+
+/// Leave the lock `name` as a program does that dies while it holds it: the
+/// thread that owns the mutex ends, and its handle is closed.
+fn die_with_lock(name: &str) {
+    let mutex = open_mutex(name);
+    std::thread::spawn(move || {
+        let mutex = mutex;
         // SAFETY: a valid mutex handle.
         assert_eq!(unsafe { WaitForSingleObject(mutex.0, 0) }, WAIT_OBJECT_0);
-        mutex
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn a_lock_whose_holder_died_is_acquired_and_says_so_when_it_can() {
+    let name = lock_name();
+    // Stands for the handle of a program that waits for the lock.
+    let waiting = open_mutex(&name);
+    die_with_lock(&name);
     let lock = DeviceLock::acquire(&name, LONG).unwrap();
     assert!(lock.was_abandoned());
     drop(lock);
     // The next holder starts clean.
     assert!(!DeviceLock::acquire(&name, LONG).unwrap().was_abandoned());
-    drop(mutex);
+    drop(waiting);
+
+    // Nobody waits: Windows deletes the mutex with its last handle, so the
+    // lock is free and nothing tells of the crash.
+    die_with_lock(&name);
+    let lock = DeviceLock::acquire(&name, Duration::ZERO).unwrap();
+    assert!(!lock.was_abandoned());
 }
 
 #[test]

@@ -474,8 +474,8 @@ pub trait Transport {
 /// On Windows this is a named mutex in the `Global\` namespace whose name is
 /// a hash of the normalized path ([`device_lock_name`]). It is created with a
 /// DACL granting SYSTEM and Administrators full access and Interactive and
-/// Authenticated users `SYNCHRONIZE | MUTEX_MODIFY_STATE`. A mutex abandoned
-/// by a crashed holder counts as acquired ([`DeviceLock::was_abandoned`]).
+/// Authenticated users `SYNCHRONIZE | MUTEX_MODIFY_STATE`. When its holder
+/// crashes, the lock is free ([`DeviceLock::was_abandoned`]).
 /// The mutex is owned by a private helper thread, so the guard may be
 /// dropped on any thread.
 ///
@@ -507,14 +507,17 @@ impl DeviceLock {
         Self::acquire(&printer.path, timeout)
     }
 
-    /// True when the previous holder ended without releasing the lock: it
-    /// crashed or was closed by force during its operation. The printer may
-    /// then still wait for the rest of an image or logo and take the next
-    /// command for image data. Nothing can be asked to find out, because the
-    /// request itself could be taken for image data, so the program should
-    /// tell the user to switch the printer off and on if its output is wrong.
+    /// True when the program that held the lock crashed or was closed by force
+    /// while this one was already waiting for it. The printer may then still
+    /// wait for the rest of an image or logo and take the next command for
+    /// image data. Nothing can be asked to find out, because the request
+    /// itself could be taken for image data, so the program should tell the
+    /// user to switch the printer off and on if its output is wrong.
     ///
-    /// Always false outside Windows.
+    /// False does not mean that the previous holder ended properly: Windows
+    /// deletes the mutex together with its last handle, so when nobody was
+    /// waiting, nothing is left that tells of the crash. Always false outside
+    /// Windows.
     pub fn was_abandoned(&self) -> bool {
         self.inner.was_abandoned()
     }
