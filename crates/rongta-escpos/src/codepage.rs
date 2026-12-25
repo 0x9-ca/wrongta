@@ -219,20 +219,16 @@ impl CodePage {
 
     /// The byte that prints `c` on this page. Control characters have none.
     pub fn encode_char(self, c: char) -> Option<u8> {
-        if matches!(c, ' '..='~') {
-            return u8::try_from(c).ok();
-        }
-        if c == '\0' {
+        if c.is_ascii_control() {
             return None;
         }
         let find = |c: char| {
             let at = self.table().iter().position(|t| *t == c)?;
             u8::try_from(at + 0x80).ok()
         };
-        find(c).or_else(|| match look_alike(c)? {
-            ascii @ ' '..='~' => u8::try_from(ascii).ok(),
-            other => find(other),
-        })
+        find(c)
+            .or_else(|| plain_byte(c))
+            .or_else(|| find(cedilla_form(c)?))
     }
 
     /// Encode text for this page. Line feeds and tabs are kept, `CR LF`
@@ -409,10 +405,8 @@ impl TextEncoder {
                 Some(b) => Some(b),
                 None => self.page_for(here).and_then(|page| {
                     let b = page.encode_char(c)?;
-                    if b >= 0x80 && self.current != Some(page) {
-                        out.extend_from_slice(&page.select());
-                        self.current = Some(page);
-                    }
+                    out.extend_from_slice(&page.select());
+                    self.current = Some(page);
                     Some(b)
                 }),
             };
@@ -454,10 +448,14 @@ impl TextEncoder {
     }
 }
 
-/// Characters that every page prints from the same byte.
+/// Characters that every page prints from the same byte: ASCII, and the
+/// special spaces and hyphens that word processors and number formats insert,
+/// which cannot be told apart on paper.
 fn plain_byte(c: char) -> Option<u8> {
     match c {
         '\n' | '\t' | ' '..='~' => u8::try_from(c).ok(),
+        '\u{a0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' => Some(b' '),
+        '\u{2010}' | '\u{2011}' | '\u{2212}' => Some(b'-'),
         _ => None,
     }
 }
@@ -475,13 +473,10 @@ fn note_missing(missing: &mut Vec<char>, c: char) {
     }
 }
 
-/// Characters that cannot be told apart on paper: the special spaces and
-/// hyphens word processors and number formats insert, and the Romanian
-/// letters with a comma below, for which PC852 has the cedilla forms.
-fn look_alike(c: char) -> Option<char> {
+/// The Romanian letters with a comma below, for which PC852 has the forms
+/// with a cedilla.
+fn cedilla_form(c: char) -> Option<char> {
     Some(match c {
-        '\u{a0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' => ' ',
-        '\u{2010}' | '\u{2011}' | '\u{2212}' => '-',
         '\u{218}' => '\u{15E}',
         '\u{219}' => '\u{15F}',
         '\u{21A}' => '\u{162}',
@@ -839,6 +834,13 @@ mod tests {
     fn typographic_spaces_and_hyphens_print_plain() {
         // 1 234,50 as French number formats write it, with U+202F.
         assert_eq!(encode_text("1\u{202F}234,50").unwrap(), b"1 234,50");
+        // The older one, U+00A0, has a byte on most pages but needs none.
+        assert_eq!(encode_text("1\u{a0}234,50").unwrap(), b"1 234,50");
+        // Choosing a page for each of them took minutes.
+        assert_eq!(
+            encode_text(&"\u{202F}".repeat(100_000)).unwrap(),
+            [b' '; 100_000]
+        );
         assert_eq!(encode_text("\u{2212}5 A\u{2011}B").unwrap(), b"-5 A-B");
         assert_eq!(choose_page("\u{218}i"), Some(CodePage::Pc852));
     }

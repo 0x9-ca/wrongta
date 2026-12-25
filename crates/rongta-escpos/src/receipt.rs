@@ -1378,8 +1378,8 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut rest = &chars[..];
     while rest.len() > width {
         // Spaces at the start are an indentation, not a place to break.
-        let word = rest.iter().position(|c| *c != ' ').unwrap_or(0);
-        let space = (word..=width).rev().find(|i| rest[*i] == ' ');
+        let indent = rest[..=width].iter().take_while(|c| **c == ' ').count();
+        let space = (indent..=width).rev().find(|i| rest[*i] == ' ');
         let (line, next) = match space {
             Some(i) => rest.split_at(i),
             None => rest.split_at(width),
@@ -1449,7 +1449,11 @@ fn table_row(
     };
     let mut wrapped = Vec::with_capacity(cells.len());
     for (cell, (width, align)) in cells.iter().zip(&widths) {
-        let long = cell.split_whitespace().find(|w| w.chars().count() > *width);
+        // Only where `wrap` breaks: the no-break space in 1 234,50 does not
+        // end a word.
+        let long = cell
+            .split([' ', '\t', '\n'])
+            .find(|w| w.chars().count() > *width);
         if let (Some(word), Align::Right) = (long, align) {
             return Err(format!(
                 "\"{word}\" does not fit in a column of {width} characters"
@@ -1622,6 +1626,7 @@ mod tests {
         assert_eq!(wrap("a\tb  ", 5), ["a b  "]);
         assert_eq!(wrap("a b     ", 5), ["a b  "]);
         assert_eq!(wrap("          ", 5), ["     "]);
+        assert_eq!(wrap("       ab", 5), ["", "  ab"]);
         let mut data = Data::new();
         data.set("a", "one\r\ntwo");
         assert_eq!(text("{a}", &data), "one\ntwo\n");
@@ -1646,6 +1651,12 @@ mod tests {
             row(&["Coffee black", "2", "7.00"], 24).unwrap(),
             ["Coffee       2      7.00", "black                   "]
         );
+        // An amount with a no-break space, as French number formats have it.
+        for amount in ["1\u{a0}234,50", "1\u{202F}234,50"] {
+            assert!(row(&["a", "1", &format!("{amount} x")], 24).is_ok());
+            let error = row(&["a", amount, "1"], 24).unwrap_err();
+            assert!(error.contains("does not fit in a column of 5"), "{error}");
+        }
         // Automatic widths.
         assert_eq!(row(&["Total", "9.10"], 16).unwrap(), ["Total       9.10"]);
         assert_eq!(row(&["a", "b", "c", "d"], 32).unwrap()[0].len(), 32);
