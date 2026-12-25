@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::net::DEFAULT_PORT;
+use crate::net::{self, DEFAULT_PORT};
 use crate::sim::SimState;
 
 // ---------------------------------------------------------------------------
@@ -235,6 +235,8 @@ fn gs_step(rest: &[u8]) -> Step {
 
 /// How often the threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(50);
+/// How often a connection looks for new data.
+const READ_PAUSE: Duration = Duration::from_millis(5);
 
 /// How an [`Emulator`] behaves.
 #[derive(Debug, Clone)]
@@ -480,11 +482,18 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, connection: u64, server: &Serv
 }
 
 fn prepare(stream: &TcpStream) -> io::Result<()> {
-    // Windows lets an accepted socket inherit the listener's non-blocking mode.
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(POLL))?;
+    // Reads wait with `net::wait`, which says why. On Windows an accepted
+    // socket already has the listener's mode, on other systems it does not.
+    stream.set_nonblocking(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_nodelay(true)
+}
+
+/// Send one answer. An error, also a timeout, ends the connection.
+fn send(stream: &mut TcpStream, answer: &[u8]) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.write_all(answer)?;
+    stream.set_nonblocking(true)
 }
 
 fn receive(
@@ -500,19 +509,14 @@ fn receive(
         if server.stopping() {
             return CloseReason::Stopped;
         }
-        let n = match stream.read(&mut buf) {
-            Ok(0) => return CloseReason::Sender,
-            Ok(n) => n,
-            Err(e) => match e.kind() {
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    if last.elapsed() >= server.options.idle_timeout {
-                        return CloseReason::Idle;
-                    }
-                    continue;
-                }
-                io::ErrorKind::Interrupted => continue,
-                _ => return CloseReason::Failed(e.to_string()),
-            },
+        let n = match net::wait(POLL, READ_PAUSE, || stream.read(&mut buf)) {
+            Ok(Some(0)) => return CloseReason::Sender,
+            Ok(Some(n)) => n,
+            Ok(None) if last.elapsed() >= server.options.idle_timeout => {
+                return CloseReason::Idle;
+            }
+            Ok(None) => continue,
+            Err(e) => return CloseReason::Failed(e.to_string()),
         };
         last = Instant::now();
         let left = server.options.max_bytes.saturating_sub(*received);
@@ -528,7 +532,7 @@ fn receive(
             let Some(answer) = server.state().answer(request) else {
                 continue;
             };
-            if let Err(e) = stream.write_all(&answer) {
+            if let Err(e) = send(stream, &answer) {
                 return CloseReason::Failed(e.to_string());
             }
             server.emit(EmulatorEvent::Answered {

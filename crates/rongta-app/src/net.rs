@@ -47,6 +47,8 @@ pub const PORT_NAME_PREFIX: &str = "tcp:";
 /// the timeout, so a long document can take longer than one timeout as long
 /// as the printer keeps reading.
 const WRITE_CHUNK: usize = 4096;
+/// Time between two attempts on a socket that is not ready.
+const POLL: Duration = Duration::from_millis(1);
 /// Longest answer read at once, as for USB.
 const ANSWER_LEN: usize = 64;
 /// How long to wait for the rest of an answer that came in several pieces.
@@ -153,6 +155,11 @@ impl FromStr for NetAddress {
             (parse_host(host)?, port)
         };
         let port = port.map_or(Ok(DEFAULT_PORT), parse_port)?;
+        // `::ffff:192.168.1.50` is the same printer as 192.168.1.50.
+        let host = match host {
+            Host::Ip(ip) => Host::Ip(ip.to_canonical()),
+            name => name,
+        };
         if let Host::Ip(ip) = host {
             let broadcast = ip == IpAddr::V4(Ipv4Addr::BROADCAST);
             if ip.is_unspecified() || ip.is_multicast() || broadcast {
@@ -238,17 +245,35 @@ fn resolve(address: &NetAddress, timeout: Duration) -> Result<Vec<SocketAddr>, S
     }
 }
 
-/// Socket timeouts must not be zero, and no caller waits longer than an hour.
-fn socket_timeout(timeout: Duration) -> Option<Duration> {
-    Some(timeout.clamp(Duration::from_millis(1), Duration::from_secs(3600)))
-}
-
-fn is_timeout(e: &io::Error) -> bool {
-    // Unix reports WouldBlock for an elapsed socket timeout, Windows TimedOut.
-    matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
+/// Try `attempt` on a non-blocking socket until it succeeds. `Ok(None)`
+/// means that nothing happened within `timeout`.
+///
+/// Socket timeouts would be shorter, but Windows documents that a connection
+/// is in an indeterminate state and has to be closed once one of them has
+/// elapsed. Here that is an everyday event: it is how a program notices that
+/// there is no stale input or that an answer is complete.
+pub(crate) fn wait<T>(
+    timeout: Duration,
+    pause: Duration,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(Some(value)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(pause));
+    }
 }
 
 fn connect(address: &NetAddress, timeout: Duration) -> Result<TcpStream, String> {
@@ -269,7 +294,7 @@ fn connect(address: &NetAddress, timeout: Duration) -> Result<TcpStream, String>
             "{address} refused the connection. Check the address and the port. The printer may \
              also be busy with another computer."
         ),
-        Some(e) if is_timeout(&e) => format!(
+        Some(e) if e.kind() == io::ErrorKind::TimedOut => format!(
             "{address} did not answer. Check the address, the printer's power and the network \
              cable."
         ),
@@ -323,15 +348,15 @@ impl Backend for NetBackend {
         let port = &printer.port_name;
         let lock = DeviceLock::acquire(port, timeout).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
-                format!(
-                    "{port} is busy because another Wrongta program is using it. Try again when \
-                     it has finished."
-                )
+                format!("{port} {BUSY}. Try again when it has finished.")
             } else {
                 format!("cannot lock {port}: {e}")
             }
         })?;
         let stream = connect(&address, timeout)?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("cannot use the connection to {address}: {e}"))?;
         // Without this the system can hold back the short status requests.
         let _ = stream.set_nodelay(true);
         Ok(Box::new(NetConnection {
@@ -349,40 +374,26 @@ struct NetConnection {
     stream: TcpStream,
     path: String,
     timeout: Duration,
-    /// After a failed write nobody knows how much was sent, and Windows
-    /// leaves the socket in an undefined state after a timeout.
+    /// After a failed write nobody knows how much the printer got.
     failed: bool,
     _lock: DeviceLock,
 }
 
+/// Marks the one error of [`NetBackend::open_with_timeout`] that says
+/// nothing about the network.
+pub(crate) const BUSY: &str = "is busy because another Wrongta program is using it";
 const CLOSED: &str = "the printer closed the connection";
 
 impl NetConnection {
     /// One read of at most `buf.len()` bytes. `Ok(None)` is a timeout.
     fn read_once(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<usize>, String> {
-        self.stream
-            .set_read_timeout(socket_timeout(timeout))
-            .map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + socket_timeout(timeout).unwrap_or(timeout);
-        loop {
-            match self.stream.read(buf) {
-                Ok(0) => {
-                    self.failed = true;
-                    return Err(CLOSED.into());
-                }
-                Ok(n) => return Ok(Some(n)),
-                Err(e) if is_timeout(&e) => return Ok(None),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                }
-                Err(e) => {
-                    self.failed = true;
-                    return Err(format!("the connection to the printer failed: {e}"));
-                }
-            }
-        }
+        let cause = match wait(timeout, POLL, || self.stream.read(buf)) {
+            Ok(Some(0)) => CLOSED.to_string(),
+            Ok(read) => return Ok(read),
+            Err(e) => format!("the connection to the printer failed: {e}"),
+        };
+        self.failed = true;
+        Err(cause)
     }
 }
 
@@ -391,20 +402,16 @@ impl Connection for NetConnection {
         if self.failed {
             return Err("the connection to the printer was lost".into());
         }
-        self.stream
-            .set_write_timeout(socket_timeout(self.timeout))
-            .map_err(|e| e.to_string())?;
         let mut written = 0;
         while written < data.len() {
-            let end = data.len().min(written + WRITE_CHUNK);
-            let cause = match self.stream.write(&data[written..end]) {
-                Ok(0) => CLOSED.to_string(),
-                Ok(n) => {
+            let piece = &data[written..data.len().min(written + WRITE_CHUNK)];
+            let cause = match wait(self.timeout, POLL, || self.stream.write(piece)) {
+                Ok(Some(0)) => CLOSED.to_string(),
+                Ok(Some(n)) => {
                     written += n;
                     continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if is_timeout(&e) => {
+                Ok(None) => {
                     "the printer stopped accepting data; check its paper, cover and power".into()
                 }
                 Err(e) => format!("the connection to the printer failed: {e}"),
@@ -558,6 +565,7 @@ mod tests {
             ("[fe80:0::1]:9102", "[fe80::1]:9102"),
             ("fe80::1", "[fe80::1]:9100"),
             ("::1", "[::1]:9100"),
+            ("[::ffff:192.168.1.50]:9101", "192.168.1.50:9101"),
         ] {
             let parsed = address(text);
             assert_eq!(parsed.to_string(), shown, "{text}");
@@ -598,6 +606,7 @@ mod tests {
             ("255.255.255.255", "one printer"),
             ("224.0.0.1", "one printer"),
             ("::", "one printer"),
+            ("::ffff:255.255.255.255", "one printer"),
         ] {
             let err = text.parse::<NetAddress>().unwrap_err();
             assert!(err.contains(reason), "{text:?}: {err}");
@@ -725,18 +734,47 @@ mod tests {
         let (target, thread) = peer(|mut stream| {
             stream.set_nodelay(true).unwrap();
             let mut request = [0; 3];
-            stream.read_exact(&mut request).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            stream.write_all(b"_RP").unwrap();
-            stream.write_all(b"332\0").unwrap();
-            let _ = stream.read(&mut request);
+            while stream.read_exact(&mut request).is_ok() {
+                std::thread::sleep(Duration::from_millis(30));
+                stream.write_all(b"_RP").unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                stream.write_all(b"332\0").unwrap();
+            }
         });
         let mut conn = open(target, LONG);
-        let answer = conn.query(b"\x1DI\x43", LONG).unwrap();
-        // The two pieces can still be apart on a loaded machine.
-        assert!(answer.starts_with(b"_RP"), "{answer:?}");
+        // On a loaded machine the pieces can be further apart than the
+        // connection waits, so one whole answer in several is enough.
+        let whole = (0..20).any(|_| {
+            conn.drain_input().unwrap();
+            conn.query(b"\x1DI\x43", LONG).unwrap() == b"_RP332\0"
+        });
+        assert!(whole);
         drop(conn);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_ends_with_a_result_an_error_or_the_timeout() {
+        let blocked = || io::Error::from(io::ErrorKind::WouldBlock);
+        let mut calls = 0;
+        let mut third = || {
+            calls += 1;
+            if calls < 3 {
+                Err(blocked())
+            } else {
+                Ok(calls)
+            }
+        };
+        assert_eq!(wait(LONG, POLL, &mut third).unwrap(), Some(3));
+        let start = Instant::now();
+        let never = wait(SHORT, POLL, || Err::<(), _>(blocked())).unwrap();
+        assert_eq!(never, None);
+        assert!(start.elapsed() >= SHORT);
+        // Without any time there is still one attempt.
+        assert_eq!(wait(Duration::ZERO, POLL, || Ok(1)).unwrap(), Some(1));
+        let reset = || Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionReset));
+        let error = wait(LONG, POLL, reset).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]
