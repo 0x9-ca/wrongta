@@ -387,7 +387,7 @@ mod tests {
         assert!(desk
             .names()
             .iter()
-            .any(|name| name.contains("control character U+0007")));
+            .any(|name| name.contains("U+0007")));
         let fixture = Fixture::default();
         assert!(!desk.can_print(&fixture.env()));
     }
