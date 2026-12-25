@@ -9,30 +9,33 @@
 //! and then waited for with `GetOverlappedResult(.., TRUE)`, so the kernel
 //! never writes into an `OVERLAPPED` or a buffer that has gone out of scope.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
-use std::mem::{offset_of, size_of, zeroed};
+use std::mem::{align_of, offset_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE,
-    DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-    SP_DEVINFO_DATA,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, SetupDiOpenDeviceInterfaceRegKey,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::Properties::{
-    DEVPKEY_Device_LastArrivalDate, DEVPROPTYPE, DEVPROP_TYPE_FILETIME,
+    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_HardwareIds,
+    DEVPKEY_Device_LastArrivalDate, DEVPROPTYPE, DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_STRING,
+    DEVPROP_TYPE_STRING_LIST,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
-    ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING,
-    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, DEVPROPKEY, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -60,14 +63,18 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::Registry::{
-    RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-    KEY_WOW64_64KEY, REG_MULTI_SZ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+    KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_MULTI_SZ, REG_SZ,
 };
 
-use crate::identity::{instance_from_path, vid_pid_from_path, Ieee1284Id};
+use crate::id_query::IdCache;
+use crate::identity::{clean_field, instance_from_path, vid_pid_from_path};
 use crate::trust;
-use crate::usb_ids::{is_handled, opt_in_ids, MAX_OPT_IN_BYTES, OPT_IN_KEY, OPT_IN_VALUE};
-use crate::{normalize_device_key, timeout_to_ms, UsbPrinter};
+use crate::usb_ids::{
+    is_handled, is_not_allowed_yet, opt_in_ids, OptInError, MAX_OPT_IN_BYTES, OPT_IN_KEY,
+    OPT_IN_VALUE,
+};
+use crate::{normalize_device_key, timeout_to_ms, NotAllowedPrinter, UsbPrinter};
 
 /// `GUID_DEVINTERFACE_USBPRINT` = {28d78fad-5a12-11d1-ae5b-0000f803a8c2}
 pub const GUID_DEVINTERFACE_USBPRINT: GUID = GUID {
@@ -86,8 +93,17 @@ pub const IOCTL_USBPRINT_GET_1284_ID: u32 = 0x0022_0034;
 /// that never answers delays enumeration by at most about twice this.
 const ID_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Output buffer for the 1284 ID (2-byte length + string).
-const ID_BUFFER_LEN: usize = 4096;
+// `interface_path` writes this structure into a byte buffer and passes its
+// size as cbSize, which SetupAPI compares with the size of the fixed part in
+// the SDK: packed on x86, padded to 8 bytes elsewhere. This fails to compile
+// if a windows-sys update changes the definition.
+const _: () = {
+    let packed = cfg!(target_arch = "x86");
+    assert!(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() == if packed { 6 } else { 8 });
+    assert!(align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() == if packed { 1 } else { 4 });
+    assert!(offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, cbSize) == 0);
+    assert!(offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath) == 4);
+};
 
 /// DACL of the per-device lock mutex: full access for SYSTEM and
 /// Administrators, `SYNCHRONIZE | MUTEX_MODIFY_STATE` (0x00100001) for
@@ -188,10 +204,13 @@ unsafe fn overlapped_request(
     // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
     let mut ov: OVERLAPPED = unsafe { zeroed() };
     ov.hEvent = event;
+    // The kernel writes to `ov` while the request is pending, so from here on
+    // it is reached only through this one raw pointer, never a reference.
+    let ov = &raw mut ov;
 
     // Why the request was cancelled, if it was.
     let mut cancelled: Option<io::Error> = None;
-    if start(&mut ov) == 0 {
+    if start(ov) == 0 {
         // SAFETY: no preconditions.
         let err = unsafe { GetLastError() };
         if err != ERROR_IO_PENDING {
@@ -208,7 +227,7 @@ unsafe fn overlapped_request(
             });
             // SAFETY: `ov` identifies our own pending request. ERROR_NOT_FOUND
             // (already completed) is fine: the request is reaped below either way.
-            unsafe { CancelIoEx(handle, &ov) };
+            unsafe { CancelIoEx(handle, ov) };
         }
     }
 
@@ -216,7 +235,7 @@ unsafe fn overlapped_request(
     // step that makes returning safe.
     let mut transferred = 0u32;
     // SAFETY: `ov` is the OVERLAPPED of a request queued on `handle`.
-    let ok = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 1) };
+    let ok = unsafe { GetOverlappedResult(handle, ov, &mut transferred, 1) };
     let reap_error = if ok == 0 {
         // SAFETY: no preconditions.
         Some(unsafe { GetLastError() })
@@ -229,7 +248,7 @@ unsafe fn overlapped_request(
         // SAFETY: `ov.Internal` is written by the kernel on completion; a
         // volatile read is the documented way to poll it
         // (HasOverlappedIoCompleted).
-        let status = unsafe { std::ptr::read_volatile(&ov.Internal) };
+        let status = unsafe { std::ptr::read_volatile(&raw const (*ov).Internal) };
         if status != STATUS_PENDING as usize {
             break;
         }
@@ -252,21 +271,63 @@ fn request_len(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-/// Last known 1284 IDs, keyed by normalized interface path, tagged with the
-/// device's last arrival time so a different device plugged into the same
-/// port never inherits a stale entry.
-static ID_CACHE: Mutex<Option<HashMap<String, (u64, Ieee1284Id)>>> = Mutex::new(None);
+/// Last known 1284 IDs of this process.
+static ID_CACHE: IdCache = IdCache::new();
 
-fn with_id_cache<R>(f: impl FnOnce(&mut HashMap<String, (u64, Ieee1284Id)>) -> R) -> R {
-    let mut guard = ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
+/// Enumerate all connected USB printers, each with a stable identity. With
+/// `skip_failed`, a device that recently gave no complete answer to its ID
+/// request is not asked again.
+///
+/// Conflicts are resolved by the caller (`crate::enumerate`).
+pub fn enumerate(skip_failed: bool) -> io::Result<Vec<UsbPrinter>> {
+    let opted_in = read_opted_in_ids().unwrap_or_default();
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    each_print_interface(|list, did| {
+        if let Some(printer) = inspect_interface(list, did, &opted_in, skip_failed) {
+            seen.insert(normalize_device_key(&printer.path));
+            result.push(printer);
+        }
+    })?;
+    // Forget devices that are gone, so a re-plugged device is queried afresh.
+    ID_CACHE.retain(|key| seen.contains(key));
+    Ok(result)
 }
 
-/// Enumerate all connected USB printers, each with a stable identity.
-///
-/// Serial conflicts are resolved by the caller (`crate::enumerate`).
-pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
-    let opted_in = opted_in_ids();
+/// The connected printers that `enumerate` leaves out because their known USB
+/// ID is not allowed. Reads only what Windows recorded about them: no device
+/// is opened.
+pub fn not_allowed_printers() -> io::Result<Vec<NotAllowedPrinter>> {
+    let opted_in = read_opted_in_ids().unwrap_or_default();
+    let mut result = Vec::new();
+    each_print_interface(|list, did| {
+        // SAFETY: plain data; cbSize is set below.
+        let mut devinfo: SP_DEVINFO_DATA = unsafe { zeroed() };
+        devinfo.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        let Some(path) = interface_path(list, did, &mut devinfo) else {
+            return;
+        };
+        let Some((vid, pid)) = vid_pid_from_path(&path) else {
+            return;
+        };
+        if !is_not_allowed_yet(vid, pid, &opted_in) {
+            return;
+        }
+        result.push(NotAllowedPrinter {
+            vid,
+            pid,
+            name: product_name(list, &devinfo),
+            instance: instance_from_path(&path).unwrap_or(path),
+            usb_port: usb_port_of(list, did),
+        });
+    })?;
+    Ok(result)
+}
+
+/// Call `f` for the USB print interface of every connected device.
+fn each_print_interface(
+    mut f: impl FnMut(&DevInfoList, &SP_DEVICE_INTERFACE_DATA),
+) -> io::Result<()> {
     // SAFETY: valid GUID pointer, no enumerator, no parent window.
     let hdev = unsafe {
         SetupDiGetClassDevsW(
@@ -280,8 +341,6 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
         return Err(last_error());
     }
     let list = DevInfoList(hdev);
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
     let mut index = 0;
     loop {
         // SAFETY: plain data; cbSize is set below.
@@ -301,19 +360,13 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
             // SAFETY: no preconditions.
             let err = unsafe { GetLastError() };
             if err == ERROR_NO_MORE_ITEMS {
-                break;
+                return Ok(());
             }
             return Err(os_error(err));
         }
         index += 1;
-        if let Some(printer) = inspect_interface(&list, &did, &opted_in) {
-            seen.insert(normalize_device_key(&printer.path));
-            result.push(printer);
-        }
+        f(&list, &did);
     }
-    // Forget devices that are gone, so a re-plugged device is queried afresh.
-    with_id_cache(|cache| cache.retain(|k, _| seen.contains(k)));
-    Ok(result)
 }
 
 /// Read the device interface path of one interface.
@@ -390,6 +443,7 @@ fn inspect_interface(
     list: &DevInfoList,
     did: &SP_DEVICE_INTERFACE_DATA,
     opted_in: &[(u16, u16)],
+    skip_failed: bool,
 ) -> Option<UsbPrinter> {
     // SAFETY: plain data; cbSize is set below.
     let mut devinfo: SP_DEVINFO_DATA = unsafe { zeroed() };
@@ -402,32 +456,43 @@ fn inspect_interface(
     // A path without an instance segment is malformed; the whole path is
     // still a unique key for the device.
     let instance = instance_from_path(&path).unwrap_or_else(|| path.clone());
-    let id1284 = cached_1284_id(&path, last_arrival(list, &devinfo));
+    let id1284 = ID_CACHE.device_id(
+        &normalize_device_key(&path),
+        last_arrival(list, &devinfo),
+        skip_failed,
+        Instant::now,
+        |buffer_len| query_1284_id(&path, buffer_len),
+    );
     let mut printer = UsbPrinter::new(path, instance, vid, pid, id1284.as_ref());
+    printer.id_query_failed = id1284.is_none();
     printer.usb_port = usb_port_of(list, did);
     printer.revision = hardware_revision(list, &devinfo);
     Some(printer)
 }
 
 /// Registry key handle, closed on drop.
-struct RegKey(windows_sys::Win32::System::Registry::HKEY);
+struct RegKey(HKEY);
 
 impl Drop for RegKey {
     fn drop(&mut self) {
         // SAFETY: the key was opened by us and is closed once.
-        unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.0) };
+        unsafe { RegCloseKey(self.0) };
     }
 }
 
 /// Read value `name` of `key` into `buf`. Returns the value type and the
-/// number of bytes read.
-fn reg_value(key: &RegKey, name: &str, buf: &mut [u8]) -> Option<(u32, usize)> {
+/// data read, `Ok(None)` when there is no such value, or the error code.
+fn reg_value<'a>(
+    key: &RegKey,
+    name: &str,
+    buf: &'a mut [u8],
+) -> Result<Option<(u32, &'a [u8])>, u32> {
     let name = wide(name);
     let mut ty = 0u32;
-    let mut len = u32::try_from(buf.len()).ok()?;
+    let mut len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     // SAFETY: open key, NUL-terminated name, `buf` writable for `len` bytes.
     let rc = unsafe {
-        windows_sys::Win32::System::Registry::RegQueryValueExW(
+        RegQueryValueExW(
             key.0,
             name.as_ptr(),
             null(),
@@ -436,50 +501,60 @@ fn reg_value(key: &RegKey, name: &str, buf: &mut [u8]) -> Option<(u32, usize)> {
             &mut len,
         )
     };
-    let len = len as usize;
-    (rc == windows_sys::Win32::Foundation::ERROR_SUCCESS && len <= buf.len()).then_some((ty, len))
+    match rc {
+        ERROR_SUCCESS => Ok(buf.get(..len as usize).map(|data| (ty, data))),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        code => Err(code),
+    }
+}
+
+/// UTF-16 text from little-endian bytes. A trailing odd byte is ignored.
+fn utf16_units(data: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    data.as_chunks().0.iter().map(|&c| u16::from_le_bytes(c))
+}
+
+/// The base name of a USB port from its `Base Name` value. `USB` only when
+/// the value is missing: a value that cannot be read or has another type may
+/// name another port class, so it gives no name at all.
+fn base_name(value: Result<Option<(u32, &[u8])>, u32>) -> Option<String> {
+    match value {
+        Ok(None) => Some(crate::USB_PORT_BASE.to_string()),
+        Ok(Some((REG_SZ, data))) => {
+            let units: Vec<u16> = utf16_units(data).take_while(|&u| u != 0).collect();
+            String::from_utf16(&units).ok()
+        }
+        Ok(Some(_)) | Err(_) => None,
+    }
 }
 
 /// The port Windows' USB port monitor shows for this interface (`USB001`),
 /// from the `Base Name` and `Port Number` values of the interface's
 /// `Device Parameters` key, where usbprint.sys records them.
 fn usb_port_of(list: &DevInfoList, did: &SP_DEVICE_INTERFACE_DATA) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, REG_DWORD, REG_SZ};
     // SAFETY: valid set and interface data; read-only access.
-    let key = unsafe {
-        windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupDiOpenDeviceInterfaceRegKey(
-            list.0, did, 0, KEY_READ,
-        )
-    };
+    let key = unsafe { SetupDiOpenDeviceInterfaceRegKey(list.0, did, 0, KEY_READ) };
     if key.is_null() || key == INVALID_HANDLE_VALUE as HKEY {
         return None;
     }
     let key = RegKey(key);
     let mut number = [0u8; 4];
     let number = match reg_value(&key, "Port Number", &mut number) {
-        Some((ty, 4)) if ty == REG_DWORD => u32::from_le_bytes(number),
+        Ok(Some((REG_DWORD, data))) => u32::from_le_bytes(data.try_into().ok()?),
         _ => return None,
     };
     let mut base = [0u8; 64];
-    let base = match reg_value(&key, "Base Name", &mut base) {
-        Some((ty, len)) if ty == REG_SZ => {
-            let units: Vec<u16> = base[..len]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .take_while(|&u| u != 0)
-                .collect();
-            String::from_utf16(&units).ok()?
-        }
-        _ => "USB".to_string(),
-    };
+    let base = base_name(reg_value(&key, "Base Name", &mut base))?;
     crate::usb_port_name(&base, number)
 }
 
-/// `bcdDevice` from the device's hardware IDs (`USB\VID_..&PID_..&REV_..`).
-fn hardware_revision(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u16> {
-    use windows_sys::Win32::Devices::Properties::{
-        DEVPKEY_Device_HardwareIds, DEVPROP_TYPE_STRING_LIST,
-    };
+/// A text property of a device, as Windows recorded it. `expected` is its
+/// type: `DEVPROP_TYPE_STRING` or `DEVPROP_TYPE_STRING_LIST`.
+fn text_property(
+    list: &DevInfoList,
+    devinfo: &SP_DEVINFO_DATA,
+    property: &DEVPROPKEY,
+    expected: DEVPROPTYPE,
+) -> Option<String> {
     let mut ty: DEVPROPTYPE = 0;
     let mut buf = [0u8; 2048];
     let mut size = 0u32;
@@ -488,7 +563,7 @@ fn hardware_revision(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u1
         SetupDiGetDevicePropertyW(
             list.0,
             devinfo,
-            &DEVPKEY_Device_HardwareIds,
+            property,
             &mut ty,
             buf.as_mut_ptr(),
             buf.len() as u32,
@@ -496,17 +571,36 @@ fn hardware_revision(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u1
             0,
         )
     };
-    if ok == 0 || ty != DEVPROP_TYPE_STRING_LIST {
+    if ok == 0 || ty != expected {
         return None;
     }
     let len = (size as usize).min(buf.len());
-    let units: Vec<u16> = buf[..len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    String::from_utf16_lossy(&units)
-        .split('\0')
-        .find_map(crate::revision_from_hardware_id)
+    let units: Vec<u16> = utf16_units(&buf[..len]).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// `bcdDevice` from the device's hardware IDs (`USB\VID_..&PID_..&REV_..`).
+fn hardware_revision(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<u16> {
+    text_property(
+        list,
+        devinfo,
+        &DEVPKEY_Device_HardwareIds,
+        DEVPROP_TYPE_STRING_LIST,
+    )?
+    .split('\0')
+    .find_map(crate::revision_from_hardware_id)
+}
+
+/// The product name from the device's USB descriptor, which Windows read
+/// when the device was connected.
+fn product_name(list: &DevInfoList, devinfo: &SP_DEVINFO_DATA) -> Option<String> {
+    let name = text_property(
+        list,
+        devinfo,
+        &DEVPKEY_Device_BusReportedDeviceDesc,
+        DEVPROP_TYPE_STRING,
+    )?;
+    Some(clean_field(&name)).filter(|name| !name.is_empty())
 }
 
 /// Memory to free with `LocalFree` (null is allowed).
@@ -620,10 +714,9 @@ fn key_is_trusted(key: &RegKey) -> bool {
     true
 }
 
-/// The administrator's opt-in list (see `crate::usb_ids`). Anything unusual
-/// (no key, an untrusted key, another value type, an oversized value) gives
-/// an empty list, so only Rongta's own IDs are handled.
-pub fn opted_in_ids() -> Vec<(u16, u16)> {
+/// The administrator's opt-in list (see `crate::usb_ids`): empty when the
+/// key or the value is missing, an error when the stored list is not used.
+pub fn read_opted_in_ids() -> Result<Vec<(u16, u16)>, OptInError> {
     let path = wide(OPT_IN_KEY);
     let mut key: HKEY = null_mut();
     // SAFETY: NUL-terminated path and a valid out pointer.
@@ -636,68 +729,31 @@ pub fn opted_in_ids() -> Vec<(u16, u16)> {
             &mut key,
         )
     };
-    if rc != ERROR_SUCCESS {
-        return Vec::new();
+    match rc {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+        code => return Err(OptInError::Unreadable(code as i32)),
     }
     let key = RegKey(key);
     if !key_is_trusted(&key) {
-        return Vec::new();
+        return Err(OptInError::Untrusted);
     }
-    let name = wide(OPT_IN_VALUE);
-    let mut kind = 0u32;
-    let mut data = vec![0u16; MAX_OPT_IN_BYTES / 2];
-    let mut len = MAX_OPT_IN_BYTES as u32;
-    // SAFETY: valid key, NUL-terminated name, a buffer of `len` bytes.
-    let rc = unsafe {
-        RegQueryValueExW(
-            key.0,
-            name.as_ptr(),
-            null(),
-            &mut kind,
-            data.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    if rc != ERROR_SUCCESS || kind != REG_MULTI_SZ {
-        return Vec::new();
-    }
-    let units = &data[..(len as usize / 2).min(data.len())];
-    let text = String::from_utf16_lossy(units);
-    opt_in_ids(text.split('\0'))
-}
-
-/// The 1284 ID of a device, queried once per device arrival.
-///
-/// A device whose arrival time matches the cached entry has not been
-/// re-plugged or power-cycled since the cached answer, so that answer is
-/// used without a new control request. A port listing then costs no device
-/// I/O for known printers, also for one that is busy with a job. New
-/// arrivals, re-plugged devices (new arrival time) and devices with no
-/// arrival time are queried, and only a good answer is cached.
-fn cached_1284_id(path: &str, arrival: Option<u64>) -> Option<Ieee1284Id> {
-    let key = normalize_device_key(path);
-    if let Some(arrival) = arrival {
-        let cached = with_id_cache(|cache| match cache.get(&key) {
-            Some((cached_arrival, id)) if *cached_arrival == arrival => Some(id.clone()),
-            _ => None,
-        });
-        if cached.is_some() {
-            return cached;
+    let mut data = vec![0u8; MAX_OPT_IN_BYTES];
+    match reg_value(&key, OPT_IN_VALUE, &mut data) {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some((REG_MULTI_SZ, list))) => {
+            let units: Vec<u16> = utf16_units(list).collect();
+            Ok(opt_in_ids(String::from_utf16_lossy(&units).split('\0')))
         }
+        Ok(Some(_)) => Err(OptInError::WrongType),
+        Err(ERROR_MORE_DATA) => Err(OptInError::TooLarge),
+        Err(code) => Err(OptInError::Unreadable(code as i32)),
     }
-    let id = query_1284_id(path)?;
-    if let Some(arrival) = arrival {
-        with_id_cache(|cache| cache.insert(key, (arrival, id.clone())));
-    }
-    Some(id)
 }
 
-/// Ask usbprint.sys for the IEEE-1284 device ID string (one retry).
-fn query_1284_id(path: &str) -> Option<Ieee1284Id> {
-    (0..2).find_map(|_| query_1284_id_once(path).ok())
-}
-
-fn query_1284_id_once(path: &str) -> io::Result<Ieee1284Id> {
+/// Ask usbprint.sys once for the IEEE-1284 device ID, with an output buffer
+/// of `buffer_len` bytes. Returns the raw response.
+fn query_1284_id(path: &str, buffer_len: usize) -> io::Result<Vec<u8>> {
     let path_w = wide(path);
     // Access 0 is enough for a FILE_ANY_ACCESS control code and never
     // conflicts with the handle a print job holds.
@@ -714,7 +770,7 @@ fn query_1284_id_once(path: &str) -> io::Result<Ieee1284Id> {
         )
     })?;
     let event = OwnedHandle::manual_event()?;
-    let mut buf = vec![0u8; ID_BUFFER_LEN];
+    let mut buf = vec![0u8; buffer_len];
     let out = buf.as_mut_ptr();
     let out_len = request_len(buf.len());
     let start = |ov: *mut OVERLAPPED| {
@@ -745,8 +801,8 @@ fn query_1284_id_once(path: &str) -> io::Result<Ieee1284Id> {
         )
     };
     result?;
-    Ieee1284Id::from_device_response(&buf[..n.min(buf.len())])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty IEEE-1284 device ID"))
+    buf.truncate(n);
+    Ok(buf)
 }
 
 /// One open printer handle with overlapped I/O and bounded waits.
@@ -870,6 +926,7 @@ impl Drop for SddlDescriptor {
 pub struct DeviceLock {
     release: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    abandoned: bool,
 }
 
 impl DeviceLock {
@@ -899,7 +956,8 @@ impl DeviceLock {
         .map_err(|e| io::Error::new(e.kind(), format!("cannot open device lock {name}: {e}")))?;
         drop(sd);
 
-        let (acquired_tx, acquired_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        // Sends whether the mutex was abandoned.
+        let (acquired_tx, acquired_rx) = mpsc::sync_channel::<io::Result<bool>>(1);
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("rongta-device-lock".into())
@@ -909,9 +967,12 @@ impl DeviceLock {
                 // SAFETY: valid mutex handle with SYNCHRONIZE access.
                 let wait = unsafe { WaitForSingleObject(mutex.0, wait_ms) };
                 let result = match wait {
-                    // An abandoned mutex is owned by us now; its previous
-                    // holder died, which ends its device operation too.
-                    WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(()),
+                    WAIT_OBJECT_0 => Ok(false),
+                    // An abandoned mutex is owned by us now. Its previous
+                    // holder died, which ends its requests to the device, but
+                    // the printer can still wait for the rest of its data
+                    // (`crate::DeviceLock::was_abandoned`).
+                    WAIT_ABANDONED => Ok(true),
                     WAIT_TIMEOUT => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "printer is busy: another program holds the device lock",
@@ -930,9 +991,10 @@ impl DeviceLock {
                 }
             })?;
         match acquired_rx.recv() {
-            Ok(Ok(())) => Ok(DeviceLock {
+            Ok(Ok(abandoned)) => Ok(DeviceLock {
                 release: Some(release_tx),
                 thread: Some(thread),
+                abandoned,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -944,6 +1006,10 @@ impl DeviceLock {
             }
         }
     }
+
+    pub fn was_abandoned(&self) -> bool {
+        self.abandoned
+    }
 }
 
 impl Drop for DeviceLock {
@@ -954,3 +1020,6 @@ impl Drop for DeviceLock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

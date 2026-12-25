@@ -1,4 +1,4 @@
-//! `rongta-ui.dll` - UniDrv OEM user-interface plug-in.
+//! `wrongta_ui.dll` - UniDrv OEM user-interface plug-in.
 //!
 //! Windows loads this DLL from the printer driver's OEM configuration file
 //! (`[OEMFiles] OEMConfigFile1=wrongta_ui.dll`) and asks it for extra pages on
@@ -13,10 +13,12 @@
 //! are never shown or stored.
 //!
 //! The Win32/COM glue is Windows-only. The dialog template and the setting
-//! list are platform independent so they can be tested on the host.
+//! list are platform independent so they can be tested on the host, and so is
+//! the access to the settings profile.
 
 pub mod model;
 pub mod policy;
+pub mod profile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod state;
 pub mod template;

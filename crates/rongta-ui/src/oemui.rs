@@ -23,7 +23,9 @@
 
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{addr_of, null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,18 +42,24 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::UI::Controls::{PROPSHEETPAGEW, PSP_DLGINDIRECT, PSP_USETITLE};
+use windows_sys::Win32::UI::Controls::{
+    NMHDR, PROPSHEETPAGEW, PSNRET_INVALID, PSN_APPLY, PSP_DLGINDIRECT, PSP_USETITLE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetDlgItemTextW, GetPropW, MessageBoxW, RemovePropW, SendDlgItemMessageW,
-    SetDlgItemTextW, SetPropW, BN_CLICKED, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_OK, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
+    SetDlgItemTextW, SetPropW, SetWindowLongPtrW, BN_CLICKED, DWLP_MSGRESULT, IDYES,
+    LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
+    WM_NOTIFY,
 };
 
-use rongta_settings::{def, parse_value};
+use rongta_settings::def;
+use rongta_usb::UsbPrinter;
 
 use crate::model;
 use crate::policy::{self, PortTarget};
+use crate::profile::{self, PageValues};
 use crate::state::{counter_dec, counter_inc, ffi_guard, id_from_lparam, lock, PageTable};
 use crate::template::{
     build_dialog_words, ID_HELP, ID_INFO, ID_LIST, ID_OPEN, ID_RELOAD, ID_SET, ID_VALUE,
@@ -129,6 +137,28 @@ pub struct PropsheetUiInfo {
     pub result: usize,
 }
 
+// The structures and vtables of this file are written by hand from the
+// Windows SDK, because windows-sys does not have them. A wrong field would
+// only show as a crash in the process that opens the printer properties, so
+// the layout the SDK's C headers give is asserted for every target: `P` is
+// the size of a pointer, and a pointer or handle is aligned to it.
+const P: usize = size_of::<*const c_void>();
+const _: () = assert!(P == 4 || P == 8);
+
+const _: () = {
+    assert!(size_of::<PropsheetUiInfo>() == 8 + 5 * P);
+    assert!(align_of::<PropsheetUiInfo>() == P);
+    assert!(offset_of!(PropsheetUiInfo, cb_size) == 0);
+    assert!(offset_of!(PropsheetUiInfo, version) == 2);
+    assert!(offset_of!(PropsheetUiInfo, flags) == 4);
+    assert!(offset_of!(PropsheetUiInfo, reason) == 6);
+    assert!(offset_of!(PropsheetUiInfo, h_com_prop_sheet) == 8);
+    assert!(offset_of!(PropsheetUiInfo, pfn_com_prop_sheet) == 8 + P);
+    assert!(offset_of!(PropsheetUiInfo, l_param_init) == 8 + 2 * P);
+    assert!(offset_of!(PropsheetUiInfo, user_data) == 8 + 3 * P);
+    assert!(offset_of!(PropsheetUiInfo, result) == 8 + 4 * P);
+};
+
 /// `SETRESULT_INFO` from compstui.h.
 #[repr(C)]
 struct SetResultInfo {
@@ -137,6 +167,14 @@ struct SetResultInfo {
     h_set_result: HANDLE,
     result: isize,
 }
+
+const _: () = {
+    assert!(size_of::<SetResultInfo>() == 3 * P);
+    assert!(align_of::<SetResultInfo>() == P);
+    assert!(offset_of!(SetResultInfo, cb_size) == 0);
+    assert!(offset_of!(SetResultInfo, h_set_result) == P);
+    assert!(offset_of!(SetResultInfo, result) == 2 * P);
+};
 
 /// `OEMUIPSPARAM` from printoem.h.
 #[repr(C)]
@@ -153,6 +191,24 @@ struct OemUiPsparam {
     dw_flags: u32,
     p_om_entry: *mut c_void,
 }
+
+// Every field takes the space of a pointer: the two DWORDs are followed by
+// one.
+const _: () = {
+    assert!(size_of::<OemUiPsparam>() == 11 * P);
+    assert!(align_of::<OemUiPsparam>() == P);
+    assert!(offset_of!(OemUiPsparam, cb_size) == 0);
+    assert!(offset_of!(OemUiPsparam, poemuiobj) == P);
+    assert!(offset_of!(OemUiPsparam, h_printer) == 2 * P);
+    assert!(offset_of!(OemUiPsparam, p_printer_name) == 3 * P);
+    assert!(offset_of!(OemUiPsparam, h_module) == 4 * P);
+    assert!(offset_of!(OemUiPsparam, h_oem_heap) == 5 * P);
+    assert!(offset_of!(OemUiPsparam, p_public_dm) == 6 * P);
+    assert!(offset_of!(OemUiPsparam, p_oem_dm) == 7 * P);
+    assert!(offset_of!(OemUiPsparam, p_oem_user_data) == 8 * P);
+    assert!(offset_of!(OemUiPsparam, dw_flags) == 9 * P);
+    assert!(offset_of!(OemUiPsparam, p_om_entry) == 10 * P);
+};
 
 fn guid_eq(a: *const GUID, b: &GUID) -> bool {
     if a.is_null() {
@@ -209,6 +265,14 @@ struct IClassFactoryVtbl {
     create_instance: CreateInstanceFn,
     lock_server: LockServerFn,
 }
+
+const _: () = {
+    assert!(size_of::<IClassFactoryVtbl>() == 5 * P);
+    assert!(offset_of!(IClassFactoryVtbl, query_interface) == 0);
+    assert!(offset_of!(IClassFactoryVtbl, release) == 2 * P);
+    assert!(offset_of!(IClassFactoryVtbl, create_instance) == 3 * P);
+    assert!(offset_of!(IClassFactoryVtbl, lock_server) == 4 * P);
+};
 
 #[repr(C)]
 struct ClassFactory {
@@ -365,6 +429,12 @@ struct OemUi {
     refs: AtomicU32,
 }
 
+// A COM object starts with the pointer to its vtable.
+const _: () = {
+    assert!(offset_of!(OemUi, vtbl) == 0);
+    assert!(offset_of!(ClassFactory, vtbl) == 0);
+};
+
 type GetInfoFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> Hresult;
 type DevModeFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> Hresult;
 type PublishFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hresult;
@@ -426,6 +496,27 @@ struct IPrintOemUiVtbl {
     font_installer_dlg_proc: FontDlgFn,
     update_external_fonts: FontsFn,
 }
+
+// The slots of IPrintOemUI in prcomoem.h, after the three of IUnknown.
+const _: () = {
+    assert!(size_of::<IPrintOemUiVtbl>() == 17 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, query_interface) == 0);
+    assert!(offset_of!(IPrintOemUiVtbl, release) == 2 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, get_info) == 3 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, dev_mode) == 4 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, publish_driver_interface) == 5 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, common_ui_prop) == 6 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, document_property_sheets) == 7 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, device_property_sheets) == 8 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, dev_query_print_ex) == 9 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, device_capabilities) == 10 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, upgrade_printer) == 11 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, printer_event) == 12 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, driver_event) == 13 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, query_color_profile) == 14 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, font_installer_dlg_proc) == 15 * P);
+    assert!(offset_of!(IPrintOemUiVtbl, update_external_fonts) == 16 * P);
+};
 
 static OEM_UI_VTBL: IPrintOemUiVtbl = IPrintOemUiVtbl {
     query_interface: ui_query_interface,
@@ -635,19 +726,36 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
     let param = info.l_param_init as *const OemUiPsparam;
     // SAFETY: guaranteed by the caller.
     let (printer, port_list) = unsafe { printer_and_ports(param) };
-    let target = policy::classify_port_with(&printer, &port_list, printer_for_usb_port);
-    let editable = target.editable_port().is_some();
-    let mut info_text = target.describe(&printer);
-    if editable {
+    let connected = RefCell::new(None);
+    let target = policy::classify_port_with(&printer, &port_list, |usb_port| {
+        let found = printer_on_usb_port(usb_port)?;
+        let name = found.port_name.clone();
+        connected.replace(Some(found));
+        Some(name)
+    });
+    let connected = connected.into_inner();
+    let mut info_text = match &target {
+        PortTarget::NotRongta(port) => not_allowed_hint(port),
+        _ => None,
+    }
+    .unwrap_or_else(|| target.describe(&printer));
+    if target.editable_port().is_some() {
         info_text.push_str(
             " To change the settings of the Windows queue, use the Windows queue settings tab in the Wrongta Printer Tool.",
         );
     }
+    if connected.as_ref().is_some_and(|p| p.id_query_failed) {
+        info_text.insert_str(
+            0,
+            "The printer did not answer its ID request. If it normally has a serial number, its settings are saved under another name: switch it off and on and open this page again. ",
+        );
+    }
     let id = PAGES.register(PageState {
         target,
-        editable,
+        connected,
         info_text,
         ids: Mutex::new(Vec::new()),
+        shown: Mutex::new(Shown::default()),
     });
     let Some(id) = id else {
         return 0;
@@ -672,31 +780,30 @@ unsafe fn add_device_page(info: &PropsheetUiInfo) -> isize {
 }
 
 /// The connected Rongta printer on the Windows USB port `usb_port`
-/// (`USB001`), by its port name, when exactly one printer is on it. Found
-/// by enumerating the USB printers, as the GUI does. The old port
-/// monitor's registry store is not read.
-fn printer_for_usb_port(usb_port: &str) -> Option<String> {
-    let printers = rongta_usb::enumerate().ok()?;
-    rongta_monreg::record_for_usb_port(
+/// (`USB001`), when exactly one printer is on it. Found by enumerating the
+/// USB printers, as the GUI does. The old port monitor's registry store is
+/// not read.
+fn printer_on_usb_port(usb_port: &str) -> Option<UsbPrinter> {
+    let mut printers = rongta_usb::enumerate().ok()?;
+    let name = rongta_monreg::record_for_usb_port(
         printers
             .iter()
             .filter_map(|p| Some((p.port_name.as_str(), p.usb_port.as_deref()?))),
         usb_port,
-    )
-    .map(str::to_string)
+    )?
+    .to_string();
+    let index = printers.iter().position(|p| p.port_name == name)?;
+    Some(printers.swap_remove(index))
 }
 
-/// The non-secret values of `port` from the settings profile of the user
-/// who opened the page (its file, else the default profile, else the
-/// built-in defaults), as canonical text by setting id.
-fn stored_values(port: &str) -> std::collections::BTreeMap<String, String> {
-    let (settings, _) =
-        rongta_app::port_settings_or_defaults(&rongta_app::default_settings_dir(), port);
-    rongta_settings::SETTING_DEFS
+/// How to allow the connected printer on `usb_port`, when its USB ID is known
+/// but no administrator allowed it.
+fn not_allowed_hint(usb_port: &str) -> Option<String> {
+    let printers = rongta_usb::not_allowed_printers().ok()?;
+    let printer = printers
         .iter()
-        .filter(|d| !d.is_secret())
-        .filter_map(|d| Some((d.id.to_string(), rongta_monreg::setting_text(settings.get(d.id)?))))
-        .collect()
+        .find(|p| p.usb_port.as_deref() == Some(usb_port))?;
+    Some(printer.hint())
 }
 
 /// Printer name and `pPortName` for the `OEMUIPSPARAM`.
@@ -711,7 +818,7 @@ unsafe fn printer_and_ports(param: *const OemUiPsparam) -> (String, String) {
     // beyond the first field.
     unsafe {
         let size = addr_of!((*param).cb_size).read_unaligned() as usize;
-        if size < std::mem::size_of::<OemUiPsparam>() {
+        if size < size_of::<OemUiPsparam>() {
             return (String::new(), String::new());
         }
         let name = addr_of!((*param).p_printer_name).read_unaligned();
@@ -872,13 +979,46 @@ unsafe extern "system" fn ui_update_external_fonts(
 
 /// State of one Rongta property page.
 struct PageState {
+    /// The page shows and changes settings only when this has an editable
+    /// port: the queue prints to exactly one port of a connected Rongta
+    /// printer (or a RongtaUSB port of an earlier version).
     target: PortTarget,
-    /// Settings may be written: the queue prints to exactly one port of a
-    /// connected Rongta printer (or a RongtaUSB port of an earlier version).
-    editable: bool,
+    /// The connected printer behind `target`, when it was found by its
+    /// Windows USB port.
+    connected: Option<UsbPrinter>,
     info_text: String,
     /// Setting ids in list-box order.
     ids: Mutex<Vec<&'static str>>,
+    shown: Mutex<Shown>,
+}
+
+/// What the edit field was last filled with.
+#[derive(Clone, Default)]
+struct Shown {
+    /// `None` when no setting is selected or it cannot be changed here.
+    editable: Option<&'static str>,
+    /// Read back from the field, which may show a text in another way.
+    text: String,
+}
+
+impl PageState {
+    /// The settings of the page's port from the profile of the user who
+    /// opened the page. `None` when the page has no editable port.
+    fn load(&self) -> Option<PageValues> {
+        let port = self.target.editable_port()?;
+        let folder = rongta_app::default_settings_dir();
+        Some(profile::load(&folder, port, self.connected.as_ref()))
+    }
+
+    fn save(&self, id: &str, text: &str) -> Result<(), String> {
+        let port = self.target.editable_port().ok_or(&self.info_text)?;
+        let folder = rongta_app::default_settings_dir();
+        profile::save(&folder, port, self.connected.as_ref(), id, text)
+    }
+
+    fn shown(&self) -> Shown {
+        lock(&self.shown).clone()
+    }
 }
 
 /// Every live property page of the process (see [`PageTable`]).
@@ -899,9 +1039,14 @@ unsafe fn window_page(hwnd: HWND) -> Option<Arc<PageState>> {
 
 /// Dialog template, built once and kept for the life of the process
 /// (property sheets may create the page dialog long after INIT).
-fn dialog_template() -> &'static [u32] {
-    static TEMPLATE: OnceLock<Vec<u32>> = OnceLock::new();
-    TEMPLATE.get_or_init(build_dialog_words)
+///
+/// Windows documents that comctl32 may write to the template of a page, so it
+/// must not be in read-only memory or behind a plain shared reference.
+/// Atomics have the size and alignment of `u32` and may be written through a
+/// pointer from several threads that open printer properties at once.
+fn dialog_template() -> &'static [AtomicU32] {
+    static TEMPLATE: OnceLock<Vec<AtomicU32>> = OnceLock::new();
+    TEMPLATE.get_or_init(|| build_dialog_words().into_iter().map(AtomicU32::new).collect())
 }
 
 /// Module handle of this DLL (not of the host EXE).
@@ -975,7 +1120,7 @@ unsafe fn add_property_page(info: &PropsheetUiInfo, id: Option<u32>) -> isize {
         return 0;
     }
     let mut page = PROPSHEETPAGEW {
-        dwSize: std::mem::size_of::<PROPSHEETPAGEW>() as u32,
+        dwSize: size_of::<PROPSHEETPAGEW>() as u32,
         dwFlags: PSP_DLGINDIRECT | PSP_USETITLE,
         hInstance: dll_instance(),
         pszTitle: windows_sys::core::w!("Rongta"),
@@ -983,7 +1128,7 @@ unsafe fn add_property_page(info: &PropsheetUiInfo, id: Option<u32>) -> isize {
         lParam: id as isize,
         ..Default::default()
     };
-    // The template is a 'static, DWORD-aligned buffer; comctl32 only reads it.
+    // A 'static, DWORD-aligned buffer that comctl32 may write to.
     page.Anonymous1.pResource = dialog_template().as_ptr() as *mut _;
     // SAFETY: CPSUI copies the PROPSHEETPAGEW during the call.
     unsafe {
@@ -1019,19 +1164,26 @@ unsafe fn current_index(hwnd: HWND) -> Option<usize> {
     usize::try_from(index).ok()
 }
 
+/// Fill the page from the profile. A page without an editable port stays
+/// empty: a list of default values would look like the printer's settings.
+///
 /// # Safety
 /// `hwnd` must be the page dialog.
 unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
+    let page = state.load();
+    let rows = page.as_ref().map(|p| model::rows(&p.values)).unwrap_or_default();
+    *lock(&state.ids) = rows.iter().map(|row| row.id).collect();
+    let info = match page.as_ref().and_then(|p| p.warnings.first()) {
+        // First, because the end of a long text is cut off.
+        Some(warning) => format!(
+            "{warning}. Nothing can be changed on this page until the settings are saved again in the Wrongta Printer Tool.\n{}",
+            state.info_text
+        ),
+        None => state.info_text.clone(),
+    };
     // SAFETY: messages to our own controls; strings outlive the calls.
     unsafe {
         SendDlgItemMessageW(hwnd, ID_LIST, LB_RESETCONTENT, 0, 0);
-        let stored: std::collections::BTreeMap<String, String> = match state.target.editable_port()
-        {
-            Some(port) => stored_values(port),
-            None => Default::default(),
-        };
-        let rows = model::rows(&stored);
-        *lock(&state.ids) = rows.iter().map(|row| row.id).collect();
         for row in &rows {
             let text = wide(&format!("{} = {}", row.label, row.display));
             SendDlgItemMessageW(hwnd, ID_LIST, LB_ADDSTRING, 0, text.as_ptr() as isize);
@@ -1039,120 +1191,164 @@ unsafe fn refresh_list(hwnd: HWND, state: &PageState, keep: Option<usize>) {
         let count = SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCOUNT, 0, 0).max(0) as usize;
         let index = keep.filter(|i| *i < count).unwrap_or(0);
         SendDlgItemMessageW(hwnd, ID_LIST, LB_SETCURSEL, index, 0);
-        load_selected(hwnd, state);
-        set_text(hwnd, ID_INFO, &state.info_text);
-        enable(hwnd, ID_LIST, true);
+        show_selected(hwnd, state, page.as_ref());
+        set_text(hwnd, ID_INFO, &info);
+        enable(hwnd, ID_LIST, page.is_some());
+        enable(hwnd, ID_RELOAD, page.is_some());
     }
 }
 
-fn selected_id(state: &PageState, index: Option<usize>) -> Option<&'static str> {
-    index.and_then(|i| lock(&state.ids).get(i).copied())
-}
-
+/// Show the selected setting with its value from `page`, or nothing when no
+/// setting is selected.
+///
 /// # Safety
 /// `hwnd` must be the page dialog.
-unsafe fn load_selected(hwnd: HWND, state: &PageState) {
+unsafe fn show_selected(hwnd: HWND, state: &PageState, page: Option<&PageValues>) {
     // SAFETY: our own dialog.
     let index = unsafe { current_index(hwnd) };
-    let Some(id) = selected_id(state, index) else {
-        return;
+    let selected = index.and_then(|i| def(lock(&state.ids).get(i).copied()?));
+    let (editable, value, help) = match (selected, page) {
+        (Some(setting), Some(page)) => {
+            // `values` has no secrets, so their field stays empty.
+            let stored = page.values.get(setting.id);
+            let writable = model::is_editable(setting) && page.warnings.is_empty();
+            (
+                writable.then_some(setting.id),
+                stored.map(|v| model::edit_text(setting, v)).unwrap_or_default(),
+                model::help_text(setting),
+            )
+        }
+        _ => Default::default(),
     };
-    let Some(setting) = def(id) else {
-        return;
-    };
-    let secret = setting.is_secret();
-    // Secrets are write-only and never persisted here: never show a value.
-    let value = if secret {
-        String::new()
-    } else {
-        state
-            .target
-            .editable_port()
-            .and_then(|port| stored_values(port).remove(id))
-            .unwrap_or_else(|| setting.default.to_string())
-    };
-    let help = if secret {
-        format!(
-            "{} This page never stores this value. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
-            setting.help
-        )
-    } else {
-        setting.help.to_string()
-    };
-    let writable = state.editable && !secret;
     // SAFETY: our own dialog controls.
-    unsafe {
+    let text = unsafe {
         set_text(hwnd, ID_VALUE, &value);
         set_text(hwnd, ID_HELP, &help);
-        enable(hwnd, ID_VALUE, writable);
-        enable(hwnd, ID_SET, writable);
-    }
+        enable(hwnd, ID_VALUE, editable.is_some());
+        enable(hwnd, ID_SET, editable.is_some());
+        typed_text(hwnd).unwrap_or(value)
+    };
+    *lock(&state.shown) = Shown { editable, text };
 }
 
+/// Show a message box and return the id of the button that closed it.
+///
 /// # Safety
 /// `hwnd` must be a window handle or null.
-unsafe fn message(hwnd: HWND, text: &str, caption: &str, style: u32) {
+unsafe fn message(hwnd: HWND, text: &str, caption: &str, style: u32) -> i32 {
     let text = wide(text);
     let caption = wide(caption);
     // SAFETY: NUL-terminated buffers that outlive the call.
-    unsafe { MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), style) };
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), style) }
 }
 
+/// The text in the edit field, or `None` when it is longer than any value.
+///
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn typed_text(hwnd: HWND) -> Option<String> {
+    let mut buffer = [0u16; 512];
+    // SAFETY: buffer of the given length.
+    let len = unsafe { GetDlgItemTextW(hwnd, ID_VALUE, buffer.as_mut_ptr(), buffer.len() as i32) };
+    let len = usize::try_from(len).unwrap_or(0);
+    (len < buffer.len() - 1).then(|| String::from_utf16_lossy(&buffer[..len]))
+}
+
+/// The setting whose edit field holds a text that was typed and not stored.
+///
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn unsaved_setting(hwnd: HWND, state: &PageState) -> Option<&'static str> {
+    let shown = state.shown();
+    // SAFETY: our own dialog.
+    let typed = unsafe { typed_text(hwnd) };
+    shown.editable.filter(|_| typed.as_ref() != Some(&shown.text))
+}
+
+/// Check and store the text of the edit field as the value of the setting it
+/// was shown for. Returns false after telling the user why it was not stored.
+///
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn store_typed(hwnd: HWND, state: &PageState) -> bool {
+    let Some(setting) = state.shown().editable.and_then(def) else {
+        return true;
+    };
+    // SAFETY: our own dialog.
+    let typed = unsafe { typed_text(hwnd) };
+    let refused = match typed {
+        None => Some(("The value is too long.".to_string(), "Invalid value")),
+        Some(text) => match model::check_value(setting, &text) {
+            Err(error) => Some((error, "Invalid value")),
+            Ok(_) => state.save(setting.id, &text).err().map(|error| {
+                (format!("The setting could not be stored: {error}"), "Rongta")
+            }),
+        },
+    };
+    let Some((text, caption)) = refused else {
+        return true;
+    };
+    // SAFETY: our own dialog.
+    unsafe { message(hwnd, &text, caption, MB_OK | MB_ICONWARNING) };
+    false
+}
+
+/// The Set button.
+///
 /// # Safety
 /// `hwnd` must be the page dialog.
 unsafe fn set_selected(hwnd: HWND, state: &PageState) {
     // SAFETY: our own dialog.
-    let index = unsafe { current_index(hwnd) };
-    let Some(id) = selected_id(state, index) else {
-        return;
-    };
-    let Some(port) = state.target.editable_port().filter(|_| state.editable) else {
-        // SAFETY: our own dialog.
-        unsafe { message(hwnd, &state.info_text, "Rongta", MB_OK | MB_ICONWARNING) };
-        return;
-    };
-    if rongta_settings::is_secret(id) {
-        // SAFETY: our own dialog.
-        unsafe {
-            message(
-                hwnd,
-                "This setting is secret and this page never stores it. Use \"Open full tool\" to keep it in your own settings profile; this version cannot send it to the printer.",
-                "Rongta",
-                MB_OK | MB_ICONWARNING,
-            )
-        };
-        return;
-    }
-    let mut buffer = [0u16; 512];
-    // SAFETY: buffer of the given length.
-    let len = unsafe { GetDlgItemTextW(hwnd, ID_VALUE, buffer.as_mut_ptr(), buffer.len() as i32) };
-    let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
-    if len >= buffer.len() - 1 {
-        // SAFETY: our own dialog.
-        unsafe {
-            message(
-                hwnd,
-                "The value is too long.",
-                "Invalid value",
-                MB_OK | MB_ICONWARNING,
-            )
-        };
-        return;
-    }
-    let text = String::from_utf16_lossy(&buffer[..len]);
-    if let Err(error) = parse_value(id, &text) {
-        // SAFETY: our own dialog.
-        unsafe { message(hwnd, &error, "Invalid value", MB_OK | MB_ICONWARNING) };
-        return;
-    }
-    match rongta_app::save_port_setting(&rongta_app::default_settings_dir(), port, id, &text) {
-        // SAFETY: our own dialog.
-        Ok(_) => unsafe { refresh_list(hwnd, state, index) },
-        Err(error) => {
-            let text = format!("The setting could not be stored: {error}");
-            // SAFETY: our own dialog.
-            unsafe { message(hwnd, &text, "Rongta", MB_OK | MB_ICONWARNING) };
+    unsafe {
+        if store_typed(hwnd, state) {
+            refresh_list(hwnd, state, current_index(hwnd));
         }
+    }
+}
+
+/// Another row was selected. A value that was typed for the row before is
+/// stored or dropped as the user decides, never dropped silently.
+///
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn selection_changed(hwnd: HWND, state: &PageState) {
+    // SAFETY: our own dialog.
+    unsafe {
+        let Some(setting) = unsaved_setting(hwnd, state).and_then(def) else {
+            show_selected(hwnd, state, state.load().as_ref());
+            return;
+        };
+        let question = format!("Save the value you typed for \"{}\"?", setting.label);
+        if message(hwnd, &question, "Rongta", MB_YESNO | MB_ICONQUESTION) != IDYES {
+            show_selected(hwnd, state, state.load().as_ref());
+        } else if store_typed(hwnd, state) {
+            refresh_list(hwnd, state, current_index(hwnd));
+        } else {
+            // Back to the row of the refused value, which is still in the
+            // edit field. This sends no LBN_SELCHANGE.
+            let row = lock(&state.ids).iter().position(|id| *id == setting.id);
+            SendDlgItemMessageW(hwnd, ID_LIST, LB_SETCURSEL, row.unwrap_or(0), 0);
+        }
+    }
+}
+
+/// The sheet's OK or Apply button (`PSN_APPLY`): store a value that was typed
+/// without pressing Set. Returns false when it was refused, so that the sheet
+/// must stay open.
+///
+/// # Safety
+/// `hwnd` must be the page dialog.
+unsafe fn apply_page(hwnd: HWND, state: &PageState) -> bool {
+    // SAFETY: our own dialog.
+    unsafe {
+        if unsaved_setting(hwnd, state).is_none() {
+            return true;
+        }
+        let stored = store_typed(hwnd, state);
+        if stored {
+            refresh_list(hwnd, state, current_index(hwnd));
+        }
+        stored
     }
 }
 
@@ -1245,7 +1441,7 @@ unsafe fn handle_message(hwnd: HWND, message_id: u32, wparam: WPARAM, lparam: LP
             unsafe {
                 match (id, code) {
                     (ID_LIST, LBN_SELCHANGE) => {
-                        load_selected(hwnd, &state);
+                        selection_changed(hwnd, &state);
                         1
                     }
                     (ID_SET, BN_CLICKED) => {
@@ -1261,6 +1457,23 @@ unsafe fn handle_message(hwnd: HWND, message_id: u32, wparam: WPARAM, lparam: LP
                 }
             }
         }
+        WM_NOTIFY => {
+            let header = lparam as *const NMHDR;
+            // SAFETY: WM_NOTIFY carries a readable NMHDR.
+            if header.is_null() || unsafe { addr_of!((*header).code).read_unaligned() } != PSN_APPLY {
+                return 0;
+            }
+            // SAFETY: our dialog; `state` is kept alive by the Arc.
+            let applied = unsafe { window_page(hwnd).is_none_or(|state| apply_page(hwnd, &state)) };
+            if applied {
+                return 0;
+            }
+            // The sheet stays open and shows this page, where the refused
+            // value is. `as _`: the value is an i32 on 32-bit Windows.
+            // SAFETY: our dialog, which has this slot.
+            unsafe { SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, PSNRET_INVALID as _) };
+            1
+        }
         WM_DESTROY => {
             // The page entry itself is owned by the CPSUI callback and
             // removed at PROPSHEETUI_REASON_DESTROY.
@@ -1271,3 +1484,6 @@ unsafe fn handle_message(hwnd: HWND, message_id: u32, wparam: WPARAM, lparam: LP
         _ => 0,
     }
 }
+
+#[cfg(test)]
+mod tests;

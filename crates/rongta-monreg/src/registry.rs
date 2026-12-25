@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Registry::{
     KEY_SET_VALUE, KEY_WRITE, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK,
 };
 
-pub use crate::{PortConfig, MONITOR_KEY};
+pub use crate::MONITOR_KEY;
 
 /// Largest string value read or written (bytes, including the terminator).
 const MAX_STRING_BYTES: u32 = 8 * 1024;
@@ -168,14 +168,7 @@ fn key_trusted(key: &Key) -> io::Result<bool> {
 }
 
 fn untrusted_store() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            r"HKLM\{} can be changed by accounts other than SYSTEM and Administrators, so it \
-              is not used. Delete it as an administrator and run install again",
-            crate::STORE_KEY
-        ),
-    )
+    io::Error::new(io::ErrorKind::PermissionDenied, crate::untrusted_store_message())
 }
 
 /// Create the store root with [`crate::STORE_SDDL`].

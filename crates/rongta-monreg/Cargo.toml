@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Port-name and setting validators and the HKLM\\SOFTWARE\\wrongta store (USB ID opt-in)"
+description = "Port-name validators and the HKLM\\SOFTWARE\\wrongta store (USB ID opt-in)"
 
 # Plain rlib with no exported symbols.
 [lib]

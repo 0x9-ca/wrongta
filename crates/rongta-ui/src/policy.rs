@@ -9,13 +9,15 @@ pub enum PortTarget {
     Single(String),
     /// The queue prints to several ports (printer pooling). Settings are per
     /// port, so the page does not guess which one to change. Holds the
-    /// RongtaUSB ports of the pool (may be empty).
+    /// ports of the pool that have a `RongtaUSB PORT:` name (may be empty).
+    /// Windows' own USB ports are left out: naming the printer on each takes
+    /// a USB enumeration, and the page has no use for the names.
     Pooled(Vec<String>),
     /// The queue's port is not a `RongtaUSB PORT:` name (`USB001`, `LPT1:`,
     /// a TCP/IP port, ...).
     NotRongta(String),
     /// The queue is a connection to a printer shared by another computer:
-    /// settings in this machine's registry would have no effect.
+    /// the settings profiles of this computer belong to its own printers.
     Remote,
     /// The port could not be determined.
     Unknown,
@@ -39,9 +41,17 @@ impl PortTarget {
             PortTarget::Pooled(_) => format!(
                 "{printer} prints to several ports. Edit the settings of each port with the full tool."
             ),
-            PortTarget::NotRongta(port) => format!(
-                "{printer} uses port {port}, and no connected Rongta printer was found on it. Read only."
-            ),
+            PortTarget::NotRongta(port) => {
+                // Another kind of port never gets a printer this page knows.
+                let hint = if is_valid_usb_port(port) {
+                    " Switch the printer on and open this page again to see its settings."
+                } else {
+                    ""
+                };
+                format!(
+                    "{printer} uses port {port}, and no connected Rongta printer was found on it.{hint}"
+                )
+            }
             PortTarget::Remote => format!(
                 "{printer} is shared by another computer. Change its settings on that computer."
             ),
@@ -80,22 +90,21 @@ pub fn classify_port_with(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
-    let settings_key = |port: &str| -> Option<String> {
-        if is_valid_port_name(port) {
-            Some(port.to_string())
-        } else if is_valid_usb_port(port) {
-            resolve_usb(port).filter(|key| is_valid_port_name(key))
-        } else {
-            None
-        }
-    };
+    let own_name = |port: &str| is_valid_port_name(port).then(|| port.to_string());
     match ports.as_slice() {
         [] => PortTarget::Unknown,
-        [port] => match settings_key(port) {
-            Some(key) => PortTarget::Single(key),
-            None => PortTarget::NotRongta((*port).to_string()),
-        },
-        many => PortTarget::Pooled(many.iter().filter_map(|p| settings_key(p)).collect()),
+        [port] => {
+            let on_usb_port = || {
+                is_valid_usb_port(port)
+                    .then(|| resolve_usb(port))?
+                    .filter(|key| is_valid_port_name(key))
+            };
+            match own_name(port).or_else(on_usb_port) {
+                Some(key) => PortTarget::Single(key),
+                None => PortTarget::NotRongta((*port).to_string()),
+            }
+        }
+        many => PortTarget::Pooled(many.iter().filter_map(|p| own_name(p)).collect()),
     }
 }
 
@@ -124,13 +133,32 @@ mod usb_port_tests {
             PortTarget::NotRongta("LPT1:".to_string())
         );
         assert_eq!(
-            classify_port_with("Receipt", "USB001,USB003", resolve),
-            PortTarget::Pooled(vec![KEY.to_string()])
-        );
-        assert_eq!(
             classify_port_with(r"\\server\Receipt", "USB001", resolve),
             PortTarget::Remote
         );
+    }
+
+    #[test]
+    fn a_pool_is_classified_without_looking_up_its_usb_ports() {
+        // Each lookup lists all USB printers and can take seconds.
+        let never = |port: &str| -> Option<String> { panic!("{port} was looked up") };
+        assert_eq!(
+            classify_port_with("Receipt", "USB001,USB003", never),
+            PortTarget::Pooled(Vec::new())
+        );
+        assert_eq!(
+            classify_port_with("Receipt", &format!("USB001,{KEY}"), never),
+            PortTarget::Pooled(vec![KEY.to_string()])
+        );
+    }
+
+    #[test]
+    fn only_a_usb_port_can_get_a_printer_by_switching_it_on() {
+        let describe = |port: &str| PortTarget::NotRongta(port.into()).describe("Receipt");
+        assert!(describe("USB001").contains("Switch the printer on"));
+        for port in ["LPT1:", "192.168.1.5", "FILE:"] {
+            assert!(!describe(port).contains("Switch"), "{port}");
+        }
     }
 
     #[test]

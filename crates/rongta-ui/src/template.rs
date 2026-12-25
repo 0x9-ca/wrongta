@@ -24,10 +24,21 @@ const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const DS_SETFONT: u32 = 0x40;
+/// Without it a static control shows `&` as an underline below the next
+/// character. Port names (`ID-5&2a5d1e1&0&2`) and queue names contain it.
+const SS_NOPREFIX: u32 = 0x0080;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const LBS_NOTIFY: u32 = 0x0001;
 const LBS_HASSTRINGS: u32 = 0x0040;
 const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
+
+/// Height of the page. Dialog units: an average character is 4 wide and a
+/// line of text is 8 high.
+const PAGE_HEIGHT: i16 = 232;
+/// Size of the help text ([`ID_HELP`]), which has to hold the longest text of
+/// `model::help_text`.
+pub const HELP_WIDTH: i16 = 286;
+pub const HELP_HEIGHT: i16 = 48;
 
 struct Builder(Vec<u8>);
 
@@ -93,14 +104,14 @@ pub fn build_dialog() -> Vec<u8> {
     b.i16(0);
     b.i16(0);
     b.i16(300);
-    b.i16(210);
+    b.i16(PAGE_HEIGHT);
     b.u16(0); // no menu
     b.u16(0); // default window class
     b.wstr(""); // title comes from PROPSHEETPAGEW.pszTitle
     b.u16(9); // font size
     b.wstr("Segoe UI");
 
-    let static_style = WS_CHILD | WS_VISIBLE;
+    let static_style = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
     let button_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
     b.item(
         static_style,
@@ -151,7 +162,16 @@ pub fn build_dialog() -> Vec<u8> {
         BUTTON,
         "Open full tool",
     );
-    b.item(static_style, 7, 178, 286, 26, ID_HELP, STATIC, "");
+    b.item(
+        static_style,
+        7,
+        178,
+        HELP_WIDTH,
+        HELP_HEIGHT,
+        ID_HELP,
+        STATIC,
+        "",
+    );
     b.0
 }
 
@@ -206,9 +226,8 @@ mod tests {
         assert_eq!(read_u32(&data, &mut at), 0);
         let count = read_u16(&data, &mut at);
         assert_eq!(count, 7);
-        for _ in 0..4 {
-            read_u16(&data, &mut at);
-        }
+        let rect = |at: &mut usize| [(); 4].map(|()| read_u16(&data, at));
+        let [_, _, page_width, page_height] = rect(&mut at);
         assert_eq!(read_u16(&data, &mut at), 0); // menu
         assert_eq!(read_u16(&data, &mut at), 0); // class
         assert_eq!(read_wstr(&data, &mut at), "");
@@ -220,14 +239,14 @@ mod tests {
             while !at.is_multiple_of(4) {
                 read_u16(&data, &mut at);
             }
-            read_u32(&data, &mut at); // style
+            let style = read_u32(&data, &mut at);
             read_u32(&data, &mut at); // ex style
-            for _ in 0..4 {
-                read_u16(&data, &mut at);
-            }
+            let [x, y, width, height] = rect(&mut at);
+            assert!(x + width <= page_width && y + height <= page_height);
             ids.push(read_u16(&data, &mut at) as i32);
             assert_eq!(read_u16(&data, &mut at), 0xFFFF);
-            read_u16(&data, &mut at); // class atom
+            let class = read_u16(&data, &mut at);
+            assert!(class != STATIC || style & SS_NOPREFIX != 0);
             read_wstr(&data, &mut at);
             assert_eq!(read_u16(&data, &mut at), 0); // creation data
         }

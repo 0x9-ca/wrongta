@@ -1,5 +1,5 @@
-//! Port-name and setting validators, the monitor constants and the
-//! registry store under `HKLM\SOFTWARE\wrongta`.
+//! Port-name validators, the names of the old port monitor and the registry
+//! store under `HKLM\SOFTWARE\wrongta`.
 //!
 //! The port monitor of earlier versions (`rongta_mon.dll`) is gone from
 //! this project. Its name and DLL name stay here so the installer can
@@ -19,14 +19,9 @@
 //! ```
 //!
 //! The settings of the app live in each user's INI files
-//! (`%APPDATA%\Wrongta`). Port names must be well-formed RongtaUSB port
-//! names ([`is_valid_port_name`]) and secret settings (such as the Wi-Fi
-//! key) are never written, returned or listed.
-
-use std::fmt;
+//! (`%APPDATA%\Wrongta`), not here.
 
 use rongta_settings::SettingValue;
-use rongta_usb::DeviceId;
 
 pub use rongta_usb::PORT_PREFIX;
 
@@ -43,45 +38,10 @@ pub const MONITOR_DLL: &str = "rongta_mon.dll";
 /// [`MONITOR_NAME`], the name used when the monitor is registered.
 pub const MONITOR_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor";
-/// Port description shown by the spooler UI.
-pub const PORT_DESCRIPTION: &str = "Rongta USB Printer Port";
-
-/// I/O timeout used when a port has no (valid) `Timeout` value.
-pub const DEFAULT_TIMEOUT_MS: u32 = 3000;
-/// Shortest accepted I/O timeout.
-pub const MIN_TIMEOUT_MS: u32 = 100;
-/// Longest accepted I/O timeout. The spooler's port thread blocks for at
-/// most this long on a stalled printer.
-pub const MAX_TIMEOUT_MS: u32 = 120_000;
 
 /// Longest accepted port name (characters). Generated names are at most
 /// `PORT_PREFIX` + `ID-` + `MAX_INSTANCE_TOKEN_LEN` characters long.
 pub const MAX_PORT_NAME_LEN: usize = 200;
-/// Longest accepted device interface path (characters).
-pub const MAX_DEVICE_PATH_LEN: usize = 1024;
-
-/// Stored configuration of one port.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PortConfig {
-    /// Display form of a [`DeviceId`] (`serial:...` / `instance:...`).
-    pub identity: Option<String>,
-    /// Device interface path recorded when the port was created.
-    pub device_path: Option<String>,
-    /// I/O timeout in milliseconds.
-    pub timeout_ms: Option<u32>,
-}
-
-impl PortConfig {
-    /// The stored identity, parsed (see [`parse_identity`]).
-    pub fn device_id(&self) -> Option<DeviceId> {
-        self.identity.as_deref().and_then(parse_identity)
-    }
-
-    /// The I/O timeout to use (see [`clamp_timeout_ms`]).
-    pub fn effective_timeout_ms(&self) -> u32 {
-        clamp_timeout_ms(self.timeout_ms)
-    }
-}
 
 /// Characters allowed in the part of a port name after [`PORT_PREFIX`].
 ///
@@ -96,17 +56,16 @@ fn is_port_token_char(c: char) -> bool {
 /// [`PORT_PREFIX`], then a non-empty token of the port alphabet, at most
 /// [`MAX_PORT_NAME_LEN`] characters in total.
 ///
-/// Port names are used as registry key names, so this is checked before any
-/// registry access.
+/// Port names are used in the names of profile files, and development builds
+/// used them as registry key names.
 pub fn is_valid_port_name(name: &str) -> bool {
     port_token(name).is_some()
 }
 
-/// Registry key (below `HKEY_LOCAL_MACHINE`) that holds the printer
-/// records and settings. It lives outside the spooler's `Monitors` key:
-/// queues print through Windows' own USB port monitor, no port monitor of
-/// this project is registered, and the vendor's monitor uses the
-/// [`MONITOR_KEY`] name.
+/// Registry key (below `HKEY_LOCAL_MACHINE`) that holds the list of allowed
+/// USB IDs. It lives outside the spooler's `Monitors` key: queues print
+/// through Windows' own USB port monitor, no port monitor of this project is
+/// registered, and the vendor's monitor uses the [`MONITOR_KEY`] name.
 pub const STORE_KEY: &str = r"SOFTWARE\wrongta";
 
 /// Security descriptor [`STORE_KEY`] is created with: owner Administrators,
@@ -156,6 +115,14 @@ pub fn store_acl_trusted(owner: &str, dacl: Option<&[StoreAce]>) -> bool {
         })
 }
 
+/// Why the store is not used when [`store_acl_trusted`] refuses its key.
+pub fn untrusted_store_message() -> String {
+    format!(
+        "HKLM\\{STORE_KEY} can be changed by accounts other than SYSTEM and Administrators, so \
+         it is not used. Delete it as an administrator and run install again"
+    )
+}
+
 #[cfg(test)]
 mod store_acl_tests {
     use super::*;
@@ -191,6 +158,15 @@ mod store_acl_tests {
         assert!(!store_acl_trusted("S-1-5-18", Some(&generic)));
         assert!(!store_acl_trusted("S-1-5-21-1-2-3-1001", Some(&[])));
         assert!(!store_acl_trusted("S-1-5-18", None));
+    }
+
+    #[test]
+    fn the_message_about_an_untrusted_store_is_one_line() {
+        let text = untrusted_store_message();
+        assert!(text.starts_with(r"HKLM\SOFTWARE\wrongta can be changed by "), "{text}");
+        assert!(!text.contains('\n') && !text.contains("  "), "{text}");
+        // Its only backslashes are those of the key.
+        assert_eq!(text.matches('\\').count(), 2, "{text}");
     }
 
     #[test]
@@ -278,94 +254,8 @@ pub fn port_token(name: &str) -> Option<&str> {
     (!token.is_empty() && token.chars().all(is_port_token_char)).then_some(token)
 }
 
-/// The identity encoded in a port name (`SN-<serial>` or `ID-<instance>`).
-pub fn identity_from_port_name(name: &str) -> Option<DeviceId> {
-    let token = port_token(name)?;
-    if let Some(serial) = token.strip_prefix("SN-").filter(|s| !s.is_empty()) {
-        Some(DeviceId::serial(serial))
-    } else {
-        token
-            .strip_prefix("ID-")
-            .filter(|s| !s.is_empty())
-            .map(DeviceId::instance)
-    }
-}
-
-/// Parse a stored identity: the `serial:`/`instance:` display form, or a
-/// bare legacy value, which earlier versions stored for instance paths.
-pub fn parse_identity(stored: &str) -> Option<DeviceId> {
-    if stored.chars().any(char::is_control) {
-        return None;
-    }
-    match stored.parse::<DeviceId>() {
-        Ok(id) => Some(id),
-        Err(_) if stored.starts_with("serial:") || stored.starts_with("instance:") => None,
-        Err(_) if !stored.trim().is_empty() => Some(DeviceId::instance(stored.trim())),
-        Err(_) => None,
-    }
-}
-
-/// The timeout to use for a stored value: missing values get
-/// [`DEFAULT_TIMEOUT_MS`], anything else is clamped to
-/// `MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS` (so neither 0 nor `INFINITE`).
-pub fn clamp_timeout_ms(stored: Option<u32>) -> u32 {
-    stored
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
-}
-
-/// True when `path` looks like a device interface path (`\\?\...`): no
-/// further backslash (so no `GLOBALROOT` or file system paths), no `/`, no
-/// control characters, at most [`MAX_DEVICE_PATH_LEN`] characters.
-pub fn is_valid_device_path(path: &str) -> bool {
-    if path.chars().count() > MAX_DEVICE_PATH_LEN {
-        return false;
-    }
-    let Some(rest) = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix(r"\\.\"))
-    else {
-        return false;
-    };
-    !rest.is_empty()
-        && !rest
-            .chars()
-            .any(|c| c == '\\' || c == '/' || c.is_control() || c.is_whitespace())
-}
-
-/// Why a setting cannot be stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SettingError {
-    /// No setting with this id exists.
-    Unknown(String),
-    /// The setting is secret and is never persisted in the registry.
-    Secret(String),
-    /// The setting is kept in the Windows queue (print ticket or printer
-    /// property) and is never persisted in the registry.
-    InQueue(String),
-    /// The value failed validation.
-    Invalid(String),
-}
-
-impl fmt::Display for SettingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SettingError::Unknown(id) => write!(f, "unknown setting {id}"),
-            SettingError::Secret(id) => {
-                write!(f, "{id} is secret and is not stored in the registry")
-            }
-            SettingError::InQueue(id) => {
-                write!(f, "{id} is kept in the Windows printer settings of the queue, not in the registry")
-            }
-            SettingError::Invalid(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for SettingError {}
-
-/// Registry text of a setting value: toggles as `1`/`0`, numbers in
-/// decimal, text verbatim.
+/// Text form of a setting value: toggles as `1`/`0`, numbers in decimal,
+/// text verbatim. [`rongta_settings::parse_value`] reads it back.
 pub fn setting_text(value: &SettingValue) -> String {
     match value {
         SettingValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
@@ -375,27 +265,10 @@ pub fn setting_text(value: &SettingValue) -> String {
     }
 }
 
-/// Validate a setting for storage and return its canonical registry text.
-///
-/// Rejects unknown ids, secret settings, queue settings
-/// ([`rongta_settings::SettingDef::in_queue`]) and values that do not pass
-/// [`rongta_settings::parse_value`].
-pub fn canonical_setting(id: &str, raw: &str) -> Result<String, SettingError> {
-    let def = rongta_settings::def(id).ok_or_else(|| SettingError::Unknown(id.to_string()))?;
-    if def.is_secret() {
-        return Err(SettingError::Secret(id.to_string()));
-    }
-    if def.in_queue() {
-        return Err(SettingError::InQueue(id.to_string()));
-    }
-    rongta_settings::parse_value(id, raw)
-        .map(|value| setting_text(&value))
-        .map_err(SettingError::Invalid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rongta_usb::DeviceId;
 
     #[test]
     fn port_names_are_validated() {
@@ -437,110 +310,6 @@ mod tests {
         ] {
             let name = id.port_name();
             assert!(is_valid_port_name(&name), "{name}");
-            assert_eq!(identity_from_port_name(&name), Some(id.clone()));
-        }
-    }
-
-    #[test]
-    fn identity_from_port_name_needs_a_kind() {
-        assert_eq!(identity_from_port_name("RongtaUSB PORT:1"), None);
-        assert_eq!(identity_from_port_name("RongtaUSB PORT:SN-"), None);
-        assert_eq!(identity_from_port_name("LPT1:"), None);
-    }
-
-    #[test]
-    fn stored_identities_parse() {
-        assert_eq!(parse_identity("serial:ABC"), Some(DeviceId::serial("ABC")));
-        assert_eq!(
-            parse_identity("instance:5&1&0&2"),
-            Some(DeviceId::instance("5&1&0&2"))
-        );
-        // Legacy bare instance path.
-        assert_eq!(
-            parse_identity("5&1&0&2"),
-            Some(DeviceId::instance("5&1&0&2"))
-        );
-        assert_eq!(parse_identity("serial:"), None);
-        assert_eq!(parse_identity(""), None);
-        assert_eq!(parse_identity("serial:A\u{1}"), None);
-    }
-
-    #[test]
-    fn timeouts_are_clamped() {
-        assert_eq!(clamp_timeout_ms(None), DEFAULT_TIMEOUT_MS);
-        assert_eq!(clamp_timeout_ms(Some(0)), MIN_TIMEOUT_MS);
-        assert_eq!(clamp_timeout_ms(Some(u32::MAX)), MAX_TIMEOUT_MS);
-        assert_eq!(clamp_timeout_ms(Some(5000)), 5000);
-        let cfg = PortConfig {
-            timeout_ms: Some(u32::MAX),
-            ..Default::default()
-        };
-        assert_eq!(cfg.effective_timeout_ms(), MAX_TIMEOUT_MS);
-    }
-
-    #[test]
-    fn device_paths_are_validated() {
-        assert!(is_valid_device_path(
-            r"\\?\usb#vid_0dd4&pid_0285#5&2a5d1e1&0&2#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
-        ));
-        for bad in [
-            "",
-            r"\\?\",
-            r"C:\Windows\x",
-            r"\\?\GLOBALROOT\Device\Harddisk0",
-            r"\\?\C:\x",
-            "\\\\?\\usb#a\u{0}b",
-            r"\\server\share",
-        ] {
-            assert!(!is_valid_device_path(bad), "{bad:?}");
-        }
-        assert!(!is_valid_device_path(&format!(r"\\?\{}", "a".repeat(2000))));
-    }
-
-    #[test]
-    fn settings_are_canonical_and_never_secret() {
-        // Find a toggle, a number/enum and a secret in the shared table.
-        let toggle = rongta_settings::SETTING_DEFS
-            .iter()
-            .find(|d| matches!(d.kind, rongta_settings::Kind::Toggle) && !d.in_queue())
-            .expect("a toggle setting");
-        // Queue settings are refused whatever the value, and retired keys
-        // are unknown.
-        for id in ["chinese_mode", "panel_buttons", "code_page", "feed_mm"] {
-            assert_eq!(
-                canonical_setting(id, "1"),
-                Err(SettingError::InQueue(id.to_string()))
-            );
-        }
-        assert!(matches!(
-            canonical_setting("feed_lines", "3"),
-            Err(SettingError::Unknown(_))
-        ));
-        assert_eq!(canonical_setting(toggle.id, "on").unwrap(), "1");
-        assert_eq!(canonical_setting(toggle.id, "0").unwrap(), "0");
-        assert!(matches!(
-            canonical_setting(toggle.id, "maybe"),
-            Err(SettingError::Invalid(_))
-        ));
-
-        let secret = rongta_settings::SETTING_DEFS
-            .iter()
-            .find(|d| d.is_secret())
-            .expect("a secret setting");
-        assert_eq!(
-            canonical_setting(secret.id, "hunter22"),
-            Err(SettingError::Secret(secret.id.to_string()))
-        );
-        assert!(matches!(
-            canonical_setting("no_such_setting", "1"),
-            Err(SettingError::Unknown(_))
-        ));
-
-        if let Some(text) = rongta_settings::SETTING_DEFS
-            .iter()
-            .find(|d| matches!(d.kind, rongta_settings::Kind::Text { .. }) && !d.is_secret())
-        {
-            assert!(canonical_setting(text.id, "bad\u{1}value").is_err());
         }
     }
 
@@ -586,7 +355,11 @@ mod monitor_dll_tests {
 /// read the source: they fail when someone adds a writer.
 #[cfg(test)]
 mod no_ports_writer_tests {
-    const REGISTRY: &str = include_str!("registry.rs");
+    /// The source of the registry module, with LF line endings also when git
+    /// checked it out with CRLF.
+    fn registry() -> String {
+        include_str!("registry.rs").replace("\r\n", "\n")
+    }
 
     /// The functions of `source` as (name, text), split at top-level `fn`.
     fn functions(source: &str) -> Vec<(String, String)> {
@@ -606,9 +379,57 @@ mod no_ports_writer_tests {
             .collect()
     }
 
+    /// `functions` does not see a function inside an `impl` or one that is
+    /// `unsafe` or `pub(crate)`, so the calls that write are also counted in
+    /// the whole file, and the calls nobody uses must not occur at all.
+    #[test]
+    fn no_other_call_in_the_file_writes() {
+        let source = registry();
+        for (call, count) in [
+            ("RegCreateKeyExW(", 2),
+            ("RegSetValueExW(", 1),
+            ("RegDeleteTreeW(", 1),
+            ("RegDeleteValueW(", 1),
+        ] {
+            assert_eq!(source.matches(call).count(), count, "{call}");
+        }
+        for call in [
+            "RegCreateKeyW",
+            "RegCreateKeyTransactedW",
+            "RegSetValueW",
+            "RegSetKeyValueW",
+            "RegDeleteKeyW",
+            "RegDeleteKeyExW",
+            "RegDeleteKeyValueW",
+            "RegRenameKey",
+            "RegCopyTreeW",
+            "RegRestoreKeyW",
+            "RegReplaceKeyW",
+            "NtDeleteKey",
+            "NtSetValueKey",
+        ] {
+            assert!(!source.contains(call), "{call}");
+        }
+        // No alias hides a call from the counts, and no other module brings
+        // its own.
+        assert!(!source.contains(" as Reg"));
+        for other in [include_str!("legacy.rs"), include_str!("monitor_secrets.rs")] {
+            assert!(!other.contains("windows_sys"));
+        }
+    }
+
+    #[test]
+    fn a_checkout_with_crlf_reads_the_same() {
+        let source = registry();
+        assert!(!source.contains('\r'));
+        let crlf = source.replace('\n', "\r\n").replace("\r\n", "\n");
+        assert_eq!(functions(&crlf).len(), functions(&source).len());
+    }
+
     #[test]
     fn only_the_store_root_itself_can_be_created() {
-        let fns = functions(REGISTRY);
+        let source = registry();
+        let fns = functions(&source);
         assert!(fns.len() > 10, "split failed: {}", fns.len());
         let creators = calling(&fns, "RegCreateKeyExW(");
         assert_eq!(creators, vec!["create_store_root", "create_root_key"]);
@@ -619,27 +440,27 @@ mod no_ports_writer_tests {
             }
         }
         // create_root_key takes no sub key, and only the opt-in list uses it.
-        assert!(REGISTRY.contains("fn create_root_key() -> io::Result<Key>"));
+        assert!(source.contains("fn create_root_key() -> io::Result<Key>"));
         assert_eq!(calling(&fns, "create_root_key("), vec!["create_root_key", "save_opt_in_ids"]);
         // Sub keys are only ever opened (RegOpenKeyExW cannot create).
         assert_eq!(calling(&fns, "monitor_path(sub)"), vec!["open_key"]);
-        assert!(!REGISTRY.contains("monitor_path(Some"));
+        assert!(!source.contains("monitor_path(Some"));
     }
 
     #[test]
     fn the_only_value_written_is_the_usb_id_opt_in() {
-        let fns = functions(REGISTRY);
+        let source = registry();
+        let fns = functions(&source);
         assert_eq!(calling(&fns, "RegSetValueExW("), vec!["write_value"]);
         assert_eq!(calling(&fns, "write_value("), vec!["write_value", "save_opt_in_ids"]);
         assert_eq!(calling(&fns, "RegDeleteValueW("), vec!["delete_value"]);
-        assert_eq!(REGISTRY.matches("RegDeleteValueW(").count(), 1);
         assert_eq!(
             calling(&fns, "delete_value("),
             vec!["delete_value", "save_opt_in_ids", "delete_monitor_secret"]
         );
         // Both stores use the same constant for the Ports sub key.
         assert!(calling(&fns, "\"Ports\"").is_empty());
-        assert!(REGISTRY.contains("const PORTS: &str = \"Ports\";"));
+        assert!(source.contains("const PORTS: &str = \"Ports\";"));
         assert_eq!(
             calling(&fns, "wide(PORTS)"),
             vec!["open_ports_no_follow", "delete_ports_key", "open_monitor_ports"]
