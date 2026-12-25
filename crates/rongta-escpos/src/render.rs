@@ -45,6 +45,9 @@ const MAX_ITEMS_PER_LINE: usize = 256;
 const CUT_ROWS: usize = 3;
 /// Different notes kept for one page.
 const MAX_NOTES: usize = 100;
+/// Images and codes named in the text. One that is printed takes at least
+/// one row, so only streams with many that are not printed reach this.
+const MAX_LABELS: usize = DEFAULT_MAX_ROWS;
 
 /// What to assume about the printer.
 #[derive(Debug, Clone)]
@@ -341,6 +344,8 @@ struct Renderer<'a> {
     /// Shapes drawn so far.
     glyphs: HashMap<(char, Font), Glyph>,
     text: String,
+    /// Images and codes named in `text`.
+    labels: usize,
     notes: Vec<Note>,
     cuts: Vec<usize>,
     offset: usize,
@@ -358,6 +363,7 @@ impl<'a> Renderer<'a> {
             logos: options.logos.clone(),
             glyphs: HashMap::new(),
             text: String::new(),
+            labels: 0,
             notes: Vec::new(),
             cuts: Vec::new(),
             offset: 0,
@@ -824,13 +830,20 @@ impl<'a> Renderer<'a> {
 
     /// A line of its own for an image or code, aligned like it.
     fn label(&mut self, label: &str) {
+        // A code that is not printed moves no paper, so `max_rows` does not
+        // stop a stream full of them.
+        if self.labels == MAX_LABELS {
+            self.note("too many images and codes, the text does not name the rest");
+            return;
+        }
+        self.labels += 1;
         let columns = self.area() / Font::A.cell().0;
         let free = columns.saturating_sub(label.chars().count());
         let indent = match self.modes.align {
             1 => free / 2,
             2 => free,
             _ => 0,
-        } + self.modes.left_margin / Font::A.cell().0;
+        } + self.modes.left_margin.min(self.options.width_dots.into()) / Font::A.cell().0;
         self.text.extend(std::iter::repeat_n(' ', indent));
         self.text.push_str(label);
         self.text.push('\n');
@@ -1531,6 +1544,23 @@ mod tests {
             };
             assert_eq!(render(b"", &options), Err(RenderError::Width(width_dots)));
         }
+    }
+
+    #[test]
+    fn codes_that_are_not_printed_cannot_fill_the_memory() {
+        let invalid = b"\x1Dk\x00\x00";
+        // A margin wider than the paper indents by the paper only.
+        let page = draw(&[b"\x1DL\xFF\xFF", &invalid[..]].concat());
+        let indent = " ".repeat(48);
+        assert_eq!(page.text(), format!("{indent}[UPC-A: invalid data]\n"));
+        assert!(!notes(&page).contains("does not name"));
+
+        let page = draw(&invalid.repeat(MAX_LABELS + 2));
+        assert_eq!(page.text().lines().count(), MAX_LABELS);
+        assert_eq!(page.bitmap().height(), 0);
+        let last = page.notes().last().unwrap();
+        assert!(last.text.contains("does not name the rest"), "{last}");
+        assert_eq!((last.offset, last.count), (MAX_LABELS * 4, 2));
     }
 
     #[test]
