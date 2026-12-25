@@ -53,16 +53,7 @@ impl SettingsFile {
     fn merged_into(&self, current: &PrinterSettings) -> PrinterSettings {
         match &self.content {
             Content::Backup(bundle) => bundle.merged_into(current, Addresses::Restore),
-            Content::Settings(loaded) => {
-                let mut merged = current.clone();
-                for id in &loaded.present {
-                    if let Some(value) = loaded.settings.get(id) {
-                        // It was valid in the file, so it is valid here.
-                        let _ = merged.set(id, value.clone());
-                    }
-                }
-                merged
-            }
+            Content::Settings(loaded) => loaded.merged_into(current),
         }
     }
 }
@@ -124,7 +115,7 @@ pub(super) fn export(profile: &Profile, file: &str, with_secrets: bool) -> Outco
     } else {
         settings.to_ini_without_secrets()
     };
-    crate::files::write(file, &text)?;
+    crate::files::write_to(file, text.as_bytes(), with_secrets)?;
     let left_out = left_out_secrets(settings, with_secrets);
     profile.document();
     output::document(object! { "file" => file, "left_out" => left_out });

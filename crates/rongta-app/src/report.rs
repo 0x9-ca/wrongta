@@ -240,6 +240,9 @@ impl Redaction {
         // Its instance is its address or the name of its queue, which a
         // report shows.
         if !crate::is_usb_printer(printer) {
+            if let Some(queue) = crate::raw_queue::queue_name(printer) {
+                self.add_queue(queue);
+            }
             return;
         }
         self.serials.extend(printer.serial.clone());
@@ -249,6 +252,26 @@ impl Redaction {
         let instance = printer.instance.rsplit('\\').next().unwrap_or_default();
         self.serials
             .extend(rongta_usb::usb_serial_from_instance(instance).map(str::to_string));
+    }
+
+    /// Shorten the serial number in the name of a queue. The installer calls
+    /// it `Rongta <model> (<serial number or device token>)`, and Windows or
+    /// the installer can add more in parentheses. The name stays when the
+    /// printer is switched off, and then nothing else tells its number.
+    pub fn add_queue(&mut self, name: &str) {
+        let Some((_, rest)) = name.strip_prefix("Rongta ").and_then(|n| n.split_once(" (")) else {
+            return;
+        };
+        for part in rest.trim_end_matches(')').split(") (") {
+            let token = ["SN-", "ID-"]
+                .iter()
+                .find_map(|kind| part.strip_prefix(kind))
+                .unwrap_or(part);
+            // A device token has no spaces, unlike `Copy 1`.
+            if !token.contains(' ') {
+                self.serials.push(token.to_string());
+            }
+        }
     }
 
     /// `line` without private data. It should be a single line.
@@ -507,6 +530,9 @@ pub fn build(inputs: &Inputs) -> String {
     let mut redaction = inputs.redaction.clone();
     for printer in &inputs.printers {
         redaction.add_printer(printer);
+    }
+    for entry in inputs.queues.iter().flatten().flatten() {
+        redaction.add_queue(&entry.queue.name);
     }
     let mut w = Writer {
         out: String::new(),
@@ -1096,6 +1122,53 @@ mod tests {
             assert!(text.contains(&line), "{text}");
             assert!(!text.contains("USB ID"), "{text}");
         }
+    }
+
+    #[test]
+    fn queues_of_printers_that_are_switched_off_show_no_serial_number() {
+        use crate::Backend;
+        let names = [
+            ("Rongta RP332 (8H24071200123)", "Rongta RP332 (***0123)"),
+            ("Rongta RP332 (8H24071200124) (2)", "Rongta RP332 (***0124) (2)"),
+            (
+                "Rongta RP332 (8H24071200125) (redirected 3)",
+                "Rongta RP332 (***0125) (redirected 3)",
+            ),
+            ("Rongta 80Series2 (ID-gd100000000000001)", "Rongta 80Series2 (ID-***0001)"),
+            ("Rongta RP80 (SN-8H24071200126)", "Rongta RP80 (SN-***0126)"),
+            // Names that somebody else gave.
+            ("Rongta Receipt 80mm (Copy 1)", "Rongta Receipt 80mm (Copy 1)"),
+            ("Kitchen (Copy 1)", "Kitchen (Copy 1)"),
+            ("Rongta", "Rongta"),
+        ];
+        let mut facts = healthy();
+        let entry = facts.queues.as_mut().unwrap().remove(0);
+        let queues = names.map(|(name, _)| {
+            let mut entry = entry.clone();
+            entry.queue.name = name.into();
+            entry
+        });
+        let text = build(&Inputs {
+            queues: Some(Ok(queues.to_vec())),
+            log: names
+                .map(|(name, _)| LogEntry::info(format!("Saved the settings of {name}.")))
+                .to_vec(),
+            ..Inputs::default()
+        });
+        for (_, shown) in names {
+            assert!(text.contains(&format!("\n{shown}\n")), "{shown}\nin\n{text}");
+            assert!(text.contains(&format!("info: Saved the settings of {shown}.\n")), "{text}");
+        }
+
+        // A queue used as the printer, while Windows does not list its queues.
+        let mut queue = crate::raw_queue::QueueBackend::new(names[0].0.into());
+        let text = build(&Inputs {
+            printers: queue.printers().unwrap(),
+            queues: Some(Err("the spooler is stopped".into())),
+            ..Inputs::default()
+        });
+        assert!(text.contains(names[0].1), "{text}");
+        assert!(!text.contains("8H2407"), "{text}");
     }
 
     #[test]

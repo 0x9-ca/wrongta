@@ -13,11 +13,12 @@ use std::path::Path;
 
 use eframe::egui;
 use egui::RichText;
-use rongta_app::backup::{self, Addresses, Bundle, QueueBackup, QueuePlan, SettingChange};
+use rongta_app::backup::{self, Addresses, Bundle, QueueBackup, QueuePlan};
 use rongta_app::jobs::{self, Queue};
 use rongta_app::printer_props::{self, PrinterProps};
 use rongta_app::queue::{self, QueueSettings, Scope};
-use rongta_app::{net, user_files, App};
+use rongta_app::user_files::{self, Readers};
+use rongta_app::{net, App};
 use rongta_driver::DRIVER_VARIANTS;
 use rongta_settings::ConfigGroup;
 use rongta_usb::UsbPrinter;
@@ -288,7 +289,10 @@ impl CopySetup {
         }
         ui.add_space(4.0);
         ui.label("Or keep it in a file:");
-        let text = || bundle.to_text(with_secrets);
+        let text = || {
+            let readers = Readers::with_secret(with_secrets);
+            (bundle.to_text(with_secrets), readers)
+        };
         self.file
             .show(ui, env, "Save setup", complete, text, actions);
     }
@@ -354,14 +358,13 @@ impl CopySetup {
             next_steps(ui, env, loaded, actions);
             return;
         }
-        let model = printer.model.as_deref().unwrap_or_default();
-        let other = &setup.bundle.model;
-        if !model.is_empty() && !other.is_empty() && !model.eq_ignore_ascii_case(other) {
+        if let Some(model) = setup.bundle.other_model(printer) {
             warn(
                 ui,
                 format!(
-                    "The setup is from the model {other} and this printer is the model {model}. \
-                     Check the paper width before you save."
+                    "The setup is from the model {} and this printer is the model {model}. Check \
+                     the paper width before you save.",
+                    setup.bundle.model
                 ),
             );
         }
@@ -420,7 +423,7 @@ impl CopySetup {
         if ui.add_enabled(env.ready, button).clicked() {
             self.loaded = Some(Loaded {
                 settings: !changes.is_empty(),
-                groups: groups(&changes),
+                groups: backup::changed_groups(&changes).map(ConfigGroup::label).collect(),
                 queue: queue_changed,
                 for_everyone: plan
                     .iter()
@@ -469,15 +472,6 @@ fn change_ui(ui: &mut egui::Ui, label: &str, before: &str, after: &str) {
         hint(ui, "becomes");
         ui.strong(after);
     });
-}
-
-/// The groups of settings kept in the printer that `changes` touches.
-fn groups(changes: &[SettingChange]) -> Vec<&'static str> {
-    ConfigGroup::ALL
-        .into_iter()
-        .filter(|group| changes.iter().any(|c| group.ids().contains(&c.id)))
-        .map(ConfigGroup::label)
-        .collect()
 }
 
 fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded, actions: &mut Vec<PageAction>) {

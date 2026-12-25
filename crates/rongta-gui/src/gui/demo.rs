@@ -41,7 +41,7 @@ impl RongtaGui {
 
 fn state_choice(ui: &mut egui::Ui, sim: &Sim, label: egui::Id) {
     // No printer has this name, so this is the state of all of them.
-    let now = sim.state_of("");
+    let now = sim.state();
     let mut chosen = now;
     egui::ComboBox::from_id_salt("demo_state")
         .selected_text(state_label(now))

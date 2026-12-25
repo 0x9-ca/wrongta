@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::process::Stdio;
 
 use common::{text, Tool, Value};
 
@@ -30,6 +31,12 @@ fn profile(tool: &Tool, name: &str, content: &str) {
     fs::write(tool.settings().join(name), content).unwrap();
 }
 
+/// The number of saved profiles.
+fn profiles(tool: &Tool) -> usize {
+    let files = fs::read_dir(tool.settings()).unwrap();
+    files.filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "ini")).count()
+}
+
 #[test]
 fn a_printer_and_the_default_profile_have_their_own_files() {
     let tool = Tool::new();
@@ -43,8 +50,7 @@ fn a_printer_and_the_default_profile_have_their_own_files() {
     assert!(out.contains("saved the default profile to"), "{out}");
     assert_eq!(tool.ok(&demo(&["get", "density"])), "3\n");
     assert_eq!(tool.ok(&default(&["get", "density"])), "5\n");
-    let files = fs::read_dir(tool.settings()).unwrap().count();
-    assert_eq!(files, 2);
+    assert_eq!(profiles(&tool), 2);
 
     let list = tool.ok(&demo(&["list"]));
     assert!(list.starts_with("profile: ") && list.lines().next().unwrap().contains(DEMO_FILE));
@@ -54,6 +60,29 @@ fn a_printer_and_the_default_profile_have_their_own_files() {
         list.lines().next().unwrap().ends_with("default.ini"),
         "{list}"
     );
+}
+
+#[test]
+fn commands_that_run_at_the_same_moment_lose_no_change() {
+    let tool = Tool::new();
+    let changes = [
+        ("density", "3"),
+        ("network_ip", "10.1.2.3"),
+        ("network_mask", "255.0.0.0"),
+        ("serial_baud", "9600"),
+        ("wifi_ssid", "shop"),
+    ];
+    let runs = changes.map(|(id, value)| {
+        let mut command = tool.command(&demo(&["set", id, value]));
+        command.stdout(Stdio::null()).spawn().unwrap()
+    });
+    for mut run in runs {
+        assert!(run.wait().unwrap().success());
+    }
+    for (id, value) in changes {
+        assert_eq!(tool.ok(&demo(&["get", id])).trim(), value, "{id}");
+    }
+    assert_eq!(profiles(&tool), 1);
 }
 
 #[test]
@@ -197,7 +226,7 @@ fn a_file_that_cannot_be_read_is_never_replaced() {
         tool.fails(&demo(args), 1, DEMO_FILE);
         assert!(path.join("inside").is_dir(), "{args:?}");
     }
-    assert_eq!(fs::read_dir(tool.settings()).unwrap().count(), 1);
+    assert_eq!(profiles(&tool), 1);
 }
 
 #[test]
@@ -352,7 +381,7 @@ fn a_copy_keeps_the_addresses_of_the_other_printer() {
         3,
         "No settings are saved",
     );
-    assert_eq!(fs::read_dir(tool.settings()).unwrap().count(), 1);
+    assert_eq!(profiles(&tool), 1);
     let other = "RongtaUSB_PORT_SN-OTHER.ini";
     profile(&tool, other, "[communication]\nnetwork_ip=10.0.0.2\n");
     let out = tool.ok(&demo(&["copy", "--to", "serial:OTHER"]));

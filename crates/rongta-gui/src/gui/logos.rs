@@ -121,7 +121,7 @@ enum RowAction {
 /// Why stored logos are off (see [`user_files_blocked`]). An upload without
 /// its copies would leave an outdated list.
 ///
-/// [`user_files_blocked`]: crate::pages::files::user_files_blocked
+/// [`user_files_blocked`]: rongta_app::elevate::user_files_blocked
 const LOGOS_BLOCKED: &str = "Wrongta is running as administrator, so it cannot upload or clear logos. The copies are kept in a folder that other programs of this user can change. Close Wrongta and start it normally to manage stored logos.";
 
 impl RongtaGui {
@@ -584,11 +584,10 @@ impl RongtaGui {
                 LogoAction::Upload => "Confirm the upload of this list.",
                 LogoAction::Clear => "Confirm clearing all logos. Clearing also empties this list and deletes the copies saved on this PC.",
             });
-            ui.label(
-                "This operation replaces every logo in the printer, including those stored by other programs. \
-                 Wrongta cannot save them first. Rongta recommends making at most 10 changes a day. \
-                 Keep the printer switched on and Wrongta open until the operation finishes.",
-            );
+            ui.label(format!(
+                "{} Keep the printer switched on and Wrongta open until the operation finishes.",
+                stored_logos::change_warning("the printer")
+            ));
             ui.horizontal_wrapped(|ui| {
                 confirm = ui
                     .add_enabled(enabled, egui::Button::new("Confirm"))

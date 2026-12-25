@@ -384,12 +384,9 @@ impl Emulator {
         self.address
     }
 
-    pub fn state(&self) -> SimState {
-        self.server.state()
-    }
-
     /// Change the reported state, also for open connections.
-    pub fn set_state(&self, state: SimState) {
+    #[cfg(test)]
+    pub(crate) fn set_state(&self, state: SimState) {
         *self
             .server
             .state
@@ -718,7 +715,6 @@ mod tests {
         stream.write_all(b"Receipt\n").unwrap();
         assert_eq!(ask(&mut stream, &[0x10, 4, 1]), 0x12);
         emulator.set_state(SimState::PaperOut);
-        assert_eq!(emulator.state(), SimState::PaperOut);
         assert_eq!(ask(&mut stream, &[0x10, 4, 1]), 0x1A);
         drop(stream);
         let (data, received, reason) = document(&seen);

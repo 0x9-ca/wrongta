@@ -156,7 +156,7 @@ mod tests {
             ("Feed paper", &b"\n\n"[..]),
             ("Cut", b"\x1DV\x01"),
             ("Feed and cut", b"\n\n\x1DV\x01"),
-            // What rongta_app::App::open_drawer and the driver send.
+            // What the driver sends.
             ("Open cash drawer", b"\x1Bp\x00\x19\xFF"),
             ("Beep now", b"\x1BB\x01\x02"),
         ] {

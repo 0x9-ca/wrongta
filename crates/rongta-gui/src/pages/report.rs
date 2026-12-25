@@ -7,6 +7,7 @@
 
 use eframe::egui;
 use rongta_app::report::{self, Inputs};
+use rongta_app::user_files::Readers;
 use rongta_app::{diagnose, App};
 
 use super::files::NewFile;
@@ -142,9 +143,9 @@ impl Report {
                 ok: true,
             });
         }
-        let text = &*text;
+        let text = || (text.clone(), Readers::Usual);
         self.file
-            .show(ui, env, "Save report", true, || text.clone(), actions);
+            .show(ui, env, "Save report", true, text, actions);
     }
 }
 

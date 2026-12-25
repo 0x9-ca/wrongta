@@ -48,15 +48,6 @@ impl Machine {
         }
     }
 
-    /// The `IMAGE_FILE_MACHINE_*` value of this architecture.
-    pub fn image_file_machine(self) -> u16 {
-        match self {
-            Machine::X86 => IMAGE_FILE_MACHINE_I386,
-            Machine::X64 => IMAGE_FILE_MACHINE_AMD64,
-            Machine::Arm64 => IMAGE_FILE_MACHINE_ARM64,
-        }
-    }
-
     /// Spooler environment name (`pEnvironment` of the printing APIs).
     pub fn environment(self) -> &'static str {
         match self {
@@ -197,7 +188,6 @@ mod tests {
             assert_eq!(pe_machine(&mut file).unwrap(), machine);
             assert_eq!(Machine::from_image_file_machine(machine), Some(expected));
             assert!(check_pe_machine(&mut file, expected).is_ok());
-            assert_eq!(expected.image_file_machine(), machine);
         }
     }
 

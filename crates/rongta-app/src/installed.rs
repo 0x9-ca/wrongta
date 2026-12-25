@@ -43,7 +43,7 @@ fn ace_grants_untrusted_write(ace_type: u8, ace_flags: u8, mask: u32, sid: Optio
 #[cfg(windows)]
 pub(crate) use win::{checked_tool, Installed};
 #[cfg(windows)]
-pub use win::{launch_gui, launch_gui_for};
+pub use win::launch_gui_for;
 
 #[cfg(windows)]
 mod win {
@@ -378,10 +378,6 @@ mod win {
         checked(Program::Tool)
     }
 
-    pub fn launch_gui() -> Result<(), String> {
-        launch_gui_for(None)
-    }
-
     /// Whether the program at the absolute path `exe` has version
     /// information. The programs of version 0.4.0 and earlier have none.
     fn has_version_information(exe: &str) -> bool {
@@ -407,9 +403,9 @@ mod win {
         }
     }
 
-    /// [`launch_gui`] with the printer of `port` selected (`--port`). A GUI
-    /// of version 0.4.0 or earlier would exit because it does not know the
-    /// option, so it is started without a selected printer.
+    /// Start the installed GUI, with the printer of `port` selected
+    /// (`--port`). A GUI of version 0.4.0 or earlier would exit because it
+    /// does not know the option, so it is started without a selected printer.
     pub fn launch_gui_for(port: Option<&str>) -> Result<(), String> {
         let mut arguments = super::gui_arguments(port)?;
         let installed = checked(Program::Gui)?;

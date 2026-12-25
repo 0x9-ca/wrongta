@@ -1,6 +1,6 @@
 //! The check of raw data before it goes to a printer.
 
-use rongta_escpos::guard::{inspect, Class, Finding, Policy, Report};
+use rongta_escpos::guard::{inspect, Finding, Policy, Report};
 
 use crate::ask::consent;
 use crate::error::Outcome;
@@ -19,8 +19,8 @@ const MOST: usize = 20;
 pub(crate) fn check_data(target: &Target, data: &[u8], yes: bool) -> Outcome {
     let report = usable(data)?;
     // Asked about first, the user would say yes and get the refusal then.
-    let stored = report.has(Class::Configuration) || report.has(Class::NvWrite);
-    if stored && matches!(target, Target::Host(_) | Target::Queue(_)) {
+    let usb = !matches!(target, Target::Host(_) | Target::Queue(_));
+    if !usb && report.changes_stored_data() {
         let found = lines(&report, Policy::Confirm).join("\n");
         return Err(format!(
             "nothing was sent. Settings and logos stored in a printer can only be changed over \

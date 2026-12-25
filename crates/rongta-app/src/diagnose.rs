@@ -90,6 +90,36 @@ pub struct Facts {
     pub now: i64,
 }
 
+impl Facts {
+    /// A simulated printer on a PC where everything is fine, with one empty
+    /// queue called `queue`. The facts of this PC say nothing about it.
+    pub fn simulated(printer: &str, queue: &str) -> Self {
+        let port = "USB001".to_string();
+        Facts {
+            printer: printer.into(),
+            presence: Presence::Found,
+            network: false,
+            usb_port: Some(port.clone()),
+            serial_conflict: false,
+            blocked_usb_ids: Vec::new(),
+            spooler: Spooler::Running,
+            queues: Ok(vec![QueueFacts {
+                queue: Queue {
+                    name: queue.into(),
+                    driver: "Rongta Receipt 80mm".into(),
+                    ports: vec![port],
+                    ..Queue::default()
+                },
+                jobs: Ok(Vec::new()),
+            }]),
+            default_printer: None,
+            status: StatusFact::NotAsked,
+            elevated: None,
+            now: jobs::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     /// Good to know. Does not keep the printer from printing.
@@ -388,7 +418,7 @@ impl Rules<'_> {
                 "Close the cover until it clicks.",
             );
         }
-        if report.paper.paper_end || report.offline.paper_end {
+        if report.paper_out() {
             problem(
                 "paper-out",
                 "The printer is out of paper",
@@ -447,7 +477,7 @@ impl Rules<'_> {
                 Some(Fix::QueryStatus),
             );
         }
-        if report.paper.near_end && !report.paper.paper_end && !report.offline.paper_end {
+        if report.paper.near_end && !report.paper_out() {
             self.add(
                 Severity::Warning,
                 "paper-near-end",
@@ -979,26 +1009,11 @@ pub fn elevated() -> Option<bool> {
 #[cfg(test)]
 pub(crate) fn healthy() -> Facts {
     Facts {
-        printer: "RongtaUSB PORT:SN-DEMO0001".into(),
-        presence: Presence::Found,
-        network: false,
-        usb_port: Some("USB001".into()),
-        serial_conflict: false,
-        blocked_usb_ids: Vec::new(),
-        spooler: Spooler::Running,
-        queues: Ok(vec![QueueFacts {
-            queue: Queue {
-                name: "Till".into(),
-                driver: "Rongta Receipt 80mm".into(),
-                ports: vec!["USB001".into()],
-                ..Queue::default()
-            },
-            jobs: Ok(Vec::new()),
-        }]),
         default_printer: Some("Till".into()),
         status: StatusFact::Answered(online()),
         elevated: Some(true),
         now: 1_000_000,
+        ..Facts::simulated("RongtaUSB PORT:SN-DEMO0001", "Till")
     }
 }
 

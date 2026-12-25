@@ -543,13 +543,6 @@ impl NvLogo {
         })
     }
 
-    pub fn width_dots(&self) -> u16 {
-        self.x * 8
-    }
-    /// The height includes any white padding.
-    pub fn height_dots(&self) -> u16 {
-        self.y * 8
-    }
     pub fn data_len(&self) -> usize {
         self.data.len()
     }
@@ -842,10 +835,7 @@ mod tests {
         let mut rows = [0; 18];
         rows[17] = 1;
         let large = NvLogo::from_raster(2, &rows).unwrap();
-        assert_eq!(
-            (large.width_dots(), large.height_dots(), large.data_len()),
-            (16, 16, 32)
-        );
+        assert_eq!(large.data_len(), 32);
         let mut expected = vec![
             0x1c, 0x71, 2, 1, 0, 1, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
         ];
@@ -859,7 +849,7 @@ mod tests {
         assert!(NvLogo::from_raster(0, &[0]).is_err());
         assert!(NvLogo::from_raster(1, &[]).is_err());
         assert!(NvLogo::from_raster(2, &[0; 3]).is_err());
-        assert_eq!(NvLogo::from_raster(72, &[0; 72]).unwrap().width_dots(), 576);
+        assert!(NvLogo::from_raster(72, &[0; 72]).is_ok());
         assert!(NvLogo::from_raster(73, &[0; 73]).is_err());
         let tall = NvLogo::from_raster(1, &[0; 2304]).unwrap();
         assert_eq!(&nv_logo_define(&[tall]).unwrap()[3..7], &[1, 0, 32, 1]);

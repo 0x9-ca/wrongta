@@ -215,6 +215,36 @@ fn a_wifi_password_stays_out_of_what_is_shown() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn files_with_a_password_are_for_the_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = Tool::new();
+    let name = |name: &str| tool.file(name).to_str().unwrap().to_owned();
+    let mode = |file: &str| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    let (data, picture, drawn) = (name("qr.bin"), name("qr.png"), name("drawn.png"));
+    let qr = ["qr", "wifi", "Cafe", "--password", "espresso1"];
+    // Others can read the file that is replaced.
+    std::fs::write(&data, b"old").unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o644)).unwrap();
+    tool.ok(&[&qr[..], &["--output", &data]].concat());
+    tool.ok(&[&qr[..], &["--preview", &picture]].concat());
+    tool.ok(&["render", &data, "--output", &drawn]);
+    let (export, setup) = (name("export.ini"), name("setup.txt"));
+    let demo = ["--simulate", "ok"];
+    tool.ok(&[&["settings", "export", "--file", &export, "--with-secrets"], &demo[..]].concat());
+    tool.ok(&[&["backup", &setup, "--with-secrets"], &demo[..]].concat());
+    for file in [&data, &picture, &drawn, &export, &setup] {
+        assert_eq!(mode(file), 0o600, "{file}");
+    }
+
+    // Anything else is as readable as every new file.
+    let (other, usual) = (name("text.bin"), name("usual"));
+    std::fs::write(&usual, b"").unwrap();
+    tool.ok(&["text", "Open", "--output", &other]);
+    assert_eq!(mode(&other), mode(&usual));
+}
+
 #[test]
 fn a_preview_is_a_picture_and_sends_nothing() {
     let tool = Tool::new();

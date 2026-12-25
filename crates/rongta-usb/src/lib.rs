@@ -259,19 +259,6 @@ impl UsbPrinter {
         }
     }
 
-    /// Human-readable label for listings.
-    pub fn label(&self) -> String {
-        let name = self
-            .model
-            .clone()
-            .or_else(|| self.manufacturer.clone())
-            .unwrap_or_else(|| "Unknown printer".to_string());
-        format!(
-            "{name} [{:04X}:{:04X}] {}",
-            self.vid, self.pid, self.port_name
-        )
-    }
-
     /// Serial identity of this device, if the firmware reports a serial
     /// (whether or not it is unique).
     pub fn serial_id(&self) -> Option<DeviceId> {
@@ -532,28 +519,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Open the device with the given stable identity.
-    pub fn open(id: &DeviceId) -> io::Result<Self> {
-        let printer = find_by_id(id)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no USB printer with identity {id}"),
-            )
-        })?;
-        Self::open_printer(&printer)
-    }
-
-    /// Open the device behind a port name (`RongtaUSB PORT:<token>`).
-    pub fn open_port(port_name: &str) -> io::Result<Self> {
-        let printer = find_by_port(port_name)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no USB printer for port {port_name}"),
-            )
-        })?;
-        Self::open_printer(&printer)
-    }
-
     /// Open an enumerated printer.
     pub fn open_printer(printer: &UsbPrinter) -> io::Result<Self> {
         Ok(Connection {
@@ -574,27 +539,6 @@ impl Connection {
     /// times out is cancelled and leaves the printer waiting for the rest.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.inner.set_timeout(timeout);
-    }
-
-    /// Issue one write request.
-    ///
-    /// Returns the number of bytes the device accepted. When the request
-    /// transferred some bytes and then timed out or failed, this returns
-    /// `Ok(n)` with `n > 0` and the error is dropped (it is not stored): a
-    /// next call issues a new request, which fails only if the device is
-    /// still stuck. `Err` is returned only when nothing was transferred.
-    pub fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        match self.inner.write_request(data) {
-            (n, _) if n > 0 => Ok(n),
-            (_, Err(e)) => Err(e),
-            (_, Ok(())) => Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "printer accepted 0 bytes",
-            )),
-        }
     }
 
     /// Write every byte, retrying short writes.
@@ -771,17 +715,6 @@ pub fn opted_in_usb_ids() -> Vec<(u16, u16)> {
 /// TrustedInstaller can write its registry key.
 pub fn read_opted_in_usb_ids() -> Result<Vec<(u16, u16)>, OptInError> {
     platform::read_opted_in_ids()
-}
-
-/// Find one device by identity (exact comparison on the sanitized form).
-pub fn find_by_id(id: &DeviceId) -> io::Result<Option<UsbPrinter>> {
-    let id = id.normalized();
-    Ok(enumerate()?.into_iter().find(|p| p.id == id))
-}
-
-/// Find one device by port name (exact, case-sensitive comparison).
-pub fn find_by_port(port_name: &str) -> io::Result<Option<UsbPrinter>> {
-    Ok(enumerate()?.into_iter().find(|p| p.port_name == port_name))
 }
 
 #[cfg(not(windows))]

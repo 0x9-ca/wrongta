@@ -80,10 +80,6 @@ pub struct NetAddress {
 }
 
 impl NetAddress {
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
     /// The name this printer has in place of a USB port name. The settings
     /// profile is stored under it.
     pub fn port_name(&self) -> String {
@@ -325,10 +321,6 @@ impl NetBackend {
             }
         }
         NetBackend { addresses: unique }
-    }
-
-    pub fn addresses(&self) -> &[NetAddress] {
-        &self.addresses
     }
 }
 
@@ -826,6 +818,22 @@ mod tests {
         let (mut app, mut backend) = app(address, LONG);
         app.write(&mut backend, &vec![0; PIECE * PIECES]).unwrap();
         printer.join().unwrap().expect("the end of the data was lost");
+    }
+
+    #[test]
+    fn a_long_document_does_not_extend_the_wait_for_a_printer_that_keeps_sending() {
+        const LEN: usize = 20 * 16 * 1024;
+        let (target, thread) = peer(|mut stream| {
+            stream.read_exact(&mut vec![0; LEN]).unwrap();
+            while stream.write_all(&[0x12]).is_ok() {
+                std::thread::sleep(CLOSE_WAIT / 10);
+            }
+        });
+        let (mut app, mut backend) = app(target, Duration::from_secs(1));
+        let start = Instant::now();
+        app.write(&mut backend, &[0; LEN]).unwrap();
+        assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+        thread.join().unwrap();
     }
 
     #[test]

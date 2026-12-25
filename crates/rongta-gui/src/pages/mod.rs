@@ -28,6 +28,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use eframe::egui;
 use rongta_driver::models::{dots_for, identify_model, model_for_printer};
 use rongta_escpos::guard::{inspect, Policy};
+use rongta_escpos::qr_content::holds_password;
 use rongta_settings::PrinterSettings;
 use rongta_usb::UsbPrinter;
 
@@ -414,11 +415,9 @@ pub(crate) fn printable_dots(printer: Option<&UsbPrinter>, settings: &PrinterSet
 /// Print `data`. With the text of a Wi-Fi code in it, it stays out of the
 /// log, wherever on a page the text was typed.
 pub(crate) fn send(label: &str, data: Vec<u8>) -> PageAction {
-    const WIFI: &[u8] = b"WIFI:";
-    let mut parts = data.windows(WIFI.len());
     PageAction::Send {
         label: label.into(),
-        private: parts.any(|part| part.eq_ignore_ascii_case(WIFI)),
+        private: holds_password(&data),
         data,
     }
 }

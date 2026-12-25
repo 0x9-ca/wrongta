@@ -153,6 +153,12 @@ impl Report {
         self.findings.iter().any(|f| f.class == class)
     }
 
+    /// True if the stream changes settings or logos that the printer keeps.
+    /// That is allowed only over USB.
+    pub fn changes_stored_data(&self) -> bool {
+        self.has(Class::Configuration) || self.has(Class::NvWrite)
+    }
+
     /// The findings that call for this policy.
     pub fn with_policy(&self, policy: Policy) -> impl Iterator<Item = &Finding> {
         self.findings

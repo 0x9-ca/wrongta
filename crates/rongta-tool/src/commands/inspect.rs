@@ -1,5 +1,7 @@
 //! `decode` and `render`: printer data without a printer.
 
+use rongta_escpos::qr_content::holds_password;
+
 use crate::cli::{DataSource, RenderArgs};
 use crate::drawing::{draw, png};
 use crate::error::{Failure, Outcome};
@@ -26,7 +28,8 @@ pub(crate) fn render(args: &RenderArgs) -> Outcome {
         }
         files::check_binary(file)?;
     }
-    let page = draw(&read(&args.source)?, args.paper.width_dots())?;
+    let data = read(&args.source)?;
+    let page = draw(&data, args.paper.width_dots())?;
     output::document(object! {
         "width_dots" => page.bitmap().width(),
         "height_dots" => page.bitmap().height(),
@@ -39,7 +42,7 @@ pub(crate) fn render(args: &RenderArgs) -> Outcome {
         }
     }
     if let Some(file) = &form.output {
-        files::write(file, png(&page)?)?;
+        files::write_to(file, &png(&page)?, holds_password(&data))?;
     }
     Ok(())
 }

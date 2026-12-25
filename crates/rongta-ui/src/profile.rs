@@ -47,7 +47,7 @@ pub fn load(settings_dir: &Path, port: &str, printer: Option<&UsbPrinter>) -> Pa
 
 /// Store one setting of `port`; the rest of its profile is kept, also of one
 /// that [`load`] finds only through `printer`. See
-/// [`rongta_app::save_port_setting_for`] for what is refused.
+/// [`rongta_app::save_port_setting`] for what is refused.
 pub fn save(
     settings_dir: &Path,
     port: &str,
@@ -55,7 +55,7 @@ pub fn save(
     id: &str,
     text: &str,
 ) -> Result<(), String> {
-    rongta_app::save_port_setting_for(settings_dir, port, printer, id, text).map(drop)
+    rongta_app::save_port_setting(settings_dir, port, printer, id, text).map(drop)
 }
 
 #[cfg(test)]
@@ -75,10 +75,12 @@ mod tests {
             Dir(dir)
         }
 
+        /// The profiles, without the file whose lock orders the saves.
         fn files(&self) -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != ".lock")
                 .collect();
             names.sort();
             names

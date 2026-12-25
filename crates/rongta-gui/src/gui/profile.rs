@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use rongta_app::backup::SettingChange;
-use rongta_app::user_files::{self, WriteMode};
+use rongta_app::user_files::{self, Readers, WriteMode};
 use rongta_app::LogEntry;
 use rongta_settings::{PrinterSettings, SettingValue};
 
@@ -231,7 +231,8 @@ impl RongtaGui {
         } else {
             WriteMode::New
         };
-        match user_files::write(folder, path, &text, mode) {
+        let readers = Readers::with_secret(self.export_secrets);
+        match user_files::write(folder, path, &text, mode, readers) {
             Ok(()) => self.report_success(format!("Exported the settings to {}.", path.display())),
             Err(e) if !replace && e.source.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.confirm = Some(Confirm::ReplaceExport(path.to_path_buf()));
@@ -264,15 +265,7 @@ impl RongtaGui {
             self.report_error(reason);
             return;
         }
-        // A file can hold only some settings, for example an export without
-        // the Wi-Fi key. The others keep the value they have.
-        let mut settings = self.app.settings.clone();
-        for id in &loaded.present {
-            if let Some(value) = loaded.settings.get(id) {
-                // It was valid in the file, so it is valid here.
-                let _ = settings.set(id, value.clone());
-            }
-        }
+        let settings = loaded.merged_into(&self.app.settings);
         let import = Import {
             changes: rongta_app::backup::diff(&self.app.settings, &settings),
             path,
@@ -465,6 +458,12 @@ mod tests {
             gui.export_ini();
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text.contains("espresso1"), secrets, "{text}");
+            #[cfg(unix)]
+            if secrets {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
         }
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }

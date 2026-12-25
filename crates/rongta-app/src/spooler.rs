@@ -308,9 +308,6 @@ pub fn check_idle(_printer: &rongta_usb::UsbPrinter, _status_only: bool) -> Resu
     Ok(())
 }
 
-/// (name, comma separated port list, job count) of every local queue.
-#[cfg(windows)]
-pub use win::local_queues;
 #[cfg(windows)]
 pub(crate) use win::service_state;
 
@@ -410,13 +407,6 @@ mod win {
         fn display_name(&self) -> String {
             String::from_utf16_lossy(&self.name)
         }
-    }
-
-    pub fn local_queues() -> io::Result<Vec<(String, String, u32)>> {
-        Ok(queues()?
-            .into_iter()
-            .map(|q| (q.display_name(), q.ports, q.jobs))
-            .collect())
     }
 
     fn queues() -> io::Result<Vec<Queue>> {

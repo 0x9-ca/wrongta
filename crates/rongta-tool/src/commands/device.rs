@@ -46,7 +46,7 @@ pub(crate) fn status(cli: &Cli, target: &Target) -> Outcome {
 
 /// The status in fields that scripts can test.
 pub(crate) fn status_json(report: &StatusReport) -> Json {
-    let paper_out = report.paper.paper_end || report.offline.paper_end;
+    let paper_out = report.paper_out();
     let error = report.offline.error
         || report.error.cutter_error
         || report.error.unrecoverable

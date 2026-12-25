@@ -640,10 +640,6 @@ impl QueueSettings {
             .find(|(i, _)| *i == id)
             .map(|(_, o)| o.as_str())
     }
-
-    pub fn feature(&self, id: &str) -> Option<&QueueFeature> {
-        self.features.iter().find(|f| f.id == id)
-    }
 }
 
 /// Result of [`write`].

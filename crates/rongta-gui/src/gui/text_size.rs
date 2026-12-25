@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use rongta_app::user_files::WriteMode;
+use rongta_app::user_files::{Readers, WriteMode};
 use rongta_app::{user_files, LogEntry};
 
 use super::RongtaGui;
@@ -75,7 +75,7 @@ fn load_text_size(dir: &std::path::Path) -> Result<Option<u32>, String> {
 /// Save the text size in the settings folder.
 fn save_text_size(dir: &std::path::Path, percent: u32) -> std::io::Result<()> {
     let text = format!("{percent}\n");
-    user_files::write(dir, &dir.join(TEXT_SIZE_FILE), &text, WriteMode::Atomic)
+    user_files::write(dir, &dir.join(TEXT_SIZE_FILE), &text, WriteMode::Atomic, Readers::Usual)
         .map_err(|e| e.source)
 }
 

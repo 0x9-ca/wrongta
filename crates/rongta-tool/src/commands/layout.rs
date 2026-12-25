@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Read};
 
 use clap::ValueEnum;
-use rongta_escpos::qr_content::{self, Contact, WifiSecurity};
+use rongta_escpos::qr_content::{self, holds_password, Contact, WifiSecurity};
 use rongta_escpos::receipt::{Data, Options, Template, TemplateError};
 use rongta_escpos::{Align, Bitmap, CutMode, EscPos, Pdf417, GS};
 use rongta_image::{logo, Fit, ImageOptions, RasterWarning, Rotation};
@@ -32,7 +32,7 @@ const MAX_TEXT: u64 = 1 << 20;
 pub(super) fn print(cli: &Cli, target: &Target, paper: &PaperOptions, data: &[u8]) -> Outcome {
     if let Some(file) = &paper.preview {
         let page = drawing::draw(data, paper.width_dots())?;
-        files::write(file, drawing::png(&page)?)?;
+        files::write_to(file, &drawing::png(&page)?, holds_password(data))?;
         if !paper.send.diverts() {
             output::document(object! { "bytes" => data.len(), "bytes_sent" => 0u8 });
             if file != "-" {
@@ -270,8 +270,7 @@ pub(super) fn dots(file: &str, options: &ImageOptions) -> Outcome<Bitmap> {
         Some(problem) => warning!("{file}: {problem}"),
         None => {}
     }
-    let width = u16::try_from(raster.width()).map_err(|_| "the image is too wide")?;
-    Ok(Bitmap::new(width, raster.into_rows()).map_err(|e| e.to_string())?)
+    Ok(raster.into_bitmap()?)
 }
 
 /// How to convert a picture for paper with `paper` dots.

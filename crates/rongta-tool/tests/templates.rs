@@ -153,6 +153,20 @@ fn values_come_from_a_file_stdin_or_the_command_line() {
 }
 
 #[test]
+fn a_table_in_the_windows_code_page_is_read_with_a_warning() {
+    let tool = Tool::new();
+    let template = write(&tool, "t.txt", "{name}\n@cut\n");
+    let table = tool.file("t.csv");
+    std::fs::write(&table, b"Name;Price\r\nM\xFCller;5 \x80\r\n").unwrap();
+    let args = ["print", &template, "--data", table.to_str().unwrap(), "--dry-run"];
+    let run = tool.run(&args);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.err.contains("t.csv is not UTF-8 text"), "{run:?}");
+    // The u with two dots on page PC437.
+    assert!(run.out.contains("\\x81ller"), "{run:?}");
+}
+
+#[test]
 fn an_error_in_the_last_row_prints_nothing() {
     let tool = Tool::new();
     let printer = Untouched::new();

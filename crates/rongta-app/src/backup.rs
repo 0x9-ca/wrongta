@@ -42,6 +42,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use rongta_settings::{ini, queue_defs, ConfigGroup, PrinterSettings, QueueStore};
+use rongta_usb::UsbPrinter;
 
 use crate::jobs::Queue;
 use crate::printer_props::{self, PrinterProps, PropsReport};
@@ -110,6 +111,13 @@ pub fn diff(before: &PrinterSettings, after: &PrinterSettings) -> Vec<SettingCha
             }
         })
         .collect()
+}
+
+/// The groups of settings that the printer keeps itself and that `changes`
+/// touches. A saved profile alone does not change them.
+pub fn changed_groups(changes: &[SettingChange]) -> impl Iterator<Item = ConfigGroup> + '_ {
+    let touched = |group: &ConfigGroup| changes.iter().any(|c| group.ids().contains(&c.id));
+    ConfigGroup::ALL.into_iter().filter(touched)
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +366,14 @@ impl Bundle {
         }
     }
 
+    /// The model of `printer` when the backup is from another one, whose
+    /// paper can have another width.
+    pub fn other_model<'a>(&self, printer: &'a UsbPrinter) -> Option<&'a str> {
+        let model = printer.model.as_deref().unwrap_or_default();
+        let known = !model.is_empty() && !self.model.is_empty();
+        (known && !model.eq_ignore_ascii_case(&self.model)).then_some(model)
+    }
+
     /// False for a backup that holds only queue settings.
     pub fn has_profile(&self) -> bool {
         !self.present.is_empty()
@@ -470,7 +486,7 @@ impl Bundle {
 
     /// Put the profile into the settings that `app` shows and return what
     /// changed. Nothing is saved or sent: the user checks the values and
-    /// uses [`App::save_settings`].
+    /// uses [`App::save_profile`].
     pub fn load_into(&self, app: &mut App, addresses: Addresses) -> Vec<SettingChange> {
         let merged = self.merged_into(&app.settings, addresses);
         let changes = diff(&app.settings, &merged);

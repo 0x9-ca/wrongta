@@ -1,11 +1,14 @@
 //! Files that a command reads and writes where the user wants them.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rongta_app::user_files::{new_file, Readers};
+use rongta_image::files::Text;
+
 use crate::error::{Failure, Outcome};
-use crate::output::{self, note};
+use crate::output::{self, note, warning};
 
 /// `file` may be `-` for stdout, but not when that holds a JSON document.
 pub(crate) fn check(file: &str) -> Outcome {
@@ -31,11 +34,17 @@ pub(crate) fn check_binary(file: &str) -> Outcome {
 
 /// Write `data` to `file`, or to stdout for `-`.
 pub(crate) fn write(file: &str, data: impl AsRef<[u8]>) -> Outcome {
+    write_to(file, data.as_ref(), false)
+}
+
+/// [`write`] for data that may hold a password. If `secret`, only the user
+/// may read the file on Unix. On Windows the folder decides that.
+pub(crate) fn write_to(file: &str, data: &[u8], secret: bool) -> Outcome {
     if file == "-" {
-        output::raw(data.as_ref());
+        output::raw(data);
         return Ok(());
     }
-    replace(Path::new(file), data)?;
+    replace_with(Path::new(file), data, secret)?;
     note!("wrote {file}");
     Ok(())
 }
@@ -43,7 +52,10 @@ pub(crate) fn write(file: &str, data: impl AsRef<[u8]>) -> Outcome {
 /// Write a file in one step: until the new data is complete the old file
 /// stays, and a program that reads the file never sees a part of it.
 pub(crate) fn replace(path: &Path, data: impl AsRef<[u8]>) -> Outcome {
-    let data = data.as_ref();
+    replace_with(path, data.as_ref(), false)
+}
+
+fn replace_with(path: &Path, data: &[u8], secret: bool) -> Outcome {
     // A link stays, and the file it leads to is replaced.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let written = match fs::metadata(&target) {
@@ -52,18 +64,15 @@ pub(crate) fn replace(path: &Path, data: impl AsRef<[u8]>) -> Outcome {
         _ => {
             let mut name = target.clone().into_os_string();
             name.push(format!(".{}.tmp", std::process::id()));
-            replace_through(&PathBuf::from(name), &target, data)
+            replace_through(&PathBuf::from(name), &target, data, secret)
         }
     };
     written.map_err(|e| format!("cannot write {}: {e}", path.display()).into())
 }
 
-fn replace_through(temporary: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+fn replace_through(temporary: &Path, target: &Path, data: &[u8], secret: bool) -> io::Result<()> {
     // A file that somebody else put there is neither followed nor removed.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary)?;
+    let mut file = new_file(Readers::with_secret(secret)).open(temporary)?;
     let written = file
         .write_all(data)
         .and_then(|()| file.sync_all());
@@ -115,8 +124,24 @@ pub(crate) fn read(file: &str, most: u64) -> Outcome<Vec<u8>> {
 /// PowerShell writes. Any other encoding would have to be guessed, and a wrong
 /// guess is only noticed on paper.
 pub(crate) fn read_text(file: &str, most: u64) -> Outcome<String> {
-    text(&read(file, most)?)
+    rongta_image::files::text(&read(file, most)?)
+        .and_then(Text::certain)
         .map_err(|reason| format!("cannot read {}: {reason}", source_name(file)).into())
+}
+
+/// Read a template or a file with values. Excel saves a plain CSV file with
+/// the code page of the PC, so that is accepted here, as in the window.
+pub(crate) fn read_receipt_text(file: &str, most: u64) -> Outcome<String> {
+    let name = source_name(file);
+    let text = rongta_image::files::text(&read(file, most)?)
+        .map_err(|reason| format!("cannot read {name}: {reason}"))?;
+    if text.guessed {
+        warning!(
+            "{name} is not UTF-8 text. It was read with the Windows code page of Western Europe. \
+             If characters are wrong, save it as UTF-8 (in Excel: CSV UTF-8)"
+        );
+    }
+    Ok(text.text)
 }
 
 /// `file` as the user knows it.
@@ -125,32 +150,6 @@ pub(crate) fn source_name(file: &str) -> &str {
         "-" => "stdin",
         file => file,
     }
-}
-
-fn text(data: &[u8]) -> Result<String, &'static str> {
-    if data.starts_with(b"PK\x03\x04") {
-        return Err("it is a workbook or an archive and not a text file. In Excel, save it as CSV UTF-8");
-    }
-    let utf16 = |data: &[u8], unit: fn([u8; 2]) -> u16| {
-        let (pairs, rest) = data.as_chunks::<2>();
-        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
-        String::from_utf16(&units)
-            .ok()
-            .filter(|_| rest.is_empty())
-            .ok_or("its UTF-16 text is damaged")
-    };
-    let text = match data {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes)?,
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes)?,
-        _ => std::str::from_utf8(data)
-            .map_err(|_| "it is not UTF-8 text. Save it as UTF-8 (in Excel: CSV UTF-8)")?
-            .trim_start_matches('\u{feff}')
-            .to_string(),
-    };
-    if text.contains('\0') {
-        return Err("it is not a text file");
-    }
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -171,7 +170,7 @@ mod tests {
         // The temporary file of another program is left alone.
         let taken = dir.join("taken.tmp");
         fs::write(&taken, "other").unwrap();
-        assert!(replace_through(&taken, &file, b"third\n").is_err());
+        assert!(replace_through(&taken, &file, b"third\n", false).is_err());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "other");
         assert_eq!(fs::read_to_string(&file).unwrap(), "second\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
@@ -184,31 +183,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), "through the link\n");
         }
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn text_is_read_as_windows_programs_write_it() {
-        let wide = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
-            let units = "Caf\u{e9}\n".encode_utf16().flat_map(unit);
-            mark.into_iter().chain(units).collect::<Vec<u8>>()
-        };
-        for data in [
-            "Caf\u{e9}\n".as_bytes().to_vec(),
-            "\u{feff}Caf\u{e9}\n".as_bytes().to_vec(),
-            wide(u16::to_le_bytes, [0xFF, 0xFE]),
-            wide(u16::to_be_bytes, [0xFE, 0xFF]),
-        ] {
-            assert_eq!(text(&data).unwrap(), "Caf\u{e9}\n");
-        }
-        // The Windows code page, a workbook, half a character and an image.
-        for (data, reason) in [
-            (&b"Caf\xe9"[..], "CSV UTF-8"),
-            (b"PK\x03\x04...", "workbook"),
-            (b"\xff\xfea", "damaged"),
-            (b"a\0b", "not a text file"),
-        ] {
-            assert!(text(data).unwrap_err().contains(reason), "{data:?}");
-        }
     }
 
     #[test]

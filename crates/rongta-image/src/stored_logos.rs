@@ -7,7 +7,7 @@
 //! The copies are in the user's profile. A program with administrator rights
 //! must not use [`load`], [`save`] or [`remove`] when other programs of the
 //! user run without them, because those could redirect the folder. See
-//! `rongta_app::elevate::shares_profile_with_unelevated`.
+//! `rongta_app::elevate::user_files_blocked`.
 
 use crate::logo;
 use crate::options::ImageOptions;
@@ -18,10 +18,19 @@ use rongta_escpos::rp332::{
     NvLogo, NV_LOGO_MAX_COUNT, NV_LOGO_MAX_DATA, NV_LOGO_MAX_HEIGHT_UNITS, NV_LOGO_MAX_WIDTH_UNITS,
 };
 use rongta_usb::UsbPrinter;
-use std::fs::{self, File, Metadata, TryLockError};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// What the user has to know before the logos of `printer` are uploaded or
+/// cleared.
+pub fn change_warning(printer: &str) -> String {
+    format!(
+        "This replaces every logo in {printer}, including those stored by other programs. They \
+         cannot be saved first. Rongta recommends at most 10 changes a day."
+    )
+}
 
 const MAX_FOLDER_ENTRIES: usize = 256;
 
@@ -107,12 +116,6 @@ impl LogoList {
     /// Index zero corresponds to printer slot one.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
-    }
-
-    /// Append an image file, converted with the default options for the
-    /// paper width.
-    pub fn add(&mut self, path: &str, paper_width_mm: u32) -> Result<(), String> {
-        self.add_with(path, &ImageOptions::for_paper(paper_width_mm))
     }
 
     /// Append an image file. The logo can be blank or nearly black, see
@@ -325,22 +328,13 @@ struct Store {
 }
 
 fn lock_with_timeout(file: &File, timeout: Duration) -> io::Result<()> {
-    let start = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) => {}
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Another Wrongta program or window is using the saved logos.",
-            ));
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    if rongta_app::user_files::lock_within(file, timeout)? {
+        return Ok(());
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Another Wrongta program or window is using the saved logos.",
+    ))
 }
 
 impl Store {
@@ -784,7 +778,7 @@ mod tests {
         for (w, h) in [(10, 1), (16, 9), (576, 12), (800, 16)] {
             let path = temp.0.join(format!("{w}.png"));
             GrayImage::new(w, h).save(&path).unwrap();
-            list.add(path.to_str().unwrap(), 80).unwrap();
+            list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap();
         }
         assert_eq!(list.entries()[0].rows, [255, 192]);
         assert_eq!(list.entries()[3].width_bytes, 72);
@@ -968,7 +962,7 @@ mod tests {
         let mut list = load(&temp.0, "a").unwrap();
         assert_eq!(list.entries().len(), 64);
         assert_eq!(
-            list.add("extra.png", 80).unwrap_err(),
+            list.add_with("extra.png", &ImageOptions::default()).unwrap_err(),
             "The list already holds 64 logos. Remove one before adding another."
         );
         assert_eq!(list.entries().len(), 64);
@@ -1016,16 +1010,16 @@ mod tests {
         fs::write(&path, b"RIFF\x04\0\0\0WEBPVP8 ").unwrap();
         let mut list = LogoList::default();
         assert_eq!(
-            list.add(path.to_str().unwrap(), 80).unwrap_err(),
+            list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err(),
             "Cannot open shop.webp as an image: it is not a PNG, JPEG or BMP file."
         );
         let path = temp.0.join("roll.png");
         GrayImage::new(8, 8001).save(&path).unwrap();
-        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        let error = list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err();
         assert!(error.starts_with("Cannot convert roll.png to dots: "));
         assert!(error.contains("8001 dots tall"), "{error}");
         GrayImage::new(8, 2305).save(&path).unwrap();
-        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        let error = list.add_with(path.to_str().unwrap(), &ImageOptions::default()).unwrap_err();
         assert!(error.contains("2305 dots tall"), "{error}");
         assert!(list.entries().is_empty());
     }
@@ -1040,7 +1034,7 @@ mod tests {
         let path = path.to_str().unwrap();
         let mut list = LogoList::default();
         // A blank logo can be intended, so it is only reported.
-        list.add(path, 80).unwrap();
+        list.add_with(path, &ImageOptions::default()).unwrap();
         let warning = |list: &LogoList, index: usize| {
             let raster = list.entries()[index].to_raster().unwrap();
             raster.warning()

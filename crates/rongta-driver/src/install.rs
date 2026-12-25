@@ -617,7 +617,7 @@ fn printer_driver_dir(machine: Machine) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// [`install_drivers_with`] reports which drivers it added or kept.
+/// Which drivers [`install_drivers`] added or kept.
 #[derive(Debug, Default, Clone)]
 pub struct DriverInstall {
     pub drivers: Vec<String>,
@@ -2016,20 +2016,8 @@ fn variant_files(
 }
 
 /// Register every driver variant: [`plan_drivers`] (read-only checks),
-/// then [`apply_drivers`] only when every check passed.
-pub fn install_drivers_with(
-    variants: &[&'static DriverVariant],
-    options: DriverAddOptions,
-) -> Result<DriverInstall, String> {
-    let DriverOutcome { done, error, .. } = install_drivers(variants, options, true);
-    match error {
-        None => Ok(done),
-        Some(error) => Err(std::iter::once(error).chain(done.warnings).collect::<Vec<_>>().join("; ")),
-    }
-}
-
-/// [`install_drivers_with`] for a run that may have no printer connected (see
-/// [`plan_drivers`]).
+/// then [`apply_drivers`] only when every check passed. A run may have no
+/// printer connected.
 fn install_drivers(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
@@ -2810,7 +2798,7 @@ pub struct QueueResult {
 /// Installation leaves the ports of all existing queues unchanged.
 ///
 /// Windows' USB port monitor supplies the port. The app stores settings in
-/// the user's INI files. [`install_all_with`] handles any leftover registry
+/// the user's INI files. [`install_all_with_options`] handles any leftover registry
 /// entries from earlier versions before it calls this function.
 pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     check_architecture()?;
@@ -3146,15 +3134,6 @@ pub fn list_unmatched_usb_queues() -> Result<Vec<QueueInfo>, String> {
     Ok(unmatched_usb_queues(&queues, &ports))
 }
 
-/// Delete one queue. An error also means that Windows accepted the deletion
-/// but still lists the queue, because it holds jobs or a program has it open.
-pub fn remove_queue(name: &str) -> Result<(), String> {
-    match delete_queue(name)? {
-        None => Ok(()),
-        Some(pending) => Err(pending.describe()),
-    }
-}
-
 /// Delete one queue. Returns it if Windows still lists it after a moment.
 fn delete_queue(name: &str) -> Result<Option<PendingQueue>, String> {
     let find = || {
@@ -3231,28 +3210,6 @@ pub fn remove_rongta_queues() -> Result<QueueRemovals, String> {
     Ok(report)
 }
 
-/// [`remove_rongta_queues`] as one list of removed queues. When a queue is
-/// left, the error lists both the removed and the remaining ones.
-pub fn remove_all_queues() -> Result<Vec<String>, String> {
-    let report = remove_rongta_queues()?;
-    if report.complete() {
-        return Ok(report.removed);
-    }
-    let left: Vec<String> = report
-        .pending
-        .iter()
-        .map(PendingQueue::describe)
-        .chain(report.failed)
-        .collect();
-    Err(format!(
-        "removed {} queue(s){}{}; not finished: {}",
-        report.removed.len(),
-        if report.removed.is_empty() { "" } else { ": " },
-        report.removed.join(", "),
-        left.join("; ")
-    ))
-}
-
 // -- Everything ----------------------------------------------------------------------------
 
 /// Install the program files, all driver variants and one
@@ -3288,16 +3245,6 @@ fn serial_warning(check: &SerialCheck) -> String {
         text.push_str("`wrongta-tool install`, run as administrator, offers to set it.\n");
     }
     text
-}
-
-/// [`install_all_with_options`] with the driver-add options only
-/// (`wrongta-tool install --ui-plugin` adds the UI plug-in to the driver).
-pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
-    let options = InstallOptions {
-        driver: options,
-        ..InstallOptions::default()
-    };
-    install_all_with_options(printers, &options)
 }
 
 /// [`install_all`] with explicit options. It does not mention serial numbers:
@@ -3343,16 +3290,17 @@ fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> Insta
     report.warnings.extend(rongta_monreg::monitor_secrets::install_messages(
         registry::remove_monitor_secrets(),
     ));
-    // Queues print through Windows' own USB port monitor. No port monitor
-    // of this project is registered, so none of its code loads in the
-    // spooler. One registered under the shared name (an earlier version of
-    // this project or the vendor's driver) is left alone.
+    // Queues print through Windows' own USB port monitor. This version
+    // registers no port monitor, so none of its code loads in the spooler.
+    // The monitor of an earlier version stays while queues can use it.
+    // `monitor_registered` compares the DLL, so the monitor of the vendor's
+    // driver, which has the same name, gives no warning.
     if monitor_registered().unwrap_or(false) {
         report.warnings.push(format!(
-            "a port monitor named \"{MONITOR_NAME}\" is still registered (an earlier version \
-             of this project or the vendor's driver). The queues created now do not use it. \
-             Once no queue prints to a \"RongtaUSB PORT:\" port, remove it with the vendor's \
-             uninstaller or `wrongta-tool monitor uninstall` and restart the Print Spooler."
+            "The port monitor \"{MONITOR_NAME}\" of an earlier Wrongta version is still \
+             registered. The queues created now do not use it. Once no queue prints to a \
+             \"RongtaUSB PORT:\" port, remove it with `wrongta-tool monitor uninstall` and \
+             restart the Print Spooler."
         ));
     }
     match list_unmatched_usb_queues() {

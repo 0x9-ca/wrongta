@@ -100,8 +100,9 @@ pub(crate) struct Cli {
     pub(crate) quiet: bool,
     /// Longest wait for the printer in milliseconds (1 to 3600000): until
     /// another program lets go of it, for one answer, and for one write.
-    /// Large data gets one second more for every 16 KiB. `status` asks up to
-    /// four questions but gives up at the first one without an answer.
+    /// Over USB, large data gets one second more for every 16 KiB. `status`
+    /// asks up to four questions but gives up at the first one without an
+    /// answer.
     #[arg(
         long,
         global = true,
@@ -375,9 +376,6 @@ pub(crate) enum Command {
     /// profile is used, which also serves printers without a file of their
     /// own. The settings that the Windows queue keeps are not in it: see
     /// `queue-settings`.
-    ///
-    /// Run commands that save settings of the same printer one after the
-    /// other, not at the same moment.
     Settings(SettingsArgs),
     /// Save the setup of a printer in one file: its saved settings and those
     /// of its Windows print queue.

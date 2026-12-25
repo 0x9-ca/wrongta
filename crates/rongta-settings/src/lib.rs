@@ -331,13 +331,6 @@ pub fn queue_defs() -> impl Iterator<Item = &'static SettingDef> {
     SETTING_DEFS.iter().filter(|d| d.in_queue())
 }
 
-/// True for the keys that must not be stored where other users can read them
-/// or beside the Windows queue: secret settings, queue settings and
-/// [`RETIRED_KEYS`].
-pub fn is_unstored_key(id: &str) -> bool {
-    is_secret(id) || in_queue(id) || RETIRED_KEYS.contains(&id)
-}
-
 // ---------------------------------------------------------------------------
 // Choice tables
 // ---------------------------------------------------------------------------
@@ -755,7 +748,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[
     // This replaces `feed_lines` (ESC d) and `line_spacing` (ESC 3) because a
     // LineSpacing feature with 256 options made AddPrinter fail with error
     // 1003. Like the vendor's FeedPaper feature, it uses ESC J for an exact
-    // feed. Loading a profile skips the two old keys (see `ini::decode_lenient`).
+    // feed. Loading a profile skips the two old keys (see `ini::load`).
     def!(
         "feed_mm",
         Paper,
@@ -1342,11 +1335,28 @@ impl ConfigGroup {
         }
     }
 
+    /// What is known about the bytes of this group, to show before they are
+    /// sent.
+    pub fn evidence(self) -> String {
+        let source = "The bytes are the ones Rongta's PrinterTool sends.";
+        match self.confirmed() {
+            Some(confirmed) => format!(
+                "{source} {confirmed} Not tested: whether the value stays after the printer is \
+                 switched off."
+            ),
+            None => format!("{source} They are not yet confirmed on the RP332."),
+        }
+    }
+
+    /// Show this before the values of a group are sent.
+    pub const NOTE_OLD_VALUES: &'static str = "The printer cannot report these values back, so \
+         note the old values (self-test page) first.";
+
     /// The printer test that confirmed this group on the RP332, if any. A
     /// confirmed group acted on paper in the same job, also after ESC @, and
     /// its restore frame took. Whether the value survives a power cycle is
     /// not tested for any group.
-    pub fn confirmed(self) -> Option<&'static str> {
+    fn confirmed(self) -> Option<&'static str> {
         match self {
             ConfigGroup::PaperSave => Some(
                 "Confirmed on the RP332: with all five on, the blank lines were \
@@ -1591,11 +1601,6 @@ fn default_value(def: &SettingDef) -> SettingValue {
 }
 
 impl PrinterSettings {
-    /// Start from the defaults.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn get(&self, id: &str) -> Option<&SettingValue> {
         self.values.get(id)
     }
@@ -1639,11 +1644,6 @@ impl PrinterSettings {
 
     pub fn set_text(&mut self, id: &str, value: impl Into<String>) -> Result<(), String> {
         self.set(id, SettingValue::Text(value.into()))
-    }
-
-    /// Reset every setting to its default.
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 
     /// Pretty label for a value, using the choice table when there is one. A
@@ -1778,15 +1778,6 @@ impl PrinterSettings {
         out
     }
 
-    /// Settings that are stored but cannot be sent as plain ESC/POS.
-    pub fn stored_only(&self) -> Vec<&'static str> {
-        SETTING_DEFS
-            .iter()
-            .filter(|d| d.apply != Apply::EscPos)
-            .map(|d| d.id)
-            .collect()
-    }
-
     /// Serialize as INI, including secret values (for the user's own files).
     pub fn to_ini(&self) -> String {
         ini::encode(self)
@@ -1803,23 +1794,11 @@ impl PrinterSettings {
         ini::decode(text)
     }
 
-    /// Parse an INI file strictly and return a note for each skipped queue or retired key.
-    pub fn from_ini_with_notes(text: &str) -> Result<(Self, Vec<String>), String> {
-        ini::decode_with_notes(text)
-    }
-
     /// Load a saved profile, skipping values that cannot be used, with the
     /// problems apart from the notes about keys skipped on purpose (see
     /// [`ini::load`]).
     pub fn load_ini(text: &str) -> ini::Loaded {
         ini::load(text)
-    }
-
-    /// Parse an INI file, skipping values that cannot be used; returns one
-    /// message per skipped line (see [`ini::decode_lenient`]). Notes and
-    /// problems share the list; [`PrinterSettings::load_ini`] separates them.
-    pub fn from_ini_lenient(text: &str) -> (Self, Vec<String>) {
-        ini::decode_lenient(text)
     }
 }
 
@@ -2575,12 +2554,6 @@ mod tests {
             for def in queue_defs() {
                 assert!(!text.contains(&format!("\n{}=", def.id)), "{}\n{text}", def.id);
             }
-        }
-        for key in ["feed_lines", "line_spacing", "code_page", "drawer_kick", "wifi_key"] {
-            assert!(is_unstored_key(key), "{key}");
-        }
-        for key in ["density", "auto_cut", "paper_width", "wifi_ssid", "no_such_setting"] {
-            assert!(!is_unstored_key(key), "{key}");
         }
     }
 

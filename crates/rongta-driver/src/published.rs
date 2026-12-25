@@ -101,7 +101,7 @@ mod tests {
              A changed label, default, option or command in rongta-settings SETTING_DEFS is \
              enough to cause this. Undo it if you can. If the change is worth the cost, add the \
              new hashes to PUBLISHED_GPDS, keep the old entries and describe the upgrade in \
-             docs/design.md.",
+             docs/windows-integration.md, \"Upgrading from v0.4.0\".",
             changed.join(", ")
         );
     }

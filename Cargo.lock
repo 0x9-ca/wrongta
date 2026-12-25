@@ -2481,6 +2481,7 @@ dependencies = [
  "rongta-app",
  "rongta-escpos",
  "rongta-usb",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 
@@ -2513,7 +2514,6 @@ dependencies = [
  "rongta-monreg",
  "rongta-settings",
  "rongta-usb",
- "serde_json",
  "windows-sys 0.61.2",
 ]
 

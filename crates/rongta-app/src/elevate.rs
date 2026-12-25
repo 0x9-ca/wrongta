@@ -73,7 +73,19 @@ pub(crate) fn is_split_token(elevation_type: i32) -> bool {
 #[cfg(windows)]
 pub(crate) use win::elevation_type;
 #[cfg(windows)]
-pub use win::{is_elevated, run_account, run_elevated, shares_profile_with_unelevated};
+pub use win::{is_elevated, run_account, run_elevated};
+
+/// Whether this program must leave files in the user's profile alone. Every
+/// program of the user can change that folder. While this one has
+/// administrator rights and the others do not, one of them could redirect the
+/// folder and have other files read or changed. Without a split token (UAC
+/// off) they all have the same rights.
+pub fn user_files_blocked() -> bool {
+    #[cfg(windows)]
+    return elevation_type().map_or(true, is_split_token);
+    #[cfg(not(windows))]
+    false
+}
 
 /// Elevation needs Windows.
 #[cfg(not(windows))]
@@ -338,13 +350,6 @@ mod win {
     /// The `TOKEN_ELEVATION_TYPE` of this process.
     pub(crate) fn elevation_type() -> Result<i32, String> {
         token_value(TokenElevationType)
-    }
-
-    /// True when this process has administrator rights while other programs
-    /// of the same user run without them and can change the same profile.
-    /// Without a split token (UAC off) they all have the same rights.
-    pub fn shares_profile_with_unelevated() -> Result<bool, String> {
-        elevation_type().map(super::is_split_token)
     }
 
     /// The TOKEN_USER of this process. The buffer also holds its SID.

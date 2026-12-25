@@ -665,7 +665,7 @@ impl App {
 
     /// True when the settings were changed since they were last loaded or
     /// saved. Front ends should ask before an operation that reloads them
-    /// ([`App::select`] of another printer, [`App::try_select`]).
+    /// ([`App::select`] of another printer).
     pub fn has_unsaved_changes(&self) -> bool {
         self.dirty
     }
@@ -822,8 +822,7 @@ impl App {
     ///
     /// Selecting the printer that is already selected does nothing, so its
     /// unsaved edits are kept. Selecting another printer discards unsaved
-    /// edits; use [`App::try_select`] or check [`App::has_unsaved_changes`]
-    /// first to avoid that.
+    /// edits; check [`App::has_unsaved_changes`] first to avoid that.
     pub fn select(&mut self, index: usize) {
         if index >= self.printers.len() || self.selected == Some(index) {
             return;
@@ -895,6 +894,9 @@ impl App {
     /// changes.
     pub fn use_profile(&mut self, profile: Profile) {
         self.settings = self.take_profile(profile);
+        // The user chose all of these values, so a save must not mix them
+        // with those of a file that another program writes meanwhile.
+        self.replace_all = true;
         self.dirty = true;
     }
 
@@ -934,18 +936,6 @@ impl App {
         self.loaded.as_ref().map(|p| p.path.as_path())
     }
 
-    /// Like [`App::select`], but refuses to discard unsaved edits.
-    pub fn try_select(&mut self, index: usize) -> Result<(), String> {
-        if index >= self.printers.len() {
-            return Err(format!("no printer with index {index}"));
-        }
-        if self.dirty && self.selected != Some(index) {
-            return Err("the settings have unsaved changes; save or reset them first".into());
-        }
-        self.select(index);
-        Ok(())
-    }
-
     /// Path of the settings file for a port.
     pub fn settings_path(&self, port: &str) -> PathBuf {
         self.settings_dir.join(settings_file_name(port))
@@ -956,12 +946,6 @@ impl App {
     pub fn load_profile(&self, port: &str) -> Option<Profile> {
         let printer = self.printers.iter().find(|p| p.port_name == port);
         load_port_profile(&self.settings_dir, port, printer)
-    }
-
-    /// The saved settings of `port`, if any (problems are ignored; use
-    /// [`App::load_profile`] to see them).
-    pub fn load_settings_for(&self, port: &str) -> Option<PrinterSettings> {
-        self.load_profile(port).map(|p| p.settings)
     }
 
     /// Profile used when no printer (or no per-port profile) is available.
@@ -986,11 +970,6 @@ impl App {
         }
     }
 
-    /// [`App::save_default_profile`] without its report.
-    pub fn save_default_settings(&mut self) -> Result<(), String> {
-        self.save_default_profile().map(drop)
-    }
-
     /// Store the current settings as the default profile, used for printers
     /// without a profile of their own. Does not count as saving the settings
     /// of a selected printer.
@@ -1005,11 +984,6 @@ impl App {
         Ok(saved)
     }
 
-    /// [`App::save_profile`] without its report.
-    pub fn save_settings(&mut self) -> Result<(), String> {
-        self.save_profile().map(drop)
-    }
-
     /// Persist the current settings for the selected printer.
     ///
     /// No earlier value is lost without a trace:
@@ -1017,10 +991,12 @@ impl App {
     /// * a file that was not loaded whole, or that is not the one that was
     ///   loaded, is copied first ([`SavedProfile::copy`]);
     /// * a setting that another program changed in the file since it was
-    ///   loaded keeps that value unless it was changed here as well
-    ///   ([`SavedProfile::taken_over`]), except after an import or a reset
-    ///   ([`App::replace_settings`], [`App::reset_settings`]), where the
-    ///   file is copied instead;
+    ///   loaded, or since there was no file yet, keeps that value unless it
+    ///   was changed here as well ([`SavedProfile::taken_over`]), except
+    ///   after an import or a reset ([`App::replace_settings`],
+    ///   [`App::reset_settings`]), where the file is copied instead;
+    /// * a save in another program at the same moment is waited for, for a
+    ///   few seconds at most;
     /// * a file that exists but cannot be read is not replaced (an error);
     /// * settings that are defaults only because the default profile, or the
     ///   file of an earlier version, could not be read are not saved under
@@ -1058,6 +1034,15 @@ impl App {
             ));
         }
         let loaded = self.loaded.as_ref().filter(|p| own && p.path == path);
+        // What the settings were before they were changed here. When the
+        // printer had no file yet, they came from the default profile, the
+        // file of an earlier version or the built-in defaults.
+        let defaults = PrinterSettings::default();
+        let base = match &self.loaded {
+            _ if !own || self.replace_all => None,
+            None => Some(&defaults),
+            Some(p) => (p.state == ProfileState::Complete).then_some(&p.settings),
+        };
         let copy = user_files::update(&self.settings_dir, &path, |old| {
             let keep_old = match old {
                 None => false,
@@ -1069,14 +1054,9 @@ impl App {
                     }
                     _ => {
                         let now = DecodedProfile::new(old);
-                        match loaded {
-                            Some(loaded)
-                                if !self.replace_all
-                                    && loaded.state == ProfileState::Complete
-                                    && now.state == ProfileState::Complete =>
-                            {
-                                taken_over =
-                                    take_over(&mut settings, &loaded.settings, &now.settings);
+                        match base {
+                            Some(base) if now.state == ProfileState::Complete => {
+                                taken_over = take_over(&mut settings, base, &now.settings);
                                 false
                             }
                             _ => {
@@ -1203,7 +1183,7 @@ impl App {
     /// Refuse data that must not reach the selected printer.
     fn check_data(&self, data: &[u8]) -> Result<(), String> {
         let report = check_data(data)?;
-        if report.has(guard::Class::Configuration) || report.has(guard::Class::NvWrite) {
+        if report.changes_stored_data() {
             self.refuse_stored_changes()?;
         }
         Ok(())
@@ -1237,13 +1217,17 @@ impl App {
         entry: String,
     ) -> Result<(), String> {
         self.check_data(data)?;
-        let queue = raw_queue::is_queue_printer(self.require_printer()?);
+        let printer = self.require_printer()?;
+        let queue = raw_queue::is_queue_printer(printer);
+        let network = net::is_network_printer(printer);
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
         // is full a tall image is accepted only as fast as it prints. Data
-        // below 16 KiB keeps exactly the configured timeout.
+        // below 16 KiB keeps exactly the configured timeout. A network
+        // connection applies its timeout to each small piece and to closing,
+        // so more time would only hide that the printer has stopped.
         let extra = Duration::from_secs((data.len() / (16 * 1024)) as u64);
-        if !extra.is_zero() {
+        if !extra.is_zero() && !network {
             conn.set_timeout(self.timeout.saturating_add(extra));
         }
         conn.write_all(data).map_err(|e| {
@@ -1300,34 +1284,6 @@ impl App {
         answer.truncate(MOST);
         self.log.push(LogEntry::received(hex_text(&answer)));
         Ok(answer)
-    }
-
-    /// Open the cash drawer at `pin` 2 or 5 of the drawer connector. Pin 2
-    /// gets exactly the pulse of the driver's cash drawer setting. No
-    /// `ESC @`, so the printer's modes stay as they are.
-    ///
-    /// The command and pin 5 come from the ESC/POS specification. Neither
-    /// pin was tested on the RP332 with this function.
-    pub fn open_drawer(&mut self, backend: &mut dyn Backend, pin: u8) -> Result<(), String> {
-        if !matches!(pin, 2 | 5) {
-            return Err(format!("a cash drawer is connected to pin 2 or 5, not {pin}"));
-        }
-        // ESC p counts in units of 2 ms: 50 ms on, 510 ms off.
-        let mut esc = EscPos::new();
-        esc.kick_drawer(pin, 0x19, 0xFF);
-        self.write(backend, esc.as_bytes())
-    }
-
-    /// Beep with the bytes of the driver's buzzer setting `kind`. Not tested
-    /// on the RP332 with this function.
-    pub fn beep(&mut self, backend: &mut dyn Backend, kind: Beep) -> Result<(), String> {
-        let value = match kind {
-            Beep::Short => 1,
-            Beep::Long => 2,
-        };
-        let data = rongta_settings::escpos_command("buzzer", value, &self.settings)
-            .ok_or("the buzzer command is not available")?;
-        self.write(backend, &data)
     }
 
     /// Replace all stored logos on the selected printer. Only over USB.
@@ -1606,20 +1562,6 @@ impl App {
             ("Device path", p.path.clone()),
         ]
     }
-
-    /// Short label of a setting for status messages.
-    pub fn setting_label(&self, id: &str) -> String {
-        def(id)
-            .map(|d| format!("{}: {}", d.label, self.settings.display(id)))
-            .unwrap_or_else(|| id.to_string())
-    }
-}
-
-/// The two beeps of the driver's buzzer setting, see [`App::beep`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Beep {
-    Short,
-    Long,
 }
 
 /// Refuse data that must not reach any printer. Returns what else is in it.
@@ -2185,7 +2127,7 @@ fn take_over(
 /// Read a profile file. `None` when it does not exist; a file that cannot
 /// be read gives the defaults and a warning, and values that no longer
 /// validate are skipped with a warning each (see
-/// [`PrinterSettings::from_ini_lenient`]). [`Profile::state`] says which, so
+/// [`PrinterSettings::load_ini`]). [`Profile::state`] says which, so
 /// an old profile is never silently replaced by the defaults.
 pub fn read_profile(path: &Path) -> Option<Profile> {
     let raw = match user_files::read(path) {
@@ -2292,12 +2234,6 @@ pub fn load_port_profile(
     None
 }
 
-/// Load the saved settings of `port` (see [`load_port_profile`]), ignoring
-/// any problems.
-pub fn load_port_settings(settings_dir: &Path, port: &str) -> Option<PrinterSettings> {
-    load_port_profile(settings_dir, port, None).map(|p| p.settings)
-}
-
 /// The profile shown for `port` by a page outside the app (the printer
 /// property page): its saved profile, else the default profile, else `None`
 /// for the built-in defaults. Pass the connected `printer` when it is known,
@@ -2320,16 +2256,6 @@ pub fn port_settings_or_defaults(settings_dir: &Path, port: &str) -> (PrinterSet
     }
 }
 
-/// [`save_port_setting_for`] without a known printer.
-pub fn save_port_setting(
-    settings_dir: &Path,
-    port: &str,
-    id: &str,
-    text: &str,
-) -> Result<PathBuf, String> {
-    save_port_setting_for(settings_dir, port, None, id, text)
-}
-
 /// Store one setting of `port` in this user's profile, the same file the
 /// app saves (`settings_file_name(port)` in `settings_dir`). The rest of
 /// the profile is kept: it starts from [`port_profile_or_default`]. Pass the
@@ -2342,7 +2268,7 @@ pub fn save_port_setting(
 /// Windows queue or an action, and a profile that could not be read whole
 /// (rewriting it would drop the values that were not loaded).
 /// Returns the path written.
-pub fn save_port_setting_for(
+pub fn save_port_setting(
     settings_dir: &Path,
     port: &str,
     printer: Option<&UsbPrinter>,
@@ -2637,17 +2563,17 @@ mod tests {
         let mut base = PrinterSettings::default();
         base.set(a, parsed(a, a_val)).unwrap();
         std::fs::write(dir.join("default.ini"), base.to_ini()).unwrap();
-        let path = save_port_setting(&dir, port, b, b_val).unwrap();
+        let path = save_port_setting(&dir, port, None, b, b_val).unwrap();
         assert_eq!(path, dir.join(settings_file_name(port)));
-        let saved = load_port_settings(&dir, port).unwrap();
+        let saved = load_port_profile(&dir, port, None).unwrap().settings;
         assert_eq!(saved.get(b), Some(&parsed(b, b_val)));
         assert_eq!(saved.get(a), Some(&parsed(a, a_val)));
         // The default profile is not touched.
         assert_eq!(read_profile(&dir.join("default.ini")).unwrap().settings, base);
         // A second save keeps the first one.
         let a_default = rongta_settings::def(a).unwrap().default;
-        save_port_setting(&dir, port, a, a_default).unwrap();
-        let saved = load_port_settings(&dir, port).unwrap();
+        save_port_setting(&dir, port, None, a, a_default).unwrap();
+        let saved = load_port_profile(&dir, port, None).unwrap().settings;
         assert_eq!(saved.get(b), Some(&parsed(b, b_val)));
         assert_eq!(saved.get(a), Some(&parsed(a, a_default)));
         // No temporary file is left.
@@ -2674,7 +2600,7 @@ mod tests {
             (port, "no_such_setting", "1"),
             (port, "density", "not a number"),
         ] {
-            assert!(save_port_setting(&dir, p, id, value).is_err(), "{p} {id} {value}");
+            assert!(save_port_setting(&dir, p, None, id, value).is_err(), "{p} {id} {value}");
         }
         // Nothing was written by the refusals.
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
@@ -2684,7 +2610,7 @@ mod tests {
         let broken = format!("{}\n[base]\ndensity=not-a-density\n", rongta_settings::ini::FORMAT_MARKER);
         std::fs::write(&file, &broken).unwrap();
         assert!(!port_settings_or_defaults(&dir, port).1.is_empty(), "the broken line must warn");
-        assert!(save_port_setting(&dir, port, "density", "3").is_err());
+        assert!(save_port_setting(&dir, port, None, "density", "3").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2917,8 +2843,9 @@ mod tests {
                 &mut backend,
                 &nv_logo_clear(),
                 0,
-                Duration::from_millis(10),
-                Duration::ZERO,
+                // Long enough for a second round when the machine is busy.
+                Duration::from_millis(500),
+                Duration::from_millis(5),
             )
             .unwrap_err();
         assert_eq!(err, StoredLogoError::Unconfirmed("The command was sent and the printer has not answered since. Check its power, then print a logo. The print queue is busy.".into()));
@@ -2964,8 +2891,8 @@ mod tests {
                 &mut backend,
                 &nv_logo_clear(),
                 0,
-                Duration::from_millis(10),
-                Duration::ZERO
+                Duration::from_millis(500),
+                Duration::from_millis(5)
             )
             .is_err());
         assert_eq!(backend.opened, 1);
@@ -2989,7 +2916,7 @@ mod tests {
         assert!(err.contains("RongtaUSB PORT:SN-B2"), "{err}");
         // Device operations and saving refuse instead of picking one.
         assert!(app.print_test(&mut backend).is_err());
-        assert!(app.save_settings().is_err());
+        assert!(app.save_profile().is_err());
         assert_eq!(backend.opened, 0);
     }
 
@@ -3028,17 +2955,6 @@ mod tests {
     }
 
     #[test]
-    fn try_select_refuses_to_discard_edits() {
-        let (mut app, _) = app_with_two("trysel");
-        app.try_select(0).unwrap();
-        app.set_setting("density", SettingValue::Number(7)).unwrap();
-        assert!(app.try_select(1).is_err());
-        assert_eq!(app.selected, Some(0));
-        assert!(app.try_select(0).is_ok());
-        assert!(app.try_select(9).is_err());
-    }
-
-    #[test]
     fn test_page_contains_esc_pos() {
         let page = TestPage::default().encode();
         assert_eq!(&page[..2], &[rongta_escpos::ESC, b'@']);
@@ -3049,9 +2965,9 @@ mod tests {
     fn settings_are_saved_per_port() {
         let (mut app, _) = app_with_one("save");
         app.set_setting("density", SettingValue::Number(3)).unwrap();
-        app.save_settings().unwrap();
+        app.save_profile().unwrap();
         assert!(!app.has_unsaved_changes());
-        app.settings.reset();
+        app.settings = PrinterSettings::default();
         app.selected = None;
         app.select(0);
         assert_eq!(app.settings.get_u32("density"), 3);
@@ -3062,7 +2978,7 @@ mod tests {
     fn default_profile_applies_to_new_printers() {
         let mut app = App::new(temp_dir("default"));
         app.set_setting("density", SettingValue::Number(5)).unwrap();
-        app.save_default_settings().unwrap();
+        app.save_default_profile().unwrap();
         assert!(!app.has_unsaved_changes());
         let mut backend = MockBackend::new(vec![printer("A1")]);
         app.refresh(&mut backend).unwrap();
@@ -3128,7 +3044,7 @@ mod tests {
             settings.to_ini(),
         )
         .unwrap();
-        let loaded = load_port_settings(&dir, "RongtaUSB PORT:ID-5&2a5d1e1&0&2").unwrap();
+        let loaded = load_port_profile(&dir, "RongtaUSB PORT:ID-5&2a5d1e1&0&2", None).unwrap().settings;
         assert_eq!(loaded.get_u32("density"), 9);
         // The same device now has a serial port name: found through its
         // instance.
@@ -3137,7 +3053,7 @@ mod tests {
         assert_eq!(profile.settings.get_u32("density"), 9);
         assert!(load_port_profile(&dir, &p.port_name, None).is_none());
         // A name that several ports collapsed into is ignored.
-        assert!(load_port_settings(&dir, "RongtaUSB PORT:ID-5_2a5d1e1_0_2").is_none());
+        assert!(load_port_profile(&dir, "RongtaUSB PORT:ID-5_2a5d1e1_0_2", None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3172,7 +3088,7 @@ mod tests {
         let app = App::new(dir.clone());
         assert_eq!(app.settings_path(&usb001.port_name), dir.join(PROFILE_FILE));
         assert_eq!(
-            app.load_settings_for(&usb001.port_name).map(|s| s.get_u32("density")),
+            app.load_profile(&usb001.port_name).map(|p| p.settings.get_u32("density")),
             Some(9)
         );
 
@@ -3291,11 +3207,13 @@ mod tests {
         units.flat_map(u16::to_le_bytes).collect()
     }
 
-    /// The files next to the profiles that saves could leave behind.
+    /// The files next to the profiles that saves could leave behind. The
+    /// lock file is there on purpose.
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != user_files::LOCK_FILE)
             .collect();
         names.sort();
         names
@@ -3442,7 +3360,7 @@ mod tests {
         assert!(app.load_warnings.is_empty());
         assert_eq!(app.log.iter().filter(|e| e.message.contains("feed_lines")).count(), 1);
         // The property page may edit such a profile too.
-        save_port_setting(&app.settings_dir, PORT_A1, "serial_baud", "9600").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, None, "serial_baud", "9600").unwrap();
         let now = read_profile(&file).unwrap();
         assert_eq!(now.settings.get_u32("density"), 3);
         assert!(now.notes.is_empty());
@@ -3473,7 +3391,7 @@ mod tests {
         assert_eq!(app.settings.get_u32("density"), 3);
         let text = app.profile_problem().unwrap().problem().unwrap();
         assert!(!text.contains("line"), "{text}");
-        let err = save_port_setting(&app.settings_dir, PORT_A1, "density", "4").unwrap_err();
+        let err = save_port_setting(&app.settings_dir, PORT_A1, None, "density", "4").unwrap_err();
         assert!(err.contains("newer Wrongta version"), "{err}");
         let _ = std::fs::remove_dir_all(&app.settings_dir);
     }
@@ -3485,7 +3403,7 @@ mod tests {
             assert_eq!(app.profile_problem().unwrap().state, ProfileState::Empty);
             assert_eq!(app.load_warnings.len(), 1);
             // The page leaves the repair to the app.
-            save_port_setting(&app.settings_dir, PORT_A1, "density", "3").unwrap_err();
+            save_port_setting(&app.settings_dir, PORT_A1, None, "density", "3").unwrap_err();
             assert_eq!(app.save_profile().unwrap().copy, None);
             assert!(app.profile_problem().is_none());
             let _ = std::fs::remove_dir_all(&app.settings_dir);
@@ -3541,19 +3459,78 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_that_appeared_since_loading_is_copied() {
-        let (mut app, _) = app_with_one("appeared");
-        std::fs::create_dir_all(&app.settings_dir).unwrap();
-        std::fs::write(app.default_profile_path(), precious_profile()).unwrap();
-        app.reload_settings().unwrap();
-        // Saved on the property page, starting from the default profile.
-        let file = save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
-        let page = std::fs::read(&file).unwrap();
-        app.set_setting("density", SettingValue::Number(9)).unwrap();
-        let copy = app.save_profile().unwrap().copy.unwrap();
-        assert_eq!(std::fs::read(copy).unwrap(), page);
-        assert_eq!(read_profile(&file).unwrap().settings, app.settings);
-        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    fn a_profile_that_appeared_since_loading_is_merged() {
+        for default in [Some(precious_profile()), None] {
+            let (mut app, _) = app_with_one("appeared");
+            if let Some(default) = &default {
+                std::fs::create_dir_all(&app.settings_dir).unwrap();
+                std::fs::write(app.default_profile_path(), default).unwrap();
+            }
+            app.reload_settings().unwrap();
+            // Saved on the property page, starting from the same values.
+            let save = |ip| save_port_setting(&app.settings_dir, PORT_A1, None, "network_ip", ip).unwrap();
+            let file = save("10.9.9.9");
+            app.set_setting("density", SettingValue::Number(9)).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert_eq!((saved.copy, &saved.taken_over[..]), (None, &["network_ip"][..]));
+            let now = read_profile(&file).unwrap().settings;
+            assert_eq!(now, app.settings);
+            assert_eq!(text_of("network_ip", &now), "10.9.9.9");
+            assert_eq!(now.get_u32("density"), 9);
+            assert_eq!(text_of("wifi_ssid", &now), if default.is_some() { "shop" } else { "" });
+
+            // Settings chosen as a whole are not mixed with the file.
+            std::fs::remove_file(&file).unwrap();
+            app.reload_settings().unwrap();
+            let other = app.settings_dir.join("other.ini");
+            std::fs::write(&other, "[base]\ndensity=2\n").unwrap();
+            app.use_profile(read_profile(&other).unwrap());
+            save_port_setting(&app.settings_dir, PORT_A1, None, "network_ip", "10.8.8.8").unwrap();
+            let page = std::fs::read(&file).unwrap();
+            let saved = app.save_profile().unwrap();
+            assert!(saved.taken_over.is_empty());
+            assert_eq!(std::fs::read(saved.copy.unwrap()).unwrap(), page);
+            assert_eq!(app.settings.get_u32("density"), 2);
+            let _ = std::fs::remove_dir_all(&app.settings_dir);
+        }
+    }
+
+    #[test]
+    fn programs_that_save_at_the_same_moment_lose_nothing() {
+        let changes = [
+            ("density", SettingValue::Number(3)),
+            ("network_ip", SettingValue::Text("10.1.2.3".into())),
+            ("wifi_ssid", SettingValue::Text("shop".into())),
+            ("network_mask", SettingValue::Text("255.0.0.0".into())),
+        ];
+        for exists in [false, true] {
+            let dir = temp_dir("together");
+            let file = dir.join(settings_file_name(PORT_A1));
+            if exists {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&file, PrinterSettings::default().to_ini()).unwrap();
+            }
+            // Every program has loaded the settings before the first saves.
+            let all_loaded = std::sync::Barrier::new(changes.len());
+            std::thread::scope(|scope| {
+                for (id, value) in &changes {
+                    let (dir, all_loaded) = (&dir, &all_loaded);
+                    scope.spawn(move || {
+                        let mut app = App::new(dir);
+                        app.refresh(&mut MockBackend::new(vec![printer("A1")])).unwrap();
+                        app.set_setting(id, value.clone()).unwrap();
+                        all_loaded.wait();
+                        app.save_profile().unwrap();
+                    });
+                }
+            });
+            let saved = read_profile(&file).unwrap().settings;
+            for (id, value) in &changes {
+                assert_eq!(saved.get(id), Some(value), "{id}, file existed: {exists}");
+            }
+            assert_eq!(names(&dir), [settings_file_name(PORT_A1)]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -3594,8 +3571,8 @@ mod tests {
         app.set_setting("density", SettingValue::Number(9)).unwrap();
         app.set_setting("network_mask", SettingValue::Text("255.0.0.0".into())).unwrap();
         // Meanwhile on the property page, one setting changed in both.
-        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.9.9.9").unwrap();
-        save_port_setting(&app.settings_dir, PORT_A1, "density", "1").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, None, "network_ip", "10.9.9.9").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, None, "density", "1").unwrap();
         let saved = app.save_profile().unwrap();
         assert_eq!(saved.taken_over, ["network_ip"]);
         assert_eq!(saved.copy, None);
@@ -3607,7 +3584,7 @@ mod tests {
         }
         // A reset replaces everything on purpose, so the change goes into
         // the copy instead.
-        save_port_setting(&app.settings_dir, PORT_A1, "network_ip", "10.8.8.8").unwrap();
+        save_port_setting(&app.settings_dir, PORT_A1, None, "network_ip", "10.8.8.8").unwrap();
         app.reset_settings();
         let saved = app.save_profile().unwrap();
         assert!(saved.taken_over.is_empty());
@@ -3655,7 +3632,7 @@ mod tests {
         app.refresh(&mut Broken).unwrap_err();
         assert_eq!(text_of("wifi_ssid", &app.settings), "shop");
         app.set_setting("density", SettingValue::Number(5)).unwrap();
-        app.save_default_settings().unwrap();
+        app.save_default_profile().unwrap();
         let saved = app.load_default_profile().unwrap().settings;
         assert_eq!(text_of("network_ip", &saved), "10.1.2.3");
         assert_eq!(saved.get_u32("density"), 5);
@@ -3670,7 +3647,7 @@ mod tests {
         std::fs::write(dir.join("RongtaUSB_PORT_ID-5_2a5d1e1_0_2.ini"), precious_profile()).unwrap();
         let shown = port_profile_or_default(&dir, &p.port_name, Some(&p)).unwrap();
         assert_eq!(text_of("wifi_ssid", &shown.settings), "shop");
-        save_port_setting_for(&dir, &p.port_name, Some(&p), "density", "7").unwrap();
+        save_port_setting(&dir, &p.port_name, Some(&p), "density", "7").unwrap();
         let mut app = App::new(&dir);
         app.refresh(&mut MockBackend::new(vec![p])).unwrap();
         assert_eq!(app.settings.get_u32("density"), 7);
@@ -3713,14 +3690,14 @@ mod tests {
             app.refresh(&mut backend).unwrap();
             assert_eq!(app.selected, None);
             assert!(app.has_unsaved_changes());
-            assert!(app.save_settings().is_err());
+            assert!(app.save_profile().is_err());
             // Back again.
             backend.printers.push(printer("A1"));
             app.refresh(&mut backend).unwrap();
             assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
             assert_eq!(app.settings.get_u32("density"), 7);
-            app.save_settings().unwrap();
-            assert_eq!(app.load_settings_for(PORT_A1).unwrap().get_u32("density"), 7);
+            app.save_profile().unwrap();
+            assert_eq!(app.load_profile(PORT_A1).unwrap().settings.get_u32("density"), 7);
             let _ = std::fs::remove_dir_all(&app.settings_dir);
         }
         // Edits that were dropped by selecting another printer stay dropped.
@@ -3754,7 +3731,7 @@ mod tests {
             let mut backend = MockBackend::new(vec![first()]);
             app.refresh(&mut backend).unwrap();
             app.set_setting("density", SettingValue::Number(3)).unwrap();
-            app.save_settings().unwrap();
+            app.save_profile().unwrap();
             if edited {
                 app.set_setting("density", SettingValue::Number(9)).unwrap();
             }
@@ -3769,8 +3746,8 @@ mod tests {
             assert_eq!(app.has_unsaved_changes(), edited);
             if edited {
                 assert_eq!(app.settings.get_u32("density"), 9);
-                app.save_settings().unwrap();
-                assert_eq!(app.load_settings_for(&now.port_name).unwrap().get_u32("density"), 9);
+                app.save_profile().unwrap();
+                assert_eq!(app.load_profile(&now.port_name).unwrap().settings.get_u32("density"), 9);
                 assert!(app.other_identity_profile().is_none());
             } else {
                 // The other name's profile can be the twin's: only offered.
@@ -3786,7 +3763,7 @@ mod tests {
                 app.use_profile(other);
                 assert!(app.has_unsaved_changes());
                 assert_eq!(app.settings.get_u32("density"), 3);
-                app.save_settings().unwrap();
+                app.save_profile().unwrap();
                 assert!(app.other_identity_profile().is_none());
             }
             // The profile under the serial number is still there, and is used
@@ -3820,7 +3797,7 @@ mod tests {
         app.refresh(&mut backend).unwrap();
         assert_eq!(app.selected_printer().unwrap().port_name, PLAIN);
         app.set_setting("density", SettingValue::Number(3)).unwrap();
-        app.save_settings().unwrap();
+        app.save_profile().unwrap();
         backend.printers = list(vec![at(0x0FE6, None), at(0x0DD4, None)]);
         app.refresh(&mut backend).unwrap();
         let now = app.selected_printer().unwrap();
@@ -3901,7 +3878,7 @@ mod tests {
         app.set_setting("density", SettingValue::Number(7)).unwrap();
         backend.printers.clear();
         app.refresh(&mut backend).unwrap();
-        app.save_default_settings().unwrap();
+        app.save_default_profile().unwrap();
         assert!(app.has_unsaved_changes());
         backend.printers = vec![printer("A1")];
         app.refresh(&mut backend).unwrap();
@@ -4237,24 +4214,6 @@ mod tests {
     }
 
     #[test]
-    fn drawer_and_beep_send_what_the_driver_sends() {
-        let (mut app, mut backend) = app_with_one("drawer");
-        let driver = |id: &str, value| {
-            rongta_settings::escpos_command(id, value, &PrinterSettings::default()).unwrap()
-        };
-        app.open_drawer(&mut backend, 2).unwrap();
-        assert_eq!(backend.written(), driver("drawer_kick", 1));
-        backend.device.borrow_mut().written.clear();
-        app.open_drawer(&mut backend, 5).unwrap();
-        assert_eq!(backend.written(), [0x1B, 0x70, 1, 0x19, 0xFF]);
-        assert!(app.open_drawer(&mut backend, 0).is_err());
-        backend.device.borrow_mut().written.clear();
-        app.beep(&mut backend, Beep::Short).unwrap();
-        app.beep(&mut backend, Beep::Long).unwrap();
-        assert_eq!(backend.written(), [driver("buzzer", 1), driver("buzzer", 2)].concat());
-    }
-
-    #[test]
     fn log_entries_carry_their_time() {
         let before = SystemTime::now();
         let entry = LogEntry::sent("x");
@@ -4410,6 +4369,17 @@ mod tests {
         assert!(err.contains("off and on"), "{err}");
         let err = app.initialize(&mut backend).unwrap_err();
         assert_eq!(err, "write failed: The device disconnected.");
+
+        // A network connection applies its timeout to each piece it sends.
+        let address: net::NetAddress = "192.168.1.50".parse().unwrap();
+        let mut backend = MockBackend::new(vec![address.printer()]);
+        app.refresh(&mut backend).unwrap();
+        app.select(0);
+        app.write(&mut backend, &vec![0; 8000 * 72]).unwrap();
+        assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(3)]);
+        backend.device.borrow_mut().fail_write = true;
+        let err = app.write(&mut backend, &vec![0; 8000 * 72]).unwrap_err();
+        assert!(err.contains("off and on"), "{err}");
     }
 
     #[test]

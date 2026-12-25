@@ -1,15 +1,16 @@
 //! `emulate`: a network printer without paper.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use rongta_app::emulator::{CloseReason, Emulator, EmulatorEvent, EmulatorOptions};
+use rongta_app::user_files::{new_file, Readers};
 use rongta_escpos::decode::{decode, Kind, RealTime};
 use rongta_escpos::guard::inspect;
+use rongta_escpos::qr_content::holds_password;
 
 use crate::cli::EmulateArgs;
 use crate::drawing::{draw_quietly, png};
@@ -155,11 +156,12 @@ fn receive(
     let mut saved = None;
     let mut picture = None;
     if let Some(files) = files {
-        let file = files.save(data)?;
+        let readers = Readers::with_secret(holds_password(data));
+        let file = files.save(data, readers)?;
         // A document without a line of text has no picture.
         if let Some(png) = page.as_ref().and_then(|page| png(page).ok()) {
             let path = file.with_extension("png");
-            write_new(&path, &png).map_err(|e| cannot_save(&path, &e))?;
+            write_new(&path, &png, readers).map_err(|e| cannot_save(&path, &e))?;
             picture = Some(path.display().to_string());
         }
         saved = Some(file.display().to_string());
@@ -217,7 +219,7 @@ struct Files {
 
 impl Files {
     /// Save `data` under the next free number.
-    fn save(&mut self, data: &[u8]) -> Outcome<PathBuf> {
+    fn save(&mut self, data: &[u8], readers: Readers) -> Outcome<PathBuf> {
         loop {
             let path = self.folder.join(format!("print-{:04}.bin", self.next));
             self.next += 1;
@@ -225,7 +227,7 @@ impl Files {
             if path.with_extension("png").exists() {
                 continue;
             }
-            match write_new(&path, data) {
+            match write_new(&path, data, readers) {
                 Ok(()) => return Ok(path),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(cannot_save(&path, &e)),
@@ -234,12 +236,8 @@ impl Files {
     }
 }
 
-fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(data)
+fn write_new(path: &Path, data: &[u8], readers: Readers) -> io::Result<()> {
+    new_file(readers).open(path)?.write_all(data)
 }
 
 fn cannot_save(path: &Path, error: &io::Error) -> Failure {

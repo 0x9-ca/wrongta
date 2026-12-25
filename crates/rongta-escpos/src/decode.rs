@@ -15,9 +15,6 @@
 //! Known commands are those of the ESC/POS standard, the ones Rongta adds
 //! and the configuration frames of [`crate::rp332`]. A name here says what a
 //! command is meant to do, not that the RP332 supports it.
-//!
-//! To decode data that arrives in pieces, collect it in a buffer, handle the
-//! first [`complete_len`] bytes and keep the remainder for the next round.
 
 use std::fmt;
 
@@ -287,14 +284,6 @@ fn drawer_pin(m: u8) -> u8 {
 /// Split `data` into commands.
 pub fn decode(data: &[u8]) -> Decoder<'_> {
     Decoder { data, at: 0 }
-}
-
-/// Number of bytes at the start of `data` that form whole commands. The rest,
-/// if any, is the beginning of a command whose end has not arrived yet.
-pub fn complete_len(data: &[u8]) -> usize {
-    decode(data)
-        .find(|c| matches!(c.kind, Kind::Truncated { .. }))
-        .map_or(data.len(), |c| c.offset)
 }
 
 /// Iterator returned by [`decode`].
@@ -1431,7 +1420,7 @@ mod tests {
                 data: &pixels
             }
         );
-        let data = built(|p| _ = p.column_bitmap(33, 2, &pixels[..6]).unwrap());
+        let data = [b"\x1B*\x21\x02\0", &pixels[..6]].concat();
         assert!(matches!(
             one(&data),
             Kind::ColumnBitmap {
@@ -1622,7 +1611,7 @@ mod tests {
             b"\x1DC2\x05\0".to_vec(),
         ]);
         for full in commands {
-            assert_eq!(complete_len(&full), full.len());
+            assert!(!decode(&full).any(|c| matches!(c.kind, Kind::Truncated { .. })));
             for cut in 1..full.len() {
                 let part = &full[..cut];
                 let mut got = decode(part);
@@ -1632,32 +1621,7 @@ mod tests {
                 };
                 assert!(missing >= 1 && missing <= full.len() - cut, "{part:02X?}");
                 assert_eq!((first.bytes, got.next()), (part, None));
-                assert_eq!(complete_len(part), 0);
             }
-        }
-    }
-
-    #[test]
-    fn data_in_pieces_gives_the_same_commands() {
-        let data = built(|p| {
-            p.init().line("Hello").raster(3, 5, &[0x1B; 15]).unwrap();
-            p.qr(b"abc", 4, QrErrorCorrection::Low).unwrap().feed(2);
-            p.cut(CutMode::Partial);
-        });
-        let want: Vec<_> = decode(&data).map(|c| c.bytes.to_vec()).collect();
-        for size in 1..data.len() {
-            let mut got: Vec<Vec<u8>> = Vec::new();
-            let mut buffer = Vec::new();
-            for chunk in data.chunks(size) {
-                buffer.extend_from_slice(chunk);
-                let whole = complete_len(&buffer);
-                got.extend(decode(&buffer[..whole]).map(|c| c.bytes.to_vec()));
-                buffer.drain(..whole);
-            }
-            assert!(buffer.is_empty());
-            // Only text can be split, and only into text.
-            assert_eq!(got.concat(), data);
-            assert!(got.len() >= want.len());
         }
     }
 

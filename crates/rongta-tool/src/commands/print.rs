@@ -1,12 +1,13 @@
 //! `print`: receipts from a template and a file with values. `examples`:
 //! templates to start with.
 
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use rongta_escpos::receipt::{Receipt, Template};
-use rongta_escpos::Bitmap;
-use rongta_image::ImageOptions;
+use rongta_escpos::receipt::{Data, Receipt, Template};
+use rongta_image::files::Pictures;
+use rongta_image::values::{
+    self, find, is_shortened, Record, Values, MAX_RECEIPTS, MAX_RECEIPT_BYTES,
+};
 
 use super::layout;
 use crate::ask::{consent, consent_by_option};
@@ -18,18 +19,9 @@ use crate::json::object;
 use crate::output::{self, note, out, warning};
 use crate::safety::check_data;
 use crate::target::Target;
-use crate::values::{self, Record, Values};
 
 /// Largest template. The template language has the same limit.
 const MAX_TEMPLATE: u64 = 1 << 20;
-/// Largest file with values.
-const MAX_VALUES: u64 = 4 << 20;
-/// Most receipts of one run, and the most bytes they may take together. A
-/// wrong file must not use up the paper of the shop.
-const MAX_RECEIPTS: usize = 500;
-const MAX_BYTES: usize = 64 << 20;
-/// Pictures kept in memory. A table can name another one in every row.
-const MAX_PICTURES: usize = 100;
 
 /// The files of docs/examples.
 const EXAMPLES: [(&str, &str); 5] = [
@@ -78,7 +70,7 @@ pub(crate) fn print(cli: &Cli, target: &Target, args: &PrintArgs) -> Outcome {
         ));
     }
     let name = files::source_name(&args.template);
-    let template = Template::parse(&files::read_text(&args.template, MAX_TEMPLATE)?)
+    let template = Template::parse(&files::read_receipt_text(&args.template, MAX_TEMPLATE)?)
         .map_err(|e| format!("{name}, {e}"))?;
     let set: Values = args.set.iter().cloned().collect();
     let fields = template.fields();
@@ -157,7 +149,7 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
     let (source, records) = match &args.data {
         Some(file) => {
             let name = files::source_name(file);
-            let records = values::parse(file, &files::read_text(file, MAX_VALUES)?)
+            let records = values::records(file, &files::read_receipt_text(file, values::MAX_FILE)?)
                 .map_err(|e| format!("cannot use {name}: {e}"))?;
             (name, records)
         }
@@ -166,7 +158,8 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
     let several = records.len() > 1;
     let chosen = choose(records, args.rows)?;
     let options = args.characters.options(&args.paper);
-    let mut pictures = Pictures::new(&args.template);
+    let folder = picture_folder(&args.template);
+    let mut pictures = Pictures::default();
     let mut receipts = Vec::with_capacity(chosen.len());
     let mut bytes = 0;
     for (row, record) in chosen {
@@ -175,24 +168,96 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
             (true, None) => format!("{source}, receipt {row}: "),
             (false, None) => String::new(),
         };
-        let data = record
-            .data(template, set, args.allow_missing)
+        let data = receipt_data(&record, template, set, args.allow_missing)
             .map_err(|e| format!("{place}{e}"))?;
         let receipt = template
             .render(&data, &options, &mut |name, width| {
-                pictures.get(name, width)
+                let folder = folder
+                    .as_deref()
+                    .ok_or("a template from stdin has no folder to take pictures from")?;
+                pictures.get(folder, name, width, |path, options| {
+                    layout::dots(path, options).map_err(|failure| failure.message)
+                })
             })
             .map_err(|e| format!("{place}{}, {e}", files::source_name(&args.template)))?;
         for warning in &receipt.warnings {
             warning!("{place}template {warning}");
         }
         bytes += receipt.bytes.len();
-        if bytes > MAX_BYTES {
+        if bytes > MAX_RECEIPT_BYTES {
             return Err("the receipts are too large for one run. Choose fewer with --rows".into());
         }
         receipts.push((row, receipt));
     }
     Ok(receipts)
+}
+
+/// Choose what `template` needs from `record`. The values in `set` go before
+/// those of the file. With `allow_missing` a name without a value is empty
+/// instead of an error.
+fn receipt_data(
+    record: &Record,
+    template: &Template,
+    set: &Values,
+    allow_missing: bool,
+) -> Result<Data, String> {
+    let mut data = Data::new();
+    let mut missing = Vec::new();
+    for list in template.lists() {
+        data.list(list);
+        let rows = match find(&record.lists, list) {
+            Some(rows) => rows.as_slice(),
+            None if allow_missing => &[],
+            None => {
+                missing.push(format!("the list {list}, which only a JSON file can have"));
+                continue;
+            }
+        };
+        let fields = template.fields();
+        for row in rows {
+            let cells = fields.iter().filter(|field| field.list == Some(list));
+            data.push(
+                list,
+                cells.filter_map(|field| Some((field.name, find(row, field.name)?.as_str()))),
+            );
+        }
+    }
+    for field in template.fields() {
+        let value = set
+            .get(field.name)
+            .or_else(|| find(&record.values, field.name));
+        match value {
+            Some(value) => {
+                if record.line.is_some() && is_shortened(value) {
+                    return Err(format!(
+                        "{value} is a number that Excel has shortened, and the digits are \
+                         lost. Format the column {} as text or as a number without decimals \
+                         and save the file again",
+                        field.name
+                    ));
+                }
+                data.set(field.name, value.as_str());
+            }
+            None if allow_missing => {
+                data.set(field.name, "");
+            }
+            // The rows of the list have to have it. If one does not, the
+            // template says which.
+            None if field.list.is_some() => {}
+            None if find(&record.lists, field.name).is_some() => {
+                missing.push(format!("{{{0}}}, which is a list for `@each {0}`", field.name));
+            }
+            None => missing.push(format!("{{{}}}", field.name)),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(data);
+    }
+    Err(format!(
+        "there is no value for {}. Add it to the --data file or give it with --set \
+         NAME=VALUE. --allow-missing prints nothing in its place",
+        missing.join(", ")
+    ))
 }
 
 /// The records in `rows` with their numbers.
@@ -215,72 +280,19 @@ fn choose(records: Vec<Record>, rows: Option<RowRange>) -> Outcome<Vec<(usize, R
     Ok((1..).zip(records).skip(from - 1).take(chosen).collect())
 }
 
-/// The pictures of `@image`. Their names can come from the values, so only
-/// files in the folder of the template or below it are opened.
-struct Pictures {
-    /// `None` for a template from stdin.
-    folder: Option<PathBuf>,
-    known: BTreeMap<String, Bitmap>,
-}
-
-impl Pictures {
-    fn new(template: &str) -> Self {
-        let folder = (template != "-").then(|| match Path::new(template).parent() {
-            Some(folder) if folder != Path::new("") => folder.to_path_buf(),
-            _ => PathBuf::from("."),
-        });
-        Pictures {
-            folder,
-            known: BTreeMap::new(),
-        }
-    }
-
-    fn get(&mut self, name: &str, width: u16) -> Result<Bitmap, String> {
-        if let Some(picture) = self.known.get(name) {
-            return Ok(picture.clone());
-        }
-        let folder = self
-            .folder
-            .as_deref()
-            .ok_or("a template from stdin has no folder to take pictures from")?;
-        let path = path_below(folder, name)?;
-        let path = path.to_str().ok_or("the path cannot be read as text")?;
-        let options = ImageOptions::for_dots(width.into());
-        let picture = layout::dots(path, &options).map_err(|failure| failure.message)?;
-        if self.known.len() >= MAX_PICTURES {
-            self.known.clear();
-        }
-        self.known.insert(name.into(), picture.clone());
-        Ok(picture)
-    }
-}
-
-/// The file `name` in `folder` or below it.
-fn path_below(folder: &Path, name: &str) -> Result<PathBuf, String> {
-    let outside = || "only pictures in the folder of the template or below it are printed";
-    let path = Path::new(name);
-    let plain = path.components().all(|c| matches!(c, Component::Normal(_)));
-    // A colon names a drive or a hidden stream of a file on Windows.
-    if name.is_empty() || !plain || name.contains(':') {
-        return Err(outside().into());
-    }
-    let resolve = |path: &Path| {
-        path.canonicalize()
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))
-    };
-    // A link inside the folder can lead out of it.
-    let file = folder.join(path);
-    if !resolve(&file)?.starts_with(resolve(folder)?) {
-        return Err(outside().into());
-    }
-    // Not the resolved path: Windows writes it as `\\?\C:\...`, which nobody
-    // knows from a message.
-    Ok(file)
+/// Where the pictures of `@image` are: beside the template or below it. A
+/// template from stdin has no folder.
+fn picture_folder(template: &str) -> Option<PathBuf> {
+    (template != "-").then(|| match Path::new(template).parent() {
+        Some(folder) if folder != Path::new("") => folder.to_path_buf(),
+        _ => PathBuf::from("."),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn rows_are_chosen_and_limited() {
@@ -299,42 +311,47 @@ mod tests {
         assert!(numbers(9, Some((3, Some(10)))).is_err());
     }
 
+    fn values(pairs: &[(&str, &str)]) -> Values {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
     #[test]
-    fn pictures_stay_below_the_folder_of_the_template() {
-        let dir =
-            std::env::temp_dir().join(format!("wrongta-tool-pictures-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let folder = dir.join("templates");
-        std::fs::create_dir_all(folder.join("logos")).unwrap();
-        for file in ["secret.png", "templates/logo.png", "templates/logos/a.png"] {
-            std::fs::write(dir.join(file), "x").unwrap();
+    fn a_receipt_gets_what_its_template_needs() {
+        let template = Template::parse(
+            "{shop} {valid_until}\n@each items\n{name} {shop}\n@end\n@if note\n{note}\n@end",
+        )
+        .unwrap();
+        let mut record = Record {
+            line: None,
+            values: values(&[("Shop", "Bakery"), ("Valid until", "May"), ("note", "")]),
+            lists: BTreeMap::from([("items".into(), vec![values(&[("Name", "Bread")])])]),
+        };
+        let mut wanted = Data::new();
+        wanted
+            .set("shop", "Cafe")
+            .set("valid_until", "May")
+            .set("note", "")
+            .push("items", [("name", "Bread")]);
+        let set = values(&[("shop", "Cafe")]);
+        assert_eq!(receipt_data(&record, &template, &set, false), Ok(wanted));
+
+        // Everything that is missing is named at once.
+        let missing = receipt_data(&Record::default(), &template, &set, false).unwrap_err();
+        for name in ["items", "{valid_until}", "{note}"] {
+            assert!(missing.contains(name), "{missing}");
         }
-        assert_eq!(path_below(&folder, "logo.png"), Ok(folder.join("logo.png")));
-        assert!(path_below(&folder, "logos/a.png").is_ok());
-        let absolute = dir.join("secret.png");
-        for name in [
-            "",
-            "..",
-            "../secret.png",
-            "logos/../../secret.png",
-            absolute.to_str().unwrap(),
-            "C:secret.png",
-            "logo.png:stream",
-        ] {
-            let error = path_below(&folder, name).unwrap_err();
-            assert!(
-                error.contains("only pictures in the folder"),
-                "{name}: {error}"
-            );
-        }
-        assert!(path_below(&folder, "none.png")
-            .unwrap_err()
-            .contains("none.png"));
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&absolute, folder.join("link.png")).unwrap();
-            assert!(path_below(&folder, "link.png").is_err());
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!missing.contains("{shop}"), "{missing}");
+        assert!(receipt_data(&Record::default(), &template, &set, true).is_ok());
+
+        // The number of a barcode, ruined by Excel. JSON writes it like this
+        // on purpose.
+        record.values.insert("note".into(), "4.00638E+12".into());
+        assert!(receipt_data(&record, &template, &set, false).is_ok());
+        record.line = Some(2);
+        let ruined = receipt_data(&record, &template, &set, false).unwrap_err();
+        assert!(ruined.contains("Excel"), "{ruined}");
     }
 }
