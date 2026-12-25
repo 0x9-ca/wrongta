@@ -237,6 +237,10 @@ impl Redaction {
 
     /// Shorten the serial number of `printer`, however it was reported.
     pub fn add_printer(&mut self, printer: &UsbPrinter) {
+        // Its instance is its address, which a report shows.
+        if crate::net::is_network_printer(printer) {
+            return;
+        }
         self.serials.extend(printer.serial.clone());
         if let DeviceId::Serial(token) = &printer.id {
             self.serials.push(token.clone());
@@ -1078,6 +1082,19 @@ mod tests {
             );
         }
         assert!(text.contains("error: wifi_key [removed]\n"));
+    }
+
+    #[test]
+    fn a_network_printer_keeps_its_address() {
+        for address in ["192.168.1.50", "kitchen.local", "[fe80::1]:9101"] {
+            let printer = address.parse::<crate::net::NetAddress>().unwrap().printer();
+            let text = build(&Inputs {
+                printers: vec![printer.clone()],
+                ..Inputs::default()
+            });
+            let line = format!("Port name: {}\n", printer.port_name);
+            assert!(text.contains(&line), "{text}");
+        }
     }
 
     #[test]
