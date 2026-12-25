@@ -385,8 +385,7 @@ pub(crate) fn sanitize_component(raw: &str, max: usize) -> String {
     format!("{body}~{:016x}", fnv1a64(raw.as_bytes()))
 }
 
-/// Token mapping used by the tagged v0.2.0 release and earlier (current
-/// builds still report version 0.2.0): every character outside
+/// Token mapping used by version 0.2.0 and earlier: every character outside
 /// `[A-Za-z0-9-_.]` became `_`, without a length bound or hash. Several
 /// values can map to one token (`5&2&0` and `5_2_0`), so this is only used to
 /// recognize ports and files that those versions created.

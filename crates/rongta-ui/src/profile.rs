@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, MAIN_SEPARATOR};
 
-use rongta_app::App;
 use rongta_usb::UsbPrinter;
 
 /// What the page shows of a profile.
@@ -46,12 +45,9 @@ pub fn load(settings_dir: &Path, port: &str, printer: Option<&UsbPrinter>) -> Pa
     }
 }
 
-/// Store one setting of `port`; the rest of its profile is kept. See
-/// [`rongta_app::save_port_setting`] for what is refused.
-///
-/// A profile that is found only through `printer` is first saved whole under
-/// the current name, as the app does. A new file with just this setting
-/// would hide all the others from the app.
+/// Store one setting of `port`; the rest of its profile is kept, also of one
+/// that [`load`] finds only through `printer`. See
+/// [`rongta_app::save_port_setting_for`] for what is refused.
 pub fn save(
     settings_dir: &Path,
     port: &str,
@@ -59,29 +55,7 @@ pub fn save(
     id: &str,
     text: &str,
 ) -> Result<(), String> {
-    rongta_settings::parse_value(id, text)?;
-    if let Some(printer) = printer.filter(|p| p.port_name == port) {
-        let has_file = |printer| rongta_app::load_port_profile(settings_dir, port, printer);
-        if has_file(None).is_none() && has_file(Some(printer)).is_some() {
-            adopt_old_profile(settings_dir, printer)?;
-        }
-    }
-    rongta_app::save_port_setting(settings_dir, port, id, text).map(drop)
-}
-
-/// Save the profile that `printer` has under an earlier name under its
-/// current one. The old file stays.
-fn adopt_old_profile(settings_dir: &Path, printer: &UsbPrinter) -> Result<(), String> {
-    let mut app = App::new(settings_dir);
-    app.printers = vec![printer.clone()];
-    app.select(0);
-    if let Some(first) = app.load_warnings.first() {
-        return Err(format!(
-            "the saved settings could not be read whole ({first}); open the Wrongta app to fix \
-             them first"
-        ));
-    }
-    app.save_settings()
+    rongta_app::save_port_setting_for(settings_dir, port, printer, id, text).map(drop)
 }
 
 #[cfg(test)]

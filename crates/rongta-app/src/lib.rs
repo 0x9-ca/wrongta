@@ -9,12 +9,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use rongta_escpos::codepage::{self, TextEncoder};
+use rongta_escpos::guard;
 use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
     OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
 };
+use rongta_settings::ini::NO_SETTINGS;
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
-use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
+use rongta_usb::{DeviceId, DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
 pub mod backup;
 pub mod diagnose;
@@ -27,6 +30,7 @@ pub mod monitor;
 pub mod net;
 pub mod printer_props;
 pub mod queue;
+pub mod raw_queue;
 pub mod report;
 pub mod sim;
 pub mod spooler;
@@ -72,6 +76,13 @@ pub trait Connection {
     fn check_idle(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// What the user should know about the state in which an earlier program
+    /// may have left the printer. [`App`] logs it once per connection. The
+    /// default is nothing.
+    fn notice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Device access used by [`App`]. The real implementation is [`UsbBackend`];
@@ -114,7 +125,7 @@ pub trait Backend {
 /// again as the last step, because verifying the identity in between can take
 /// seconds. A job that starts after the last check can still interleave with
 /// commands. The backend verifies the selected device's identity while the
-/// handle is open.
+/// handle is open (see `open_in_order` for what that proves).
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
@@ -122,8 +133,10 @@ const MAX_DRAIN_READS: usize = 32;
 /// How long [`UsbConnection::drain_input`] waits for stale input per read.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
 /// Read buffer for one answer. Larger than any answer we expect so that a
-/// bulk-IN packet never overflows the request.
-const ANSWER_BUFFER_LEN: usize = 64;
+/// bulk-IN packet never overflows the request. The network and the simulated
+/// connections use the same size, and [`Connection::read_more`] gives the
+/// rest of a longer answer.
+pub(crate) const ANSWER_BUFFER_LEN: usize = 64;
 
 const LOGO_STATUS_WAIT: Duration = Duration::from_secs(45);
 const LOGO_STATUS_PAUSE: Duration = Duration::from_millis(250);
@@ -153,7 +166,7 @@ impl std::error::Error for StoredLogoError {}
 struct UsbConnection {
     // Field order matters: the handle is closed before the lock is released.
     conn: rongta_usb::Connection,
-    _lock: DeviceLock,
+    lock: DeviceLock,
     /// The record of the device as it was when the handle was opened.
     printer: UsbPrinter,
     status_only: bool,
@@ -223,6 +236,22 @@ impl Connection for UsbConnection {
     fn check_idle(&mut self) -> Result<(), String> {
         spooler::check_idle(&self.printer, self.status_only)
     }
+
+    fn notice(&self) -> Option<String> {
+        self.lock
+            .was_abandoned()
+            .then(|| abandoned_notice(&self.printer.port_name))
+    }
+}
+
+/// For a lock whose holder died. Only a program that was already waiting for
+/// the lock learns of that ([`DeviceLock::was_abandoned`]), so no text may
+/// suggest that every crash is noticed.
+fn abandoned_notice(port: &str) -> String {
+    format!(
+        "Another Wrongta program stopped while it was using {port}. If the next printout is \
+         wrong, switch the printer off and on."
+    )
 }
 
 impl Backend for UsbBackend {
@@ -276,14 +305,14 @@ impl UsbBackend {
                     .map_err(|e| format!("cannot open {port}: {e}"))
             },
             || {
-                rongta_usb::enumerate()
+                rongta_usb::enumerate_for_check()
                     .map_err(|e| format!("cannot verify the identity of {port}: {e}"))
             },
         )?;
         conn.set_timeout(timeout);
         Ok(Box::new(UsbConnection {
             conn,
-            _lock: lock,
+            lock,
             printer,
             status_only,
         }))
@@ -300,9 +329,11 @@ fn open_in_order<C>(
 ) -> Result<(C, UsbPrinter), String> {
     check_idle(printer)?;
     let conn = open()?;
-    // Check after opening: the handle now pins the device, so a device
-    // that still answers with the expected identity at this path is the
-    // one the handle refers to.
+    // Check after opening: the handle now pins the device, so the device
+    // listed at this path is the one the handle refers to. A known device is
+    // not asked for its ID again. The list holds the ID it gave since Windows
+    // last reported its arrival, so a printer that took its place without a
+    // new arrival would go unnoticed.
     let mut now = same_device(printer, &enumerate()?)?.clone();
     // Windows can have given the printer another USB port, and with it
     // another queue, since the last refresh. Reading the number can also
@@ -487,27 +518,31 @@ impl Default for TestPage {
 }
 
 impl TestPage {
-    /// Refuse text that would not print as written. [`TestPage::encode`]
-    /// sends the bytes of the text, and the printer reads everything but
-    /// ASCII in its own code page.
+    /// Refuse text with characters that are in none of the printer's code
+    /// pages, such as Chinese ones or control codes.
     pub fn check(&self) -> Result<(), String> {
-        let text = [&self.title, &self.subtitle, &self.body];
-        let printable = |c: &char| matches!(c, ' '..='~' | '\t' | '\r' | '\n');
-        match text.iter().flat_map(|t| t.chars()).find(|c| !printable(c)) {
-            None => Ok(()),
-            Some(c) if c.is_control() => Err(format!(
-                "The test page cannot print the control character U+{:04X}. Remove it from the \
-                 text.",
-                u32::from(c)
-            )),
-            Some(c) => Err(format!(
-                "The test page can only print plain ASCII characters, so {c:?} would come out as \
-                 something else. Replace it in the text."
-            )),
-        }
+        [&self.title, &self.subtitle, &self.body]
+            .into_iter()
+            .try_for_each(|text| codepage::encode_text(text).map(drop))
+            .map_err(|e| format!("The test page was not printed because {e}. Change the text."))
     }
 
+    /// The bytes of the page. ASCII text gives the same bytes as in version
+    /// 0.4.0. Other text is printed in the code pages of Rongta's command set
+    /// (see [`codepage`]), which was not tested on the RP332, and the page
+    /// then ends with `ESC @`, so that the next receipt finds neither another
+    /// code page nor Chinese mode switched off. A character that
+    /// [`TestPage::check`] refuses becomes `?`.
     pub fn encode(&self) -> Vec<u8> {
+        let mut pages = TextEncoder::default();
+        let mut plain = true;
+        let mut encoded = |text: &str| {
+            let mut bytes = Vec::with_capacity(text.len());
+            pages.push(&mut bytes, text);
+            plain &= bytes.is_ascii();
+            bytes.push(b'\n');
+            bytes
+        };
         let mut esc = EscPos::new();
         esc.init();
         esc.align(if self.align_center {
@@ -517,16 +552,19 @@ impl TestPage {
         });
         esc.bold(self.bold)
             .size(self.width, self.height)
-            .line(&self.title);
-        esc.size(1, 1).bold(false).line(&self.subtitle);
+            .raw(&encoded(&self.title));
+        esc.size(1, 1).bold(false).raw(&encoded(&self.subtitle));
         esc.line("========================")
             .align(rongta_escpos::Align::Left);
         for line in self.body.lines() {
-            esc.line(line);
+            esc.raw(&encoded(line));
         }
         esc.feed(self.feed);
         if self.cut {
             esc.cut(CutMode::Partial);
+        }
+        if !plain {
+            esc.init();
         }
         esc.into_bytes()
     }
@@ -634,8 +672,8 @@ impl App {
 
     /// Re-enumerate printers.
     ///
-    /// The current selection is kept by port name, and its settings
-    /// (including unsaved edits) are left untouched. When the selected
+    /// The selected printer stays selected as long as it is connected, and its
+    /// settings (including unsaved edits) are left untouched. When the selected
     /// printer is gone the selection is cleared instead of moving to another
     /// printer. If it had unsaved edits, it is selected again with those
     /// edits as soon as a later refresh finds it. Otherwise, without a
@@ -645,7 +683,8 @@ impl App {
     ///
     /// A printer can get another port name while it stays connected: its
     /// serial number stops identifying it when a second printer with the
-    /// same one is connected. It stays selected and keeps unsaved edits.
+    /// same one is connected, and so does its USB instance when another model
+    /// has the same one. It stays selected and keeps unsaved edits.
     ///
     /// When the printers cannot be listed and none was selected, the default
     /// profile is loaded before the error is returned, so a caller that goes
@@ -688,11 +727,21 @@ impl App {
                     }
                 }
                 None => {
+                    let silent = self
+                        .printers
+                        .iter()
+                        .any(|p| p.id_query_failed && same_path(p, &old));
                     let name = old.port_name;
                     self.selected = None;
                     self.clear_status();
-                    self.log
-                        .push(LogEntry::info(format!("{name} is no longer connected")));
+                    self.log.push(LogEntry::info(if silent {
+                        format!(
+                            "The printer at the USB connection of {name} did not answer its ID \
+                             request, so it may be another one. Refresh again to find {name}"
+                        )
+                    } else {
+                        format!("{name} is no longer connected")
+                    }));
                     if self.dirty {
                         self.log
                             .push(LogEntry::info("Unsaved setting changes were kept"));
@@ -741,15 +790,26 @@ impl App {
         self.printers.iter().position(|p| p.port_name == port)
     }
 
-    /// The position of `old` in the current list: by port name, else the
-    /// printer at the same USB connection with the same serial number.
+    /// The position of `old` in the current list: the printer at the same USB
+    /// connection unless its serial number shows that it is another one, else
+    /// the printer with the same port name.
+    ///
+    /// The connection comes first because a port name can pass from one
+    /// printer to another while both are connected: two models can share a
+    /// USB instance, and a printer that did not answer its ID request is
+    /// named after its USB instance only until it answers.
     fn position_of_device(&self, old: &UsbPrinter) -> Option<usize> {
-        self.position_of(&old.port_name).or_else(|| {
-            let serial = old.serial_id()?;
-            self.printers
-                .iter()
-                .position(|p| same_path(p, old) && p.serial_id().as_ref() == Some(&serial))
-        })
+        let same_device = |p: &UsbPrinter| {
+            same_path(p, old)
+                && (p.port_name == old.port_name
+                    // Only its connection was known, and that is the same.
+                    || old.id_query_failed
+                    || (!p.id_query_failed && p.serial_id() == old.serial_id()))
+        };
+        self.printers
+            .iter()
+            .position(same_device)
+            .or_else(|| self.position_of(&old.port_name))
     }
 
     fn clear_status(&mut self) {
@@ -806,15 +866,22 @@ impl App {
     /// A profile saved for the selected printer under its other name, when
     /// it has none under the current one: a printer is named after its serial
     /// number, but after its USB connection while another printer with the
-    /// same serial number is connected. It can belong to that other printer,
-    /// so it is not loaded unless the user says so
+    /// same serial number is connected, and that name is longer while another
+    /// model has the same USB instance. The profile can belong to that other
+    /// printer, so it is not loaded unless the user says so
     /// ([`App::use_profile`]).
     pub fn other_identity_profile(&self) -> Option<Profile> {
         let printer = self.selected_printer()?;
         if self.load_profile(&printer.port_name).is_some() {
             return None;
         }
-        let names = [printer.serial_id(), Some(printer.instance_id())];
+        let names = [
+            printer.serial_id(),
+            Some(printer.instance_id()),
+            // instance_id() includes the USB ID while another model has the
+            // same USB instance.
+            Some(DeviceId::instance(&printer.instance)),
+        ];
         names
             .into_iter()
             .flatten()
@@ -1107,15 +1174,51 @@ impl App {
     /// the device lock until it is dropped and uses [`App::timeout`] for
     /// the lock wait, writes and reads.
     fn open(&mut self, backend: &mut dyn Backend) -> Result<Box<dyn Connection>, String> {
-        let printer = self.require_printer()?.clone();
-        backend.open_with_timeout(&printer, self.timeout)
+        let conn = backend.open_with_timeout(self.require_printer()?, self.timeout)?;
+        self.log_notice(conn.as_ref());
+        Ok(conn)
+    }
+
+    fn log_notice(&mut self, conn: &dyn Connection) {
+        self.log.extend(conn.notice().map(LogEntry::error));
+    }
+
+    /// Refuse to change what is stored in a printer that is not connected by
+    /// USB: a network printer or a Windows queue.
+    fn refuse_stored_changes(&self) -> Result<(), String> {
+        let printer = self.require_printer()?;
+        let reason = if net::is_network_printer(printer) {
+            "this was never tried over a network"
+        } else if raw_queue::is_queue_printer(printer) {
+            "a print queue does not say which printer it belongs to"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "Settings and logos stored in a printer can only be changed over USB, because {reason}. \
+             Nothing was sent. Connect the printer to this computer by USB."
+        ))
+    }
+
+    /// Refuse data that must not reach the selected printer.
+    fn check_data(&self, data: &[u8]) -> Result<(), String> {
+        let report = check_data(data)?;
+        if report.has(guard::Class::Configuration) || report.has(guard::Class::NvWrite) {
+            self.refuse_stored_changes()?;
+        }
+        Ok(())
     }
 
     /// Send `data` to the selected printer in one write.
     ///
-    /// Refused before the printer is opened: no data at all, and data that
-    /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
-    /// searched for further on, where it can be part of an image.
+    /// Refused before the printer is opened: no data at all, and data in
+    /// which the printer can take `1F 77` for a command (see
+    /// [`guard::Class::Forbidden`]). The pair is allowed inside an image or a
+    /// code. Data that changes stored settings or logos is refused unless the
+    /// printer is connected by USB.
+    ///
+    /// Nothing else is refused here. A front end that sends data from outside
+    /// the program must follow [`guard::Report::policy`] itself.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
         self.write_logged_as(backend, data, format_hex(data))
     }
@@ -1133,7 +1236,8 @@ impl App {
         data: &[u8],
         entry: String,
     ) -> Result<(), String> {
-        check_data(data)?;
+        self.check_data(data)?;
+        let queue = raw_queue::is_queue_printer(self.require_printer()?);
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
         // is full a tall image is accepted only as fast as it prints. Data
@@ -1143,7 +1247,8 @@ impl App {
             conn.set_timeout(self.timeout.saturating_add(extra));
         }
         conn.write_all(data).map_err(|e| {
-            if extra.is_zero() {
+            // A queue cancels what it did not take, and says so itself.
+            if extra.is_zero() || queue {
                 format!("write failed: {e}")
             } else {
                 format!(
@@ -1171,7 +1276,7 @@ impl App {
     ) -> Result<Vec<u8>, String> {
         const MOST: usize = 4096;
         const PAUSE: Duration = Duration::from_millis(200);
-        check_data(data)?;
+        self.check_data(data)?;
         let mut conn = self.open(backend)?;
         conn.drain_input()?;
         let mut answer = conn
@@ -1225,7 +1330,7 @@ impl App {
         self.write(backend, &data)
     }
 
-    /// Replace all stored logos on the selected printer.
+    /// Replace all stored logos on the selected printer. Only over USB.
     pub fn define_stored_logos(
         &mut self,
         backend: &mut dyn Backend,
@@ -1241,7 +1346,8 @@ impl App {
         )
     }
 
-    /// Clear the stored logos by replacing them with one blank image.
+    /// Clear the stored logos by replacing them with one blank image. Only
+    /// over USB.
     pub fn clear_stored_logos(&mut self, backend: &mut dyn Backend) -> Result<(), StoredLogoError> {
         self.send_stored_logos(
             backend,
@@ -1260,10 +1366,13 @@ impl App {
         wait: Duration,
         pause: Duration,
     ) -> Result<(), StoredLogoError> {
-        let printer = self.require_printer().map_err(StoredLogoError::NotSent)?;
-        let mut conn = backend
-            .open_with_timeout(printer, self.timeout)
+        let printer = self
+            .require_printer()
+            .map_err(StoredLogoError::NotSent)?
+            .clone();
+        self.refuse_stored_changes()
             .map_err(StoredLogoError::NotSent)?;
+        let mut conn = self.open(backend).map_err(StoredLogoError::NotSent)?;
         const NOT_READY: &str = "The printer is not ready, so nothing was sent.";
         let status = logo_readiness(conn.as_mut(), self.timeout, pause)
             .map_err(|cause| StoredLogoError::NotSent(format!("{NOT_READY} {cause}")))?;
@@ -1305,7 +1414,7 @@ impl App {
             };
             return Err(StoredLogoError::MayHaveSent(format!("{message} {cause}")));
         }
-        let result = wait_for_logo_status(backend, printer, conn, wait, pause);
+        let result = wait_for_logo_status(backend, &printer, conn, wait, pause);
         self.log
             .push(LogEntry::sent(format!("Sent {description}.")));
         result.map_err(StoredLogoError::Unconfirmed)
@@ -1361,12 +1470,14 @@ impl App {
     /// Send one Rongta configuration group ([`ConfigGroup`]) from the
     /// current settings: every frame is built and checked before the first
     /// one is written, then each frame is one write, 100 ms apart (Rongta's
-    /// tool waits 100 ms after each write). Only on an explicit user action.
+    /// tool waits 100 ms after each write). Only on an explicit user action,
+    /// and only over USB.
     pub fn apply_group(
         &mut self,
         backend: &mut dyn Backend,
         group: rongta_settings::ConfigGroup,
     ) -> Result<(), String> {
+        self.refuse_stored_changes()?;
         let frames = self.settings.group_frames(group)?;
         for f in &frames {
             rongta_escpos::rp332::check_frame(f).map_err(|e| e.to_string())?;
@@ -1446,6 +1557,7 @@ impl App {
     /// when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
         let mut conn = backend.open_for_status(self.require_printer()?, self.timeout)?;
+        self.log_notice(conn.as_ref());
         let mut report = StatusReport::default();
         let mut raw = [None; 4];
         let mut failures = Vec::new();
@@ -1520,17 +1632,24 @@ pub enum Beep {
     Long,
 }
 
-/// Refuse data that [`App::write`] must not send.
-fn check_data(data: &[u8]) -> Result<(), String> {
+/// Refuse data that must not reach any printer. Returns what else is in it.
+fn check_data(data: &[u8]) -> Result<guard::Report, String> {
     if data.is_empty() {
         return Err("There is nothing to send.".into());
     }
-    let mut command = data;
-    while let Some(rest) = command.strip_prefix(b"\x1B@") {
-        command = rest;
+    let report = guard::inspect(data);
+    let forbidden = report
+        .findings()
+        .iter()
+        .find(|f| f.class == guard::Class::Forbidden);
+    if let Some(finding) = forbidden {
+        return Err(format!(
+            "Nothing was sent. The bytes 1F 77 at byte {} are a command of other models (Wi-Fi or \
+             76 mm paper mode) and must not reach an RP332.",
+            finding.offset
+        ));
     }
-    // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
-    rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())
+    Ok(report)
 }
 
 /// Sent bytes as hex for the log, with the prefix `TX`.
@@ -1843,11 +1962,17 @@ pub enum ProfileState {
     /// The file holds no setting at all, as after a power failure during a
     /// save of version 0.4.0 or earlier.
     Empty,
-    /// Some lines could not be used. Those settings have their default.
+    /// Something in the file could not be used, or a newer version of Wrongta
+    /// wrote it. The settings that are missing have their default.
     Partial,
     /// The file exists but nothing could be read. Every setting has its
     /// default, and a save is refused while this lasts.
     Unreadable,
+}
+
+/// False for a network printer and for a Windows queue.
+pub(crate) fn is_usb_printer(printer: &UsbPrinter) -> bool {
+    !net::is_network_printer(printer) && !raw_queue::is_queue_printer(printer)
 }
 
 /// Whether two records describe the same USB connection.
@@ -1861,7 +1986,9 @@ pub struct Profile {
     pub settings: PrinterSettings,
     /// The file it was read from.
     pub path: PathBuf,
-    /// Lines of the file that could not be used (they keep their default).
+    /// What could not be used, mostly one line of the file each. Those
+    /// settings have their default. With more than 100, the last one gives
+    /// the number of the others.
     pub warnings: Vec<String>,
     /// Lines that were skipped on purpose because the Windows queue keeps
     /// those settings now. Nothing is wrong with the file.
@@ -1882,9 +2009,8 @@ impl Profile {
                 "The settings file {path} is empty, so the default settings are used."
             )),
             ProfileState::Partial => Some(format!(
-                "{} line(s) of {path} could not be loaded, so those settings show their \
-                 defaults. Saving replaces the file and keeps a copy of it.",
-                self.warnings.len()
+                "Not everything in {path} could be loaded. The settings that are missing show \
+                 their defaults. Saving replaces the file and keeps a copy of it."
             )),
             ProfileState::Unreadable => Some(format!(
                 "The settings file {path} could not be read, so all settings show their \
@@ -1923,17 +2049,11 @@ impl DecodedProfile {
                  settings after it are missing"
             ));
         }
-        let (settings, mut messages) = PrinterSettings::from_ini_lenient(&text);
-        // The lenient decoder lists the keys it skips on purpose before the
-        // problems. The strict decoder accepts those keys and stops at the
-        // first problem.
-        let first_problem = match PrinterSettings::from_ini_with_notes(&text) {
-            Ok(_) => messages.len(),
-            Err(e) => messages.iter().position(|m| *m == e).unwrap_or(0),
-        };
-        let unusable = messages.split_off(first_problem).into_iter();
+        let loaded = PrinterSettings::load_ini(&text);
+        // A file without settings is reported as empty, below.
+        let unusable = loaded.problems.into_iter().filter(|p| p != NO_SETTINGS);
         problems.extend(unusable.map(|p| {
-            if p.starts_with("line ") {
+            if is_about_a_value(&p) {
                 format!("{p}; that value was not loaded")
             } else {
                 p
@@ -1950,12 +2070,23 @@ impl DecodedProfile {
             ProfileState::Empty
         };
         DecodedProfile {
-            settings,
+            settings: loaded.settings,
             problems,
-            notes: messages,
+            notes: loaded.notes,
             state,
         }
     }
+}
+
+/// Whether a problem of [`rongta_settings::ini::load`] is about the value on
+/// one line, and not about a section header, the format of the file or the
+/// number of further problems.
+fn is_about_a_value(problem: &str) -> bool {
+    let what = problem
+        .strip_prefix("line ")
+        .and_then(|rest| rest.split_once(": "))
+        .map(|(_, what)| what);
+    what.is_some_and(|w| !w.starts_with("unknown section") && !w.starts_with("expected [section]"))
 }
 
 fn is_ini_comment(line: &str) -> bool {
@@ -2354,6 +2485,7 @@ struct MockDevice {
     late_job: bool,
     /// Results of the reads that follow an answer.
     more: std::collections::VecDeque<Result<Vec<u8>, String>>,
+    notice: Option<String>,
 }
 
 /// Backend used by tests: a fixed printer list and an in-memory device.
@@ -2437,6 +2569,9 @@ impl Connection for MockConnection {
             return Err("The print queue is busy.".into());
         }
         Ok(())
+    }
+    fn notice(&self) -> Option<String> {
+        self.device.borrow().notice.clone()
     }
 }
 
@@ -3327,6 +3462,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_line_with_a_value_is_said_to_have_one() {
+        let bad = "nothing\n".repeat(150);
+        let text = format!("; rongta-settings format 9\n[nowhere]\n[base\ndensity=99\n{bad}");
+        let decoded = DecodedProfile::new(text.as_bytes());
+        let has_suffix = |p: &String| p.ends_with("; that value was not loaded");
+        let [newer, unknown, open, value, .., rest] = &decoded.problems[..] else {
+            panic!("{:?}", decoded.problems);
+        };
+        assert!(newer.contains("newer Wrongta version") && !has_suffix(newer), "{newer}");
+        assert!(unknown.contains("[nowhere]") && !has_suffix(unknown), "{unknown}");
+        assert!(open.starts_with("line 3: ") && !has_suffix(open), "{open}");
+        assert!(value.contains("density") && has_suffix(value), "{value}");
+        assert_eq!(rest, "and 54 more");
+
+        // A newer format alone: the values are there, but a page must not
+        // write the file.
+        let newer = "; rongta-settings format 9\n[base]\ndensity=3\n\n";
+        let (app, _, _) = app_with_profile("newer-format", newer.as_bytes());
+        assert_eq!(app.settings.get_u32("density"), 3);
+        let text = app.profile_problem().unwrap().problem().unwrap();
+        assert!(!text.contains("line"), "{text}");
+        let err = save_port_setting(&app.settings_dir, PORT_A1, "density", "4").unwrap_err();
+        assert!(err.contains("newer Wrongta version"), "{err}");
+        let _ = std::fs::remove_dir_all(&app.settings_dir);
+    }
+
+    #[test]
     fn an_empty_profile_is_reported_and_replaced() {
         for content in [&b""[..], b"\0\0\0\0", b" \r\n", b"; rongta-settings format 2\n\n[base]\n"] {
             let (mut app, _, _) = app_with_profile("empty", content);
@@ -3647,6 +3809,102 @@ mod tests {
         }
     }
 
+    /// A printer named after a USB instance that another model has as well.
+    #[test]
+    fn a_name_that_passes_to_another_model_does_not_take_the_selection() {
+        const PLAIN: &str = "RongtaUSB PORT:ID-5&1&0&1";
+        let at = |vid: u16, serial: Option<&str>| {
+            let mut p = printer_at(serial, "5&1&0&1");
+            p.vid = vid;
+            p.path = p.path.replace("vid_0dd4", &format!("vid_{vid:04x}"));
+            p
+        };
+        let list = |mut printers: Vec<UsbPrinter>| {
+            rongta_usb::resolve_identities(&mut printers);
+            printers
+        };
+        // Neither has a serial number, so both get longer names.
+        let dir = temp_dir("shared-instance");
+        let mut app = App::new(&dir);
+        let mut backend = MockBackend::new(list(vec![at(0x0DD4, None)]));
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, PLAIN);
+        app.set_setting("density", SettingValue::Number(3)).unwrap();
+        app.save_settings().unwrap();
+        backend.printers = list(vec![at(0x0FE6, None), at(0x0DD4, None)]);
+        app.refresh(&mut backend).unwrap();
+        let now = app.selected_printer().unwrap();
+        assert_eq!(now.vid, 0x0DD4);
+        assert_ne!(now.port_name, PLAIN);
+        // The profile can also be the other model's, so it is only offered.
+        assert_eq!(app.settings, PrinterSettings::default());
+        assert_eq!(app.other_identity_profile().unwrap().path, app.settings_path(PLAIN));
+
+        // A printer there that says nothing about itself can be another one.
+        let mut silent = at(0x0DD4, None);
+        silent.id_query_failed = true;
+        backend.printers = vec![silent.clone()];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+
+        // The selected printer did not answer at first. Once it does, only
+        // the other model still needs the plain name.
+        let mut app = App::new(&dir);
+        let mut backend = MockBackend::new(list(vec![silent]));
+        app.refresh(&mut backend).unwrap();
+        app.set_setting("density", SettingValue::Number(9)).unwrap();
+        backend.printers = list(vec![at(0x0FE6, None), at(0x0DD4, Some("A1"))]);
+        assert_eq!(backend.printers[0].port_name, PLAIN);
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected_printer().unwrap().port_name, PORT_A1);
+        assert_eq!(app.settings.get_u32("density"), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_or_unknown_printer_at_the_same_connection_is_not_selected() {
+        let (mut app, mut backend) = app_with_one("same-connection");
+        app.set_setting("density", SettingValue::Number(7)).unwrap();
+        let mut silent = printer_at(None, "A1");
+        silent.id_query_failed = true;
+        backend.printers = vec![silent];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+        assert!(app.has_unsaved_changes());
+        let said = |app: &App, text: &str| app.log.iter().any(|e| e.message.contains(text));
+        assert!(said(&app, "did not answer its ID request"));
+        assert!(!said(&app, "no longer connected"));
+        // It answers again.
+        backend.printers = vec![printer("A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.settings.get_u32("density"), 7);
+        backend.printers = vec![printer_at(Some("B2"), "A1")];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+        assert!(said(&app, "no longer connected"));
+    }
+
+    #[test]
+    fn a_connection_notice_is_logged_once_per_operation() {
+        let (mut app, mut backend) = app_with_one("notice");
+        let count = |app: &App| {
+            let notices = app.log.iter().filter(|e| e.message.contains("switch the printer off"));
+            notices.count()
+        };
+        app.initialize(&mut backend).unwrap();
+        assert_eq!(count(&app), 0);
+        backend.device.borrow_mut().notice = Some(abandoned_notice(PORT_A1));
+        app.initialize(&mut backend).unwrap();
+        assert_eq!(count(&app), 1);
+        for _ in 0..6 {
+            backend.answer(&[HEALTHY]);
+        }
+        app.query_status(&mut backend).unwrap();
+        assert_eq!(count(&app), 2);
+        clear_without_pauses(&mut app, &mut backend).unwrap();
+        assert_eq!(count(&app), 3);
+    }
+
     #[test]
     fn a_default_profile_does_not_save_the_edits_of_a_disconnected_printer() {
         let (mut app, mut backend) = app_with_one("default-disconnected");
@@ -3882,18 +4140,59 @@ mod tests {
         assert_eq!(backend.opened, 0);
     }
 
+    /// Written out from the code of version 0.4.0.
     #[test]
-    fn the_test_page_refuses_text_it_would_garble() {
+    fn an_ascii_test_page_has_the_bytes_of_version_0_4_0() {
+        let (mut app, mut backend) = app_with_one("test-page-ascii");
+        app.print_test(&mut backend).unwrap();
+        let mut expected = b"\x1B@\x1Ba\x01\x1BE\x01\x1D!\x00RONGTA\n".to_vec();
+        expected.extend(b"\x1D!\x00\x1BE\x00Printer test\n========================\n\x1Ba\x00");
+        expected.extend(b"1234567890 ABCDEFGHIJ\nESC/POS test page\n\n\n\x1DV\x01");
+        assert_eq!(backend.written(), expected);
+
+        app.test_page = TestPage {
+            title: "a\tb ~".into(),
+            subtitle: String::new(),
+            body: "one\r\ntwo\n\nthree".into(),
+            bold: false,
+            align_center: false,
+            width: 2,
+            height: 2,
+            cut: false,
+            feed: 0,
+        };
+        backend.device.borrow_mut().written.clear();
+        app.print_test(&mut backend).unwrap();
+        let mut expected = b"\x1B@\x1Ba\x00\x1BE\x00\x1D!\x11a\tb ~\n".to_vec();
+        expected.extend(b"\x1D!\x00\x1BE\x00\n========================\n\x1Ba\x00");
+        expected.extend(b"one\ntwo\n\nthree\n");
+        assert_eq!(backend.written(), expected);
+    }
+
+    #[test]
+    fn the_test_page_prints_accented_text_through_code_pages() {
         let (mut app, mut backend) = app_with_one("test-page");
-        for (text, named) in [("Caf\u{e9}", "'\u{e9}'"), ("5 \u{20ac}", "'\u{20ac}'"), ("\x1F\x77", "U+001F")] {
+        app.test_page = TestPage {
+            title: "Caf\u{e9}".into(),
+            body: "5 \u{20ac}\nplain".into(),
+            ..TestPage::default()
+        };
+        app.print_test(&mut backend).unwrap();
+        let written = backend.written();
+        let has = |part: &[u8]| written.windows(part.len()).any(|w| w == part);
+        // Leave Chinese mode, select PC437, and the same for the euro sign.
+        assert!(has(b"Caf\x1C.\x1Bt\x00\x82\n"), "{written:02X?}");
+        assert!(has(b"5 \x1C.\x1Bt\x13\xD5\nplain\n"), "{written:02X?}");
+        assert!(written.ends_with(b"\x1DV\x01\x1B@"), "{written:02X?}");
+
+        backend.device.borrow_mut().written.clear();
+        for (text, named) in [("\u{6f22}", "U+6F22"), ("\x1F\x77", "U+001F")] {
             app.test_page.body = text.into();
             let err = app.print_test(&mut backend).unwrap_err();
             assert!(err.contains(named), "{err}");
+            assert!(app.test_page.encode().windows(2).any(|w| w == b"\x00?"));
         }
-        assert_eq!(backend.opened, 0);
-        app.test_page = TestPage::default();
-        app.print_test(&mut backend).unwrap();
-        assert_eq!(backend.written(), TestPage::default().encode());
+        assert!(backend.written().is_empty());
     }
 
     #[test]
@@ -4060,14 +4359,16 @@ mod tests {
     }
 
     #[test]
-    fn writes_never_start_with_1f_77() {
+    fn writes_never_hold_1f_77_as_a_command() {
         let (mut app, mut backend) = app_with_one("guard");
         assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
         assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
         assert!(app.send_hex(&mut backend, "1B 40 1F 77 01").is_err());
         assert!(app.send_hex(&mut backend, "1B 40 1B 40 1F 77").is_err());
+        let err = app.send_text(&mut backend, "Hello\n\x1F\x77").unwrap_err();
+        assert!(err.contains("at byte 6"), "{err}");
         assert!(backend.written().is_empty());
-        // Further on the pair can be image data.
+        // The pair can be image data.
         app.send_hex(&mut backend, "1B 40 1D 76 30 00 02 00 01 00 1F 77")
             .unwrap();
     }
