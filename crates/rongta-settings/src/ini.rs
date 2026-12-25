@@ -61,6 +61,9 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Most messages of one kind [`load`] returns for a file.
 const MAX_MESSAGES: usize = 100;
 
+/// Problem of a file without any known key.
+const NO_SETTINGS: &str = "the file contains no settings";
+
 fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String {
     let mut out = format!("{FORMAT_MARKER}\n\n");
     for section in Section::ALL {
@@ -211,7 +214,7 @@ pub fn read_file(path: &Path) -> io::Result<String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(invalid("the file is too large to be a settings file"));
     }
-    String::from_utf8(bytes).map_err(|_| invalid("the file is not UTF-8 text"))
+    String::from_utf8(bytes).map_err(|_| invalid("the file is not UTF-8 text; save it as UTF-8"))
 }
 
 /// Parse an INI file. Unknown sections, unknown keys, invalid values, keys
@@ -236,10 +239,13 @@ pub(super) fn decode_with_notes(text: &str) -> Result<(PrinterSettings, Vec<Stri
 /// failing the whole file: the setting keeps its default and the returned
 /// list says why. The list starts with the notes about keys that were skipped
 /// on purpose; [`load`] keeps those apart.
+///
+/// Callers take each message for a value that was not loaded, so a file
+/// without settings, for example an empty one, gives no message here.
 pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
     let loaded = load(text);
     let mut warnings = loaded.notes;
-    warnings.extend(loaded.problems);
+    warnings.extend(loaded.problems.into_iter().filter(|p| p != NO_SETTINGS));
     (loaded.settings, warnings)
 }
 
@@ -248,8 +254,8 @@ pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
 pub struct Loaded {
     /// The values that could be used, defaults for the rest.
     pub settings: PrinterSettings,
-    /// What is wrong with the file, in file order. Saving the settings over
-    /// the file would lose what these lines hold.
+    /// What is wrong with the file, in the order it was found. Saving the
+    /// settings over the file would lose what these lines hold.
     pub problems: Vec<String>,
     /// Keys that were skipped on purpose because the Windows queue keeps
     /// these settings now. Every profile of 0.3.0 and earlier has some;
@@ -291,7 +297,8 @@ impl Messages {
 /// values because only the Windows queue stores them. A profile therefore
 /// never changes them.
 ///
-/// When a key is set twice, the later value is used and the line is reported.
+/// When a key is set twice, the later valid value is used and the line it
+/// replaces is reported.
 pub fn load(text: &str) -> Loaded {
     // Windows PowerShell and Notepad can put a byte order mark in front.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -307,7 +314,7 @@ pub fn load(text: &str) -> Loaded {
     }
     let current_syntax = format.is_some_and(|n| n >= FORMAT);
     let mut section: Option<Section> = None;
-    let mut seen_on: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_on: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut has_settings = false;
     for (index, raw) in text.lines().enumerate() {
         let line_no = index + 1;
@@ -367,18 +374,20 @@ pub fn load(text: &str) -> Loaded {
             ));
             continue;
         }
-        if let Some(first) = seen_on.insert(def.id, line_no) {
-            problems.push(format!(
-                "line {line_no}: {} is already set on line {first}",
-                def.id
-            ));
-        }
-        if let Err(e) = decode_value(def, value.trim(), section, current_syntax, &mut settings) {
-            problems.push(format!("line {line_no}: {e}"));
+        match decode_value(def, value.trim(), section, current_syntax, &mut settings) {
+            Ok(()) => {
+                if let Some(first) = set_on.insert(def.id, line_no) {
+                    problems.push(format!(
+                        "line {first}: {} is set again on line {line_no}",
+                        def.id
+                    ));
+                }
+            }
+            Err(e) => problems.push(format!("line {line_no}: {e}")),
         }
     }
     if !has_settings {
-        problems.push("the file contains no settings".to_string());
+        problems.push(NO_SETTINGS.to_string());
     }
     Loaded {
         settings,
@@ -640,6 +649,8 @@ mod tests {
             let loaded = load(text);
             assert_eq!(loaded.settings, PrinterSettings::default());
             assert_eq!(loaded.problems, ["the file contains no settings"]);
+            // An empty profile can be saved again without a warning.
+            assert_eq!(decode_lenient(text), (PrinterSettings::default(), Vec::new()));
         }
         assert_eq!(
             decode(&exported.replace('\n', "\r\n")).unwrap(),
@@ -652,10 +663,16 @@ mod tests {
     #[test]
     fn a_key_that_is_set_twice_is_reported() {
         let text = "[communication]\nnetwork_ip=10.0.0.1\n[communication]\nNetwork_IP=10.0.0.2\n";
-        assert_eq!(decode(text).unwrap_err(), "line 4: network_ip is already set on line 2");
+        assert_eq!(decode(text).unwrap_err(), "line 2: network_ip is set again on line 4");
         let loaded = load(text);
         assert_eq!(loaded.settings.get_str("network_ip"), "10.0.0.2");
         assert_eq!(loaded.problems.len(), 1);
+        // One message when one of the two values is not used anyway.
+        for (text, line) in [("density=3\ndensity=x\n", 2), ("density=x\ndensity=3\n", 1)] {
+            let loaded = load(text);
+            assert_eq!(loaded.settings.get_u32("density"), 3);
+            assert_eq!(loaded.problems, [format!("line {line}: density expects a number from 0 to 15")]);
+        }
     }
 
     #[test]
