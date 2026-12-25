@@ -4,7 +4,9 @@ use eframe::egui;
 use egui::RichText;
 
 #[cfg(any(windows, test))]
-use rongta_driver::queues::QueueRemovals;
+use rongta_driver::{queues::QueueRemovals, report::InstallReport};
+#[cfg(any(windows, test))]
+use rongta_usb::UsbPrinter;
 
 #[cfg(windows)]
 use super::dialogs::Confirm;
@@ -33,6 +35,43 @@ const NO_QUEUES: &str = "There are no Rongta queues.";
 #[cfg(windows)]
 fn monitor_state() -> Result<bool, String> {
     rongta_driver::install::monitor_registered().map_err(|e| e.to_string())
+}
+
+/// What an installation for `printers` did, and whether that is what the user
+/// asked for. The reasons are in the text of the report on this page.
+#[cfg(any(windows, test))]
+fn installation_result(report: &InstallReport, printers: &[UsbPrinter]) -> (String, bool) {
+    if !report.ok() {
+        return (
+            "Installation had errors; see the Windows printers page".into(),
+            false,
+        );
+    }
+    if !report.queues.is_empty() {
+        let queues = counted(report.queues.len(), "queue");
+        return (format!("The driver and {queues} are installed."), true);
+    }
+    let driver = !report.drivers.is_empty() || !report.kept_drivers.is_empty();
+    let (message, ok) = if printers.is_empty() {
+        (
+            "The driver is installed. No queue was created, because no supported printer is \
+             connected.",
+            true,
+        )
+    } else if driver {
+        (
+            "The driver is installed, but no queue was created for any connected printer. The \
+             Windows printers page says why.",
+            false,
+        )
+    } else {
+        (
+            "No driver or queue was installed, because the drivers fit no connected printer. The \
+             Windows printers page says why.",
+            false,
+        )
+    };
+    (message.into(), ok)
 }
 
 impl RongtaGui {
@@ -235,18 +274,7 @@ impl RongtaGui {
                 }
             }
             let report = rongta_driver::install::install_all(&printers);
-            let ok = report.ok();
-            let message = if !ok {
-                "Installation had errors; see the Windows printers page".to_string()
-            } else if report.queues.is_empty() {
-                "The driver is installed. No queue was created, because no printer is connected."
-                    .to_string()
-            } else {
-                format!(
-                    "The driver and {} are installed.",
-                    counted(report.queues.len(), "queue")
-                )
-            };
+            let (message, ok) = installation_result(&report, &printers);
             WindowsOutcome {
                 output: Some(report.summary()),
                 message,
@@ -386,6 +414,54 @@ mod tests {
         gui.poll_jobs();
         assert_eq!(gui.windows_queues, Ok(Vec::new()));
         assert!(gui.jobs.is_idle());
+    }
+
+    #[test]
+    fn an_installation_says_what_was_installed() {
+        let printers = demo_gui("installation").app.printers;
+        let drivers = || vec!["Rongta Receipt 80mm".to_string()];
+        let said = |report: &InstallReport, printers: &[UsbPrinter]| {
+            let (message, ok) = installation_result(report, printers);
+            (message.contains("is installed"), message.contains("is connected"), ok)
+        };
+
+        let added = InstallReport {
+            drivers: drivers(),
+            ..Default::default()
+        };
+        let kept = InstallReport {
+            kept_drivers: drivers(),
+            ..Default::default()
+        };
+        for report in [&added, &kept] {
+            assert_eq!(said(report, &[]), (true, true, true));
+            assert_eq!(said(report, &printers), (true, false, false));
+        }
+
+        // An impact printer gets no driver and no queue.
+        let mut impact = printers[0].clone();
+        impact.model = Some("RP76III".into());
+        assert!(rongta_driver::models::variants_for([&impact]).is_empty());
+        let nothing = InstallReport {
+            warnings: vec!["no queue for the RP76III".into()],
+            ..Default::default()
+        };
+        assert!(nothing.ok());
+        assert_eq!(said(&nothing, &[impact]), (false, false, false));
+
+        let queue = InstallReport {
+            queues: vec!["Kitchen".into()],
+            ..added
+        };
+        assert_eq!(
+            installation_result(&queue, &printers),
+            ("The driver and 1 queue are installed.".into(), true)
+        );
+        let failed = InstallReport {
+            errors: vec!["access denied".into()],
+            ..queue
+        };
+        assert!(!installation_result(&failed, &printers).1);
     }
 
     #[test]
