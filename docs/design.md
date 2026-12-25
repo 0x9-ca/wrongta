@@ -42,8 +42,9 @@ so the tool can recognise and remove an old registration.
 
 `wrongta_ui.dll` exports only `DllGetClassObject` and `DllCanUnloadNow`.
 
-The following tables describe the libraries. The README says what the CLI and
-the GUI offer.
+The following tables describe the libraries. The [README](../README.md) says
+what the CLI and the GUI offer, and [development.md](development.md) how to
+build, test and release them.
 
 ### Modules of `rongta-escpos`
 
@@ -72,6 +73,7 @@ The crate root holds `App`, the `Backend` trait and the profiles.
 | `queue`, `printer_props` | The document settings and the printer properties of a queue. Windows keeps them in two places with two interfaces. |
 | `installed`, `elevate` | Check the installed programs, and run the installed tool as administrator. A tool of another version is refused before the prompt. `run_account` tells whether an elevated program runs as another account and so has other settings. |
 | `net` | Printers reached over [raw TCP](#network-printers). |
+| `raw_queue` | Prints prepared bytes through a [Windows queue](#printing-through-a-queue) as a RAW document. |
 | `jobs` | Lists queues and documents, and cancels, pauses, resumes or restarts one document. It uses the rules of `spooler`, so a document shown as finished never blocks a command. |
 | `diagnose` | Turns collected facts into advice why a printer does not print. The rules are a pure function, separate from the code that reads Windows, so they are tested on any host. |
 | `monitor` | Turns the same facts into one verdict for monitoring systems, as Nagios or Prometheus text. |
@@ -477,7 +479,10 @@ An encoder checks its input first and appends nothing on an error.
   the largest size that fits. The results have not been measured on paper.
 * **QR codes** hold at most 7089 bytes, and fewer at a higher error
   correction level or with mixed characters. Data that no code can hold at
-  the chosen level is refused.
+  the chosen level is refused. They use the common `GS ( k` functions. Rongta's
+  RP80 command set and the one for the RP325 to RP328 do not list these and
+  document `GS Z` and `ESC Z` for QR codes instead. If a test shows that the RP332
+  ignores `GS ( k`, those are the commands to add.
 * **PDF417** uses functions 65 to 70, 80 and 81 of `GS ( k` from the ESC/POS
   specification. Rongta documents no PDF417 for the RP332, and it has not
   been tested there.
@@ -509,11 +514,19 @@ and the strictest one applies to the stream:
 | Warn | unknown commands; the bytes of a real-time command inside an image or code |
 | Send | none |
 
-The caller asks the user. `App::write` does not call `inspect`. It refuses
-only empty data and data that starts with `1F 77`, also after a leading
-`ESC @`. It does not search the rest, where the two bytes can be part of an
-image or an address. Wrongta builds no `1F 77` command itself: on other
-models it is a Wi-Fi command or the 76 mm paper mode.
+The guard works at two levels:
+
+* **Library.** `App::write`, `App::query_raw` and `raw_queue::send` run
+  `inspect` on everything they send. They refuse empty data and `1F 77` wherever
+  the printer could take it for a command, and the error gives the position.
+  Inside an image, a barcode or a code the two bytes are allowed. `App` also
+  refuses configuration frames and stored logos for network printers and queues.
+* **Front ends.** For raw data they refuse a stream that ends inside a command,
+  and they ask before a finding that needs a confirmation. The CLI needs `--yes`
+  for it when it has no terminal.
+
+Wrongta builds no `1F 77` command itself: on other models it is a Wi-Fi command
+or the 76 mm paper mode.
 
 An RP332 ignored real-time commands inside `FS q` data (see below). Inside
 `GS v 0`, which every Windows page uses, this has not been tested.
@@ -629,8 +642,10 @@ tested on an RP332 with narrow paper.
   works in the order given under
   [Concurrency](#concurrency-the-device-lock). It verifies the identity
   and Wrongta port name at the selected path by enumerating again while the
-  device is open. A mismatch prompts a refresh. A replacement printer with
-  the same socket-based identity can pass this check.
+  device is open. This uses `enumerate_for_check`, which does not ask a silent
+  device for its ID again within 30 s, so that one such printer does not delay
+  every command for another one. A mismatch prompts a refresh. A replacement
+  printer with the same socket-based identity can pass this check.
 * A printer can get another port name while it stays connected, for example
   when a second one with the same serial number is connected. It stays
   selected and keeps unsaved edits. Settings saved under its other name are
@@ -648,9 +663,12 @@ tested on an RP332 with narrow paper.
   Before saving or sending anything, the command checks that the requested
   value has a mode command. It rejects actions, unsupported settings,
   stored-only settings and any other value it cannot send. For a
-  configuration setting, it directs the user to the group's Apply button
-  in the GUI so the user can see the exact bytes and a warning before
-  the GUI sends anything.
+  configuration setting it names `settings send-group`, which shows all values
+  of the group, the exact bytes and a warning before it sends anything, like the
+  group's Apply button in the GUI.
+* When a program that was already waiting for the device lock learns that the
+  previous holder died, `App::log` gets an entry that says so and advises to
+  switch the printer off and on if the next printout is wrong.
 
 ### Settings files
 
@@ -743,71 +761,128 @@ interface of an RP332. It differs from USB in these points:
   connection is reset, and the printer may then discard print data it has not
   read yet. The backend says that no more data follows and reads the
   printer's answers until none has come for 250 ms or the timeout is over.
-* The Ethernet settings can cut off the connection they arrive on. Front ends
-  should offer configuration groups only for USB printers. The backend itself
-  does not refuse them.
+* The Ethernet settings can cut off the connection they arrive on, so `App`
+  refuses configuration groups for these printers. It also refuses to replace or
+  clear their stored logos.
+
+Only the CLI offers network printers (`--host`). The GUI lists USB printers.
+
+### Printing through a queue
+
+`raw_queue::send` hands prepared bytes to a Windows queue as one RAW document,
+which the driver leaves unchanged. `QueueBackend` gives `App` the same path.
+
+* Windows prints one document after the other, so this path needs neither the
+  device lock nor the idle check. It also reaches printers that this PC does not
+  see on USB.
+* A queue gives no answers. Success means that Windows took the document. It can
+  still wait, or stop because the paper is out.
+* If Windows does not take the whole document, it is cancelled, because half an
+  image would leave the printer waiting for the rest.
+* The calls to Windows have no time limit.
+* The queue can belong to any printer, so `App` refuses configuration groups and
+  stored logos here too.
+
+The CLI offers it as `--queue`. It has not been tested on Windows.
 
 ## GUI (`wrongta-gui`)
 
-`egui`/`eframe` application with a printer list and pages for Dashboard,
-Settings, Tools, Status, Windows printers and Activity. Each list entry shows
-the printer's Windows print queues with their current names, its Windows USB
-port and its serial number. Refresh reads the USB printers and the Rongta
-driver's queues together, and a queue belongs to the printer whose USB port it
-prints to (never matched by name), so a queue renamed in Windows shows its new
-name after Refresh. The program calls itself "Wrongta Printer Tool" (window
-title, heading, `wrongta-tool --help`): it is this project, not Rongta's
-software. "Rongta" stays where it names the printers, the driver "Rongta
-Receipt 80mm" and other Windows objects. It is a thin view over
-`rongta-app::App`. The Tools page supports nine barcode symbologies,
-QR codes, image printing, formatted text and an editable test page.
-"Self test" on the Dashboard invokes the printer's built-in test
-(`GS ( A`). The CLI can send the corresponding bytes with `send`.
+An `egui`/`eframe` program over `rongta-app::App`. It calls itself "Wrongta
+Printer Tool", because it is this project and not Rongta's software. "Rongta"
+stays where it names the printers, the driver "Rongta Receipt 80mm" and other
+Windows objects.
 
-Settings workflows differ from the CLI: Import loads a file without saving
-it, Defaults resets the editor only, Save/Load need a selected printer (so
-`default.ini` cannot be edited in the GUI), the export path defaults to the
-relative `rongta-settings.ini` (resolved against the GUI's working
-directory), and export leaves out the Wi-Fi key unless "Export secrets" is
-ticked.
+### Structure
 
-* Device I/O, USB refresh and Windows install tasks run on worker threads,
-  one operation per device at a time. A panic in a job is reported, not
-  fatal.
-* Switching printers with unsaved edits asks first. Printers that share a
-  serial are flagged.
-* Image files are converted by [`rongta-image`](#images-rongta-image) with
-  its default options for the paper width.
+The window has a title row, six tabs, the printer list and one page. `Tab::ALL`
+is the list of tabs. A page is one of two kinds:
+
+| Kind | Where | Pages |
+|------|-------|-------|
+| The window's own | `gui/dashboard.rs`, `settings_page.rs` with `queue_panel.rs` and `logos.rs`, `status_page.rs`, `windows_page.rs`, `log_page.rs` | Dashboard, Printer settings, Printer status, Driver and queues, Activity |
+| Listed | `pages/`, registered in `page_host::pages()` | everything under Print, Copy a setup, Printer does not print, Support report, Waiting documents |
+
+* **A listed page never opens a printer.** It gets a `PageEnv` with what it may
+  read and returns `PageAction`s, such as "send these bytes", which the window
+  carries out. A page can therefore be tested without a window, and only
+  `gui/operations.rs` starts work on a printer. `Worker` runs a page's own slow
+  work, such as reading a file or the documents of a queue, on another thread.
+* **One list of places.** `gui/places.rs` lists every page and every tab inside
+  the printer settings. The self-check and the layout tests use it, so a new page
+  cannot be forgotten.
+* **Jobs.** Device I/O, refresh and Windows tasks run on worker threads, one
+  operation per device at a time. A panic in a job is reported and not fatal.
+* **Small windows.** Below 760 x 460 points the tabs and the printer list become
+  drop-down lists and the page scrolls as a whole. The window can be 900 x 560
+  points at the smallest, so this happens with a larger text size
+  ([rule](ui-readability.md#text-size-rule)).
+
+### Printers
+
+Each entry of the list shows the printer's Windows queues with their current
+names, its Windows USB port and its serial number. A queue belongs to the printer
+whose USB port it prints to and is never matched by name, so a renamed queue shows
+its new name after Refresh. Printers that share a serial number are marked.
+
+`--port NAME` selects a printer at the start. It takes the port name, the Windows
+port (`USB001`) or the name of a queue. The property page and `wrongta-tool gui`
+use it.
+
+### Settings and files
+
+* Import shows what the file would change, merges it into the editor and saves
+  nothing. Defaults changes the editor only. Save writes only what was changed in
+  the window. Save and Load need a selected printer, so `default.ini` cannot be
+  edited here. Switching printers with unsaved edits asks first.
+* Files whose name has no folder go to the user's Documents folder (known-folder
+  API), never to the folder the program was started in. Reports, setups and the
+  saved activity get a free name (`-2`, `-3`). The export asks before it replaces a
+  file and leaves out the Wi-Fi key unless "Export secrets" is ticked. There is no
+  file dialog: paths are typed, pasted or dropped on the window.
+* "Copy a setup" uses the same `backup` text as the CLI. What it loads becomes
+  unsaved edits.
 * On the Windows queue settings tab, "Save for me" updates personal
   preferences. "Save for every user (administrator)" elevates only
   `%ProgramFiles%\Wrongta\wrongta-tool.exe` to change queue defaults or
   printer properties. Before launch, the GUI applies the same checks to
   the folder and executable as the Rongta property page does when opening
   the GUI. The GUI reads the settings back after saving.
-* On the Windows printers page, "Check" looks for an old Wrongta monitor
-  registration. "Install driver + create queues" calls `install_all` with
-  the printer list from the last Refresh. "List queues" lists Rongta queues and
-  "Remove all Rongta queues" asks for confirmation. Installation and
-  removal require an elevated GUI. The window stays open until either has
-  finished, and `wrongta-tool` holds back Ctrl+C meanwhile, because the
+* While the GUI is elevated and the user's other programs are not, it neither
+  opens nor saves designs, and it neither uploads nor clears logos. Both live in a
+  folder that those programs could redirect.
+
+### Windows tasks
+
+* "Install driver + create queues" compares the printer list with a new one and
+  runs the installer of the CLI. It cannot be pressed without administrator rights.
+  "Remove all Rongta queues" asks first. A line about an old port monitor appears
+  only when one is left over.
+* The window stays open until an installation, a removal or a write to the printer
+  has finished, and `wrongta-tool` holds back Ctrl+C meanwhile, because the
   installer may have to start the Print Spooler again. Windows gives a
   closed console only a few seconds. End task, a crash or a shutdown can
   still interrupt the work. Run `net start spooler` if printing has stopped
   afterwards.
-* The Activity log records job outcomes. Queue saves report their result
-  below the tab's buttons. Other failures appear in the error banner.
+* The Activity log holds the last 2000 entries. The bytes of a print with a Wi-Fi
+  password are not shown there.
 * At start-up the GUI, like `wrongta-tool`, restricts run-time DLL loading
   to System32 (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`). If an
   OpenGL driver ever fails to load, check this first
   (`rongta_driver::harden_dll_search`). Failures of those two calls are
   ignored, leaving the default search order.
+* If the window cannot open and nobody can read a console, a message box says why
+  and names `wrongta-tool`. Exit status 1 covers this and a wrong argument.
 
-The GUI targets Windows x86, x64 and ARM64 and can be built on Linux/macOS
-for development. The x86 GUI and CLI refuse to run under WOW64.
-`--self-check` renders the pages and dialogs headlessly.
-`--demo` simulates printers and supplies an empty queue list on Refresh. Save still
-writes real INI files, and the Windows printers page can install drivers
-and remove real queues. The simulated printers lack Windows USB ports.
+### Without a printer
+
+The GUI builds and runs on Linux and macOS for development. The x86 programs
+refuse to run under WOW64.
+
+* `--demo` has made-up printers and queues, and a list for the state they report,
+  such as paper out. Saving still writes real settings files, and the Windows
+  pages still act on the real system.
+* `--self-check` draws every place and dialog once without a window. A failure is a
+  panic with exit status 101.
 
 ## Windows driver exposure (`rongta-driver`)
 
@@ -984,8 +1059,8 @@ signed catalog: either Authenticode-signed with a certificate the machine
 trusts (for example through the Trusted Publishers store), or signed by
 Microsoft (WHQL) for distribution through Windows Update. Neither variant
 has been tested with this driver. The `AddPrinterDriverW`/`DRIVER_INFO_3`
-path requires no signed catalog for Wrongta, so signing is optional
-(README, "Code signing"). The driver cannot be distributed through
+path requires no signed catalog for Wrongta, so [signing is
+optional](../README.md#code-signing). The driver cannot be distributed through
 Windows Update, and Point and Print cannot install it as a package. (With the default
 `RestrictDriverInstallationToAdministrators=1` since 2021, Point and Print
 needs an administrator for package-aware drivers too, and Windows Protected
@@ -1000,9 +1075,10 @@ keeps ASCII letters, digits, spaces and `- _ . + # ( )`, and substitutes
 `_` for other characters. It adds a numeric suffix to avoid duplicate
 names and limits the result to 128 characters.
 
-The `uninstall` command attempts to remove every local queue using a
-Rongta driver. It opens each with `PRINTER_ALL_ACCESS` and reports partial
-results. It cancels no print job, so a queue with jobs can stay listed until
+The `uninstall` command lists every local queue using a Rongta driver, asks,
+and attempts to remove them all. It opens each with `PRINTER_ALL_ACCESS` and
+reports partial results. `--monitor` and the report of a set USB flag follow in
+any case. It cancels no print job, so a queue with jobs can stay listed until
 they are gone, and it reports such a queue as not finished. Printers of
 Remote Desktop clients are left alone. Drivers, program files, settings and
 USB flags remain in place.
@@ -1064,7 +1140,7 @@ The driver uses UniDrv's property pages by default. The hidden
   directs users to the Windows queue settings tab in the Wrongta Printer
   Tool. Settings without a working command on the RP332 cannot be changed,
   and the Wi-Fi key row shows "(not stored)".
-* `rongta_app::save_port_setting` starts from the file as it is at that
+* `rongta_app::save_port_setting_for` starts from the file as it is at that
   moment, validates the edit and preserves the other settings. It rejects
   secrets, queue settings and actions, and refuses to rewrite a profile that
   was not read whole. A profile under a v0.2.0 name is first saved whole
@@ -1074,7 +1150,9 @@ The driver uses UniDrv's property pages by default. The hidden
   what to do with it.
 * "Open full tool" launches only `%ProgramFiles%\Wrongta\wrongta-gui.exe`
   (known-folder API) with `CreateProcessW`, using the absolute path and the
-  install folder as working directory. Before that, the folder and exe must
+  install folder as working directory, and passes `--port` with the printer's port
+  name. An installed GUI of v0.4.0 does not know that option and is started without
+  it. Before that, the folder and exe must
   not be links or junctions, must be owned by SYSTEM, Administrators or
   TrustedInstaller, and must not be writable by any other account. Both stay
   open until the process has been created: the exe with read/execute data
@@ -1094,28 +1172,41 @@ The driver uses UniDrv's property pages by default. The hidden
 
 ## Tool (`wrongta-tool`)
 
-| Subcommand | Function or original equivalent |
-|-----------|---------------------|
-| `list` | "Printer USB"/port selection list |
-| `info` / `id` | printer information page (`id`: parsed 1284 fields, not the raw string) |
-| `status` | printer state page (`DLE EOT`) |
-| `test` | test print (a fixed ESC/POS receipt; the built-in self test is GUI-only) |
-| `init`, `cut`, `send` | "80Cmd Test" control commands |
-| `ports` | printers by port name with their USB port and queues |
-| `monitor status` / `monitor uninstall` | Check or remove an old Wrongta monitor registration. |
-| `install` / `uninstall` / `queues` | Install the driver and queues, remove Rongta queues or list them. |
-| `usb-ids list` / `usb-ids add` / `usb-ids remove` | List handled USB IDs or change the additional IDs. |
-| `serial-flag status` / `serial-flag remove` | Check or remove `IgnoreHWSerNum` for RP332 revisions. |
-| `identify <queue>` | Print an identification receipt after confirmation. |
-| `queue-settings <queue>` | Read or change queue settings with repeatable `--set` arguments. Use `--all-users` for queue defaults and to change printer properties. |
-| `settings list/apply/save/load/export/import/set/reset` | parameter dialogs |
-| `driver gpd` / `driver models` | none (prints a generated GPD; lists models and driver variants) |
-| `gui` | starts `wrongta-gui` (next to the tool or in `%ProgramFiles%\Wrongta`; on Windows never through `PATH`, elsewhere a bare `wrongta-gui` is looked up in `PATH` as a fallback) |
+`wrongta-tool --help` lists the commands and the README explains them. The parts
+of the program:
 
-Use either `--port` or `--id` to select a printer for `info`, `id`, `status`,
-`test`, `init`, `cut`, `send` and `settings`. The `--timeout` option controls
-the lock wait and direct I/O for commands that communicate with the printer.
-The tool exits with 0 on success, 1 on error and 2 on a clap usage error.
+| Module | Purpose |
+|--------|---------|
+| `cli` | The command line with all help texts. `Command::accepts` says for each command which options for the choice of a printer it can use. The match has no default, so a new command has to decide. |
+| `target`, `select` | The printer: one on USB (`--port`, `--id` or the only one), `--host`, `--queue` or `--simulate`. |
+| `commands` | One module per group of commands. |
+| `delivery` | The last step of every command that sends data: send, or write to a file (`--output`), or list (`--dry-run`), or draw (`--preview`). |
+| `safety`, `ask` | The [check of raw data](#checks-on-a-finished-stream) and the questions on the terminal. |
+| `output`, `json`, `error` | Text or one JSON document, and the exit status. |
+
+* **Nothing is ignored.** An option that a command cannot use is an error with exit
+  status 2, and nothing is done. A global option that is silently dropped would
+  print on the wrong printer. No argument of a subcommand may have the name of a
+  global option, which a test checks.
+* **Exit status.** `error::Kind` maps every failure to 1 (other), 2 (usage or no
+  confirmation), 3 (no such printer), 4 (busy, not ready, no answer) or 5
+  (administrator rights). `check` uses the codes 0 to 3 of monitoring systems, also
+  for a wrong option.
+* **Questions** are asked only when input and output are terminals. Otherwise a
+  command that would ask stops with 2 unless `--yes` or its own option is given.
+  `install` is the exception: it answers its questions with no and goes on.
+* **JSON** has `schema` 1, `ok`, `notes`, `warnings` and `error`. Letters outside
+  ASCII are escaped, because Windows PowerShell 5.1 reads the output of programs in
+  the console's code page. `emulate` and `check --watch` print one document per
+  line.
+* **Secrets** need an option (`--with-secrets`), and a password can come from
+  stdin.
+* `gui` starts `wrongta-gui` from the tool's own folder or from
+  `%ProgramFiles%\Wrongta`, on Windows never through `PATH`.
+* `emulate` is a network printer for trials. It listens on this PC only by default,
+  accepts at most eight connections at a time and does not model an RP332.
+* `docs/examples` is compiled into the program, and `examples` writes it out. The
+  tests print every example.
 
 ## Microsoft components
 
@@ -1133,11 +1224,19 @@ so the driver needs no vendor render DLL.
   receive jobs intended for the original printer.
 * Each USB device that does not answer the ID request can delay every
   enumeration by about 3 s, including when the property page looks up a USB port.
+  The check before each command asks such a device only every 30 s.
 * A USB device chooses the text in its device ID. Hidden characters are
   removed or made visible, so the text cannot reorder or split the line it is
   shown in.
 * Raw TCP printing has no authentication and no encryption. Whatever answers
   at the address receives the print data.
+* `wrongta-tool emulate` accepts connections without authentication. It listens on
+  `127.0.0.1` unless the user names another address, and then warns. It shows and
+  saves what it receives, passwords in Wi-Fi codes included.
+* Raw data from a file or from another program can hold commands that change the
+  printer. The [guard](#checks-on-a-finished-stream) finds the known ones. Values in
+  a receipt template cannot send commands, and a template can only read pictures from
+  its own folder and the folders in it.
 * `wrongta_ui.dll` may run in elevated property-sheet hosts. It treats
   page state as an ID and verifies the GUI path, ownership and permissions
   before launch. It saves validated edits in the user's INI profile.
@@ -1162,10 +1261,11 @@ so the driver needs no vendor render DLL.
 * Versions before v0.3.0 could store a plaintext Wi-Fi key under the old
   monitor's registry key, which every user can read. Installation deletes
   that value. If the deletion fails, installation reports it and the key
-  remains readable. Current INI profiles, their `.bak-N` copies and CLI
-  exports can also contain the Wi-Fi key in plain text.
+  remains readable. Current INI profiles and their `.bak-N` copies can also
+  contain the Wi-Fi key in plain text. Exports and backups contain it only when the
+  user asks for that.
 * Release binaries are unsigned unless signing is configured in CI. The README
-  explains when signing matters under "Code signing". The separate
+  explains [when signing matters](../README.md#code-signing). The separate
   tag-only `sign` job in the `release-signing` environment never
   checks out or builds code and treats the build's packages as hostile
   input (only the expected regular files are accepted, and the signed zips
@@ -1260,9 +1360,18 @@ requests and manual starts. The Rust and `cargo-xwin` versions are pinned.
   decoding, the settings and INI model, profile files, network printing with
   a local listener, image conversion, GPD commands and complete print jobs
   built from the GPD, the review of installed drivers, queue planning, legacy
-  registry cleanup, OEM UI port policy and page ownership, CLI selection, and
-  GUI jobs and settings. The `rongta-monreg` tests also check the source for
-  code that writes to the old `Ports` key.
+  registry cleanup, and OEM UI port policy and page ownership. The
+  `rongta-monreg` tests also check the source for code that writes to the old
+  `Ports` key.
+* **Tests of the CLI** (`crates/rongta-tool/tests`) run the real program with
+  simulated printers, the emulator and a settings folder of their own. They check
+  the bytes it sends, its output and its exit status, and print every template of
+  `docs/examples`.
+* **Tests of the GUI** drive the real window without a display, through the names
+  that a screen reader gets. `window_tests` print from every page and compare the
+  bytes. `layout_tests` check that every control can be reached and has a name in
+  the smallest window and at every text size. `picture_tests` draw every place, and
+  save the pictures when `WRONGTA_SHOTS` names a folder.
 * **Tests on Windows** without a gate cover USB I/O with named pipes in place
   of a printer, and the device lock with several holders and with a holder
   that dies.
@@ -1297,13 +1406,20 @@ mainly:
 * the length-prefix rules and the second request for 1284 IDs, cancelling a
   blocked write and partial-write counts;
 * `DeviceLock` across sessions and the installer lock;
-* installing over a driver of an older published version, restoring shared
-  driver files, warnings for unmatched queues and moves between USB ports;
+* installing over v0.4.0 or a driver of an older published version, restoring
+  shared driver files, warnings for unmatched queues and moves between USB ports;
 * the OEM UI page and its GUI launch with pinned handles;
 * the exact feed and cut order on several pages, the 58 mm and 76 mm paper
   sizes and the spacing of blank bands. Jobs through both queues printed;
 * barcode, QR and PDF417 sizes, code pages, the buzzer, the drawer commands
-  sent without a queue, images on narrow paper and network printing.
+  sent without a queue, images on narrow paper and network printing;
+* RAW documents through a queue, the list of waiting documents, and restoring the
+  settings of a queue from a file;
+* the GUI on Windows after its reconstruction: fonts, clipboard, dropped files,
+  screen readers and the message box when OpenGL is missing.
+
+The README has the steps of [a hardware test
+session](../README.md#a-hardware-test-session).
 
 ## Known follow-ups
 
