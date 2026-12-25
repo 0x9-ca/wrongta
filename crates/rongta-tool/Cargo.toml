@@ -21,9 +21,6 @@ rongta-driver = { path = "../rongta-driver" }
 rongta-image = { path = "../rongta-image" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-# Reads the data of a receipt. arbitrary_precision keeps numbers as they are
-# written: 3.20 has to print as 3.20 and not as 3.2.
-serde_json = { version = "1", features = ["arbitrary_precision"] }
 
 [target.'cfg(windows)'.dependencies]
 # `gui` must not hand its pipes to the program it starts.

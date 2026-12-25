@@ -270,8 +270,7 @@ pub(super) fn dots(file: &str, options: &ImageOptions) -> Outcome<Bitmap> {
         Some(problem) => warning!("{file}: {problem}"),
         None => {}
     }
-    let width = u16::try_from(raster.width()).map_err(|_| "the image is too wide")?;
-    Ok(Bitmap::new(width, raster.into_rows()).map_err(|e| e.to_string())?)
+    Ok(raster.into_bitmap()?)
 }
 
 /// How to convert a picture for paper with `paper` dots.

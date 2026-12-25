@@ -16,17 +16,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui;
 use rongta_app::user_files::{self, WriteMode};
-use rongta_escpos::codepage::CodePage;
 use rongta_escpos::receipt::{Data, Options, Receipt, Template, TemplateError};
 use rongta_escpos::render::{self, render};
 use rongta_escpos::Bitmap;
-use rongta_image::{logo, ImageOptions};
+use rongta_image::values::{Table, Values};
+use rongta_image::{files, logo, ImageOptions};
 
 use super::files::{dropped_file, file_field, full_path, user_files_blocked};
 use super::preview::Preview;
 use super::{
     ask, check_print, choice, counted, dpi, fail, hint, labelled, main_button, page_head, send,
-    send_button, split, untested, warn, PageAction, PageEnv, Worker,
+    send_button, sentence, split, untested, warn, PageAction, PageEnv, Worker,
 };
 
 /// Largest design file. The template language has the same limit.
@@ -324,38 +324,14 @@ fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     read().map_err(|e| format!("Cannot open {}: {e}", path.display()))
 }
 
-/// The text of a file as Notepad and Excel write it: UTF-8, UTF-16 with a
-/// mark in front, or the Windows code page of Western Europe.
-fn file_text(bytes: &[u8]) -> Result<String, String> {
-    if bytes.starts_with(b"PK\x03\x04") {
-        return Err("This is a workbook, not a text file. In Excel, save it as CSV UTF-8.".into());
-    }
-    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
-        let (pairs, _) = bytes.as_chunks::<2>();
-        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
-        String::from_utf16(&units).map_err(|_| "The text of this file is damaged.".to_string())
-    };
-    let text = match bytes {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes)?,
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes)?,
-        _ => match std::str::from_utf8(bytes) {
-            Ok(text) => text.trim_start_matches('\u{feff}').to_string(),
-            Err(_) => {
-                // The printer's code page has no character for this byte.
-                let bytes: Vec<u8> = bytes.iter().copied().filter(|b| *b != b'\r').collect();
-                CodePage::Wpc1252.decode(&bytes)
-            }
-        },
-    };
-    if text.contains('\0') {
-        return Err("This is not a text file.".into());
-    }
-    Ok(text.replace("\r\n", "\n"))
+/// Read a text file of at most `max` bytes, with the line ends of the editor.
+fn read_text(path: &Path, max: u64) -> Result<String, String> {
+    let text = files::text(&read_file(path, max)?).map_err(|e| sentence(&e))?;
+    Ok(text.text.replace("\r\n", "\n"))
 }
 
-/// The pictures of `@image`. A name can come from a table, so only plain file
-/// names in the folder of the designs are opened. They stay in memory, so that
-/// a run prints the pictures of the preview.
+/// The pictures of `@image`, from the folder of the designs or below it. They
+/// stay in memory, so that a run prints the pictures of the preview.
 #[derive(Clone, Default)]
 struct Pictures {
     /// `None` while the program must not read the user's files.
@@ -369,22 +345,17 @@ impl Pictures {
             .dir
             .as_ref()
             .ok_or("pictures cannot be read as administrator")?;
-        check_name(name).map_err(|e| format!("\"{name}\" is not the name of a picture. {e}"))?;
         let key = (name.to_string(), width);
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(picture) = known.get(&key) {
             return Ok(picture.clone());
         }
-        let path = dir.join(name);
-        if !path.is_file() {
-            return Err(format!("there is no picture {name} in {}", dir.display()));
-        }
+        let path = files::picture(dir, name)?;
         let path = path
             .to_str()
             .ok_or("the path of the picture cannot be read")?;
         let raster = logo::convert(&logo::load(path)?, &ImageOptions::for_dots(width.into()))?;
-        let dots = u16::try_from(raster.width()).map_err(|e| e.to_string())?;
-        let picture = Bitmap::new(dots, raster.into_rows()).map_err(|e| e.to_string())?;
+        let picture = raster.into_bitmap()?;
         if known.len() >= MAX_PICTURES {
             known.clear();
         }
@@ -449,179 +420,8 @@ fn next_number(value: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tables
-// ---------------------------------------------------------------------------
-
-/// The rows of a CSV file.
-#[derive(Clone, Debug, PartialEq)]
-struct Table {
-    name: String,
-    headings: Vec<String>,
-    /// Line in the file and cells, as many as there are headings.
-    rows: Vec<(usize, Vec<String>)>,
-}
-
-/// Headings and names are compared like this: "Valid until" is
-/// `{valid_until}`.
-fn plain_name(name: &str) -> String {
-    name.trim().to_lowercase().replace(' ', "_")
-}
-
-impl Table {
-    /// Read the text of a CSV file. The first row holds the headings. The
-    /// separator is a semicolon, a comma or a tab: Excel writes the one of the
-    /// Windows region.
-    fn parse(name: &str, text: &str) -> Result<Table, String> {
-        let first = text.lines().next().unwrap_or_default();
-        // Excel reads the separator from such a line.
-        let named = first
-            .trim_end()
-            .strip_prefix("sep=")
-            .and_then(|rest| rest.chars().next());
-        let (text, skipped) = match named {
-            Some(_) => (text.split_once('\n').map_or("", |(_, rest)| rest), 1),
-            None => (text, 0),
-        };
-        let separator = named.unwrap_or_else(|| {
-            let line = text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or_default();
-            let count = |c: &char| line.matches(*c).count();
-            // The last of equals wins, so the most common one stands there.
-            [',', '\t', ';']
-                .into_iter()
-                .max_by_key(count)
-                .unwrap_or(';')
-        });
-        let mut records = split_records(text, separator, skipped + 1)?.into_iter();
-        let (_, headings) = records.next().ok_or("The file is empty.")?;
-        let mut seen = Vec::new();
-        for heading in headings.iter().filter(|heading| !heading.is_empty()) {
-            let plain = plain_name(heading);
-            if seen.contains(&plain) {
-                return Err(format!("The heading \"{heading}\" is there twice."));
-            }
-            seen.push(plain);
-        }
-        let mut rows = Vec::new();
-        for (line, mut cells) in records {
-            while cells.len() > headings.len() && cells.last().is_some_and(String::is_empty) {
-                cells.pop();
-            }
-            if cells.len() != headings.len() {
-                return Err(format!(
-                    "Line {line} has {} values, but there are {} headings. A value that contains \
-                     the separator needs quotes around it.",
-                    cells.len(),
-                    headings.len()
-                ));
-            }
-            rows.push((line, cells));
-        }
-        if rows.is_empty() {
-            return Err("The file has only headings and no rows.".into());
-        }
-        if rows.len() > MAX_ROWS {
-            return Err(format!("The file has more than {MAX_ROWS} rows."));
-        }
-        Ok(Table {
-            name: name.into(),
-            headings,
-            rows,
-        })
-    }
-
-    /// The column for `{name}`.
-    fn column(&self, name: &str) -> Option<usize> {
-        let exact = self.headings.iter().position(|heading| heading == name);
-        exact.or_else(|| {
-            let name = plain_name(name);
-            self.headings
-                .iter()
-                .position(|heading| plain_name(heading) == name)
-        })
-    }
-
-    /// A number that Excel has shortened, in one of `columns`. The digits are
-    /// lost, so a barcode of it would be wrong.
-    fn shortened(&self, columns: &[usize]) -> Option<(usize, &str)> {
-        let short = |value: &str| {
-            value.split_once("E+").is_some_and(|(number, power)| {
-                let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-                number.starts_with(|c: char| c.is_ascii_digit())
-                    && digits(&number.replace(['.', ','], ""))
-                    && !power.is_empty()
-                    && digits(power)
-            })
-        };
-        self.rows.iter().find_map(|(line, cells)| {
-            let value = columns
-                .iter()
-                .map(|column| &cells[*column])
-                .find(|value| short(value))?;
-            Some((*line, value.as_str()))
-        })
-    }
-}
-
-/// Split CSV text into records with the number of their first line. Records
-/// without any content are left out.
-fn split_records(
-    text: &str,
-    separator: char,
-    first_line: usize,
-) -> Result<Vec<(usize, Vec<String>)>, String> {
-    let mut records = Vec::new();
-    let mut line = first_line;
-    let (mut start, mut cells, mut cell) = (line, Vec::new(), String::new());
-    // The line of a quote that is still open.
-    let mut quote = None;
-    // A line break at the end closes the last record.
-    let mut chars = text.chars().chain(['\n']).peekable();
-    while let Some(c) = chars.next() {
-        if quote.is_some() {
-            match c {
-                '"' if chars.next_if_eq(&'"').is_some() => cell.push('"'),
-                '"' => quote = None,
-                _ => {
-                    line += usize::from(c == '\n');
-                    cell.push(c);
-                }
-            }
-            continue;
-        }
-        match c {
-            '"' if cell.trim().is_empty() => {
-                cell.clear();
-                quote = Some(line);
-            }
-            '\n' => {
-                cells.push(std::mem::take(&mut cell).trim().to_string());
-                let record = std::mem::take(&mut cells);
-                if record.iter().any(|cell| !cell.is_empty()) {
-                    records.push((start, record));
-                }
-                line += 1;
-                start = line;
-            }
-            _ if c == separator => cells.push(std::mem::take(&mut cell).trim().to_string()),
-            _ => cell.push(c),
-        }
-    }
-    match quote {
-        Some(line) => Err(format!(
-            "The quote that opens in line {line} is never closed."
-        )),
-        None => Ok(records),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Values
 // ---------------------------------------------------------------------------
-
-type Values = BTreeMap<String, String>;
 
 /// Put the values of the form together for `template`. `record` holds the
 /// values of a row of the table, which come first. An empty field is an empty
@@ -753,7 +553,8 @@ enum Question {
 /// A file that a worker has read.
 enum Opened {
     Design(Design),
-    Table(Table),
+    /// The name of the file and its rows.
+    Table(String, Table),
 }
 
 /// The page "Receipts".
@@ -791,6 +592,7 @@ pub(crate) struct ReceiptPage {
     table_path: String,
     reader: Worker<Opened>,
     read_error: Option<String>,
+    table_name: String,
     table: Option<Table>,
     /// First and last row to print, counted from 1.
     from: usize,
@@ -1020,7 +822,7 @@ impl ReceiptPage {
 
     fn open_saved(&mut self, env: &PageEnv<'_>, name: &str, actions: &mut Vec<PageAction>) {
         let path = design_path(&designs_dir(env), name);
-        match read_file(&path, MAX_DESIGN).and_then(|bytes| file_text(&bytes)) {
+        match read_text(&path, MAX_DESIGN) {
             Ok(text) => {
                 self.offer(Design {
                     name: name.into(),
@@ -1120,13 +922,15 @@ impl ReceiptPage {
                 part.unwrap_or_default().to_string_lossy().into_owned()
             };
             Ok(if table {
-                let text = file_text(&read_file(&path, MAX_TABLE)?)?;
-                Opened::Table(Table::parse(&part(path.file_name()), &text)?)
+                let table = Table::parse(&read_text(&path, MAX_TABLE)?).map_err(|e| sentence(&e))?;
+                if table.rows.len() > MAX_ROWS {
+                    return Err(format!("The file has more than {MAX_ROWS} rows."));
+                }
+                Opened::Table(part(path.file_name()), table)
             } else {
-                let text = file_text(&read_file(&path, MAX_DESIGN)?)?;
                 Opened::Design(Design {
                     name: part(path.file_stem()),
-                    text,
+                    text: read_text(&path, MAX_DESIGN)?,
                     origin: Origin::File,
                 })
             })
@@ -1145,7 +949,8 @@ impl ReceiptPage {
         if !self.is_busy() {
             match self.reader.poll() {
                 Some(Ok(Opened::Design(design))) => self.offer(design),
-                Some(Ok(Opened::Table(table))) => {
+                Some(Ok(Opened::Table(name, table))) => {
+                    self.table_name = name;
                     self.from = 1;
                     self.to = table.rows.len().min(MAX_RUN);
                     self.table = Some(table);
@@ -1442,7 +1247,7 @@ impl ReceiptPage {
         let used: Vec<usize> = fields.iter().filter_map(|(_, column)| *column).collect();
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            ui.strong(&table.name);
+            ui.strong(&self.table_name);
             ui.label(counted(table.rows.len(), "row"));
             close = ui.button("Close file").clicked();
         });
@@ -2192,6 +1997,10 @@ mod tests {
         assert_eq!(black(&desk.print()), 64);
         desk.click("Read the pictures again");
         assert_eq!(black(&desk.print()), 0);
+        std::fs::create_dir(folder.join("shop")).unwrap();
+        picture(0).save(folder.join("shop").join("a.png")).unwrap();
+        desk.fill("file", "shop/a.png");
+        assert_eq!(black(&desk.print()), 64);
         desk.fill("file", "../outside.png");
         desk.shows("is not the name of a picture");
         desk.fill("file", "none.png");
@@ -2200,68 +2009,25 @@ mod tests {
     }
 
     #[test]
-    fn tables_are_read_as_excel_writes_them() {
-        let parse = |text: &str| Table::parse("t.csv", &file_text(text.as_bytes()).unwrap());
-        let cells = |text: &str| -> Vec<Vec<String>> {
-            parse(text)
-                .unwrap()
-                .rows
-                .into_iter()
-                .map(|(_, cells)| cells)
-                .collect()
-        };
-        for text in [
-            "a;b\r\n1,5;x\r\n",
-            "a,b\n\"1,5\",x",
-            "\u{feff}a\tb\n1,5\tx\n\n",
-            "sep=|\r\na|b\r\n1,5|x\r\n|\r\n",
-            "a;b;\n1,5;x;\n",
+    fn a_file_that_cannot_be_used_is_explained() {
+        let mut desk = Desk::new("bad-files");
+        // Written by Excel without "UTF-8" in the name of the format.
+        desk.drop_file("t.csv", b"Gr\xF6\xDFe;Preis\r\n1;5 \x80\r\n");
+        desk.shows("Columns that the design does not use: Größe, Preis");
+        desk.click("Close file");
+        let long = format!("a\n{}", "1\n".repeat(MAX_ROWS + 1));
+        for (data, message) in [
+            (&b""[..], "The file is empty."),
+            (b"a;b\n1;2\n1;2;3", "Line 3 has 3 values, but there are 2 headings."),
+            (b"PK\x03\x04...", "In Excel, save it as CSV UTF-8."),
+            (b"a\0b", "It is not a text file."),
+            (long.as_bytes(), "The file has more than 10000 rows."),
         ] {
-            assert_eq!(cells(text)[0][..2], ["1,5", "x"], "{text:?}");
-            assert_eq!(cells(text).len(), 1, "{text:?}");
+            desk.drop_file("t.csv", data);
+            desk.shows(message);
         }
-        assert_eq!(
-            cells("a,b\n\"say \"\"hi\"\"\nnow\",2"),
-            [["say \"hi\"\nnow", "2"]]
-        );
-        // Windows-1252 and UTF-16, which older versions of Excel write.
-        assert_eq!(file_text(b"Gr\xF6\xDFe \x80\r\n").unwrap(), "Größe €\n");
-        let utf16: Vec<u8> = "\u{feff}Größe"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert_eq!(file_text(&utf16).unwrap(), "Größe");
-
-        let table = parse("Valid until;x\n1;2\n\n3;4").unwrap();
-        assert_eq!(table.column("valid_until"), Some(0));
-        assert_eq!(table.column("y"), None);
-        assert_eq!(table.rows[1].0, 4);
-        for (text, error) in [
-            ("", "is empty"),
-            ("a;b", "no rows"),
-            ("a;A\n1;2", "\"A\" is there twice"),
-            (
-                "a;b\n1;2\n1;2;3",
-                "Line 3 has 3 values, but there are 2 headings",
-            ),
-            ("a;b\n1", "Line 2 has 1 values"),
-            ("a;b\n\"1;2\n3;4", "The quote that opens in line 2"),
-            (
-                &format!("a\n{}", "1\n".repeat(MAX_ROWS + 1)),
-                "more than 10000 rows",
-            ),
-        ] {
-            let message = parse(text).unwrap_err();
-            assert!(message.contains(error), "{message}");
-        }
-        assert!(file_text(b"PK\x03\x04...")
-            .unwrap_err()
-            .contains("CSV UTF-8"));
-        assert!(file_text(b"a\0b").is_err());
-
-        let table = parse("ean;note\n4006381333931;1E+3 x\n5,01E+12;").unwrap();
-        assert_eq!(table.shortened(&[0]), Some((3, "5,01E+12")));
-        assert_eq!(table.shortened(&[1]), None);
+        desk.drop_file("d.txt", b"\xFF\xFEa");
+        desk.shows("Its text is damaged.");
     }
 
     #[test]

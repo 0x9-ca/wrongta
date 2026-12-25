@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 /// Deleted with its contents when it goes out of scope.
-pub struct TestDir(PathBuf);
+pub struct TestDir(pub PathBuf);
 
 impl TestDir {
     /// `tag` must be unique among the tests of a program.

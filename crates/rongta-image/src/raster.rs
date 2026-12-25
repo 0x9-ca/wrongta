@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use image::{GrayImage, ImageFormat, Luma};
-use rongta_escpos::{Align, EscPos, GS};
+use rongta_escpos::{Align, Bitmap, EscPos, GS};
 
 use crate::logo::DEFAULT_WIDTH_DOTS;
 
@@ -69,6 +69,12 @@ impl Raster {
 
     pub fn into_rows(self) -> Vec<u8> {
         self.rows
+    }
+
+    /// The dots as a picture for a receipt template.
+    pub fn into_bitmap(self) -> Result<Bitmap, String> {
+        let width = u16::try_from(self.width).map_err(|_| "the image is too wide")?;
+        Bitmap::new(width, self.rows).map_err(|e| e.to_string())
     }
 
     /// Whether the dot at a position is black.
