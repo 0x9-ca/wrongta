@@ -1639,10 +1639,12 @@ mod tests {
                     }
                 })
             });
-            for writer in writers {
-                writer.join().unwrap();
-            }
+            // A failed save must end the reader too, or the test would hang.
+            let results = writers.map(|writer| writer.join());
             done.store(true, Ordering::Relaxed);
+            for result in results {
+                result.unwrap();
+            }
         });
         assert_eq!(dir.names(), ["profile.ini"]);
     }

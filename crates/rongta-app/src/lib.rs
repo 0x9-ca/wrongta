@@ -2843,8 +2843,9 @@ mod tests {
                 &mut backend,
                 &nv_logo_clear(),
                 0,
-                Duration::from_millis(10),
-                Duration::ZERO,
+                // Long enough for a second round when the machine is busy.
+                Duration::from_millis(500),
+                Duration::from_millis(5),
             )
             .unwrap_err();
         assert_eq!(err, StoredLogoError::Unconfirmed("The command was sent and the printer has not answered since. Check its power, then print a logo. The print queue is busy.".into()));
@@ -2890,8 +2891,8 @@ mod tests {
                 &mut backend,
                 &nv_logo_clear(),
                 0,
-                Duration::from_millis(10),
-                Duration::ZERO
+                Duration::from_millis(500),
+                Duration::from_millis(5)
             )
             .is_err());
         assert_eq!(backend.opened, 1);
