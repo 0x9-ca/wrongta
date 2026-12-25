@@ -100,7 +100,10 @@ fn collect(sender: SyncSender<Document>) -> impl FnMut(EmulatorEvent<'_>) + Send
                 let _ = sender.send(document);
             }
         }
-        EmulatorEvent::Refused { .. } | EmulatorEvent::Answered { .. } => {}
+        EmulatorEvent::Refused { peer } => {
+            detail!("warning: turned {peer} away, because too many connections are open");
+        }
+        EmulatorEvent::Answered { .. } => {}
     }
 }
 

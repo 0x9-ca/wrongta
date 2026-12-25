@@ -130,3 +130,18 @@ fn problems_with_the_address_are_explained() {
     );
     tool.fails(&["emulate", "--host", "10.0.0.5"], 2, "cannot use --host");
 }
+
+#[test]
+fn a_connection_too_many_is_mentioned() {
+    let tool = Tool::new();
+    let mut printer = Emulate::start(&tool, &["--count", "1", "--json"]);
+    let host = Value::parse(&printer.line()).get("address").str().to_string();
+    let connect = || std::net::TcpStream::connect(&host).unwrap();
+    let mut open: Vec<_> = (0..8).map(|_| connect()).collect();
+    // The program closes this one at once.
+    assert_eq!(connect().read(&mut [0]).unwrap_or(0), 0);
+    std::io::Write::write_all(&mut open[0], b"Hi\n").unwrap();
+    drop(open);
+    let (_, err) = printer.end();
+    assert!(err.contains("too many connections"), "{err}");
+}
