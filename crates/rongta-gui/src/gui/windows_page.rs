@@ -17,6 +17,8 @@ use super::style::warning_ui;
 #[cfg(windows)]
 use super::style::{SUCCESS, WARNING};
 use super::RongtaGui;
+#[cfg(any(windows, test))]
+use crate::pages::counted;
 
 /// Shown before an installation that Windows would refuse.
 #[cfg(windows)]
@@ -24,6 +26,9 @@ const NOT_ELEVATED: &str =
     "Installing needs administrator rights, and Wrongta was started without \
                             them. Close it, right-click its icon, choose \"Run as \
                             administrator\" and come back to this page.";
+
+#[cfg(any(windows, test))]
+const NO_QUEUES: &str = "There are no Rongta queues.";
 
 #[cfg(windows)]
 fn monitor_state() -> Result<bool, String> {
@@ -34,8 +39,9 @@ impl RongtaGui {
     pub(super) fn windows_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Driver and queues");
         ui.label(
-            "Install the UniDrv driver and create one queue per connected printer on its \
-             Windows USB port. You can adjust queue settings in Windows printer properties.",
+            "Other programs print through Windows. For that, Windows needs the driver and a \
+             print queue for each connected printer. The settings of a queue are on the page \
+             Settings, under Windows queue settings.",
         );
         ui.separator();
         ui.label(RichText::new("Driver variants").strong());
@@ -53,17 +59,12 @@ impl RongtaGui {
                     }
                 });
         });
-        ui.label(format!(
-            "{} setting(s) of this printer are exposed in the Windows property sheets.",
-            self.app.settings.gpd_features().len() + self.app.settings.action_gpd_features().len()
-        ));
         ui.separator();
         #[cfg(windows)]
         self.windows_controls(ui);
         #[cfg(not(windows))]
         {
-            warning_ui(ui, "This page is available in the Windows build only.", "");
-            ui.label("The GUI and the settings pages work on every platform; driver and queue installation needs Windows.");
+            warning_ui(ui, "The driver and the queues can be installed only on Windows.", "");
         }
     }
 
@@ -245,8 +246,8 @@ impl RongtaGui {
                     .to_string()
             } else {
                 format!(
-                    "Windows printers installed ({} queue(s))",
-                    report.queues.len()
+                    "The driver and {} are installed.",
+                    counted(report.queues.len(), "queue")
                 )
             };
             WindowsOutcome {
@@ -267,7 +268,7 @@ impl RongtaGui {
             || match rongta_driver::install::list_queues() {
                 Ok(queues) => WindowsOutcome {
                     output: Some(if queues.is_empty() {
-                        "no Rongta queues".into()
+                        NO_QUEUES.into()
                     } else {
                         queues.join("\n")
                     }),
@@ -301,16 +302,17 @@ impl RongtaGui {
                 let left = removals.pending.len() + removals.failed.len();
                 WindowsOutcome {
                     output: Some(if lines.is_empty() {
-                        "no Rongta queues".into()
+                        NO_QUEUES.into()
                     } else {
                         lines.join("\n")
                     }),
                     message: if removals.complete() {
-                        format!("Removed {removed} queue(s)")
+                        format!("Removed {}.", counted(removed, "queue"))
                     } else {
                         format!(
-                            "Removed {removed} queue(s). {left} could not be removed yet; see the \
-                             Windows printers page"
+                            "Removed {}. {left} could not be removed yet; see the Windows \
+                             printers page.",
+                            counted(removed, "queue")
                         )
                     },
                     ok: removals.complete(),

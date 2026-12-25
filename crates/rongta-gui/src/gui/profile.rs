@@ -10,7 +10,7 @@ use rongta_settings::{PrinterSettings, SettingValue};
 use super::dialogs::Confirm;
 use super::RongtaGui;
 use crate::pages::files::{full_path, typed_path};
-use crate::pages::printable_dots;
+use crate::pages::{counted, printable_dots};
 
 /// A settings file that was read and waits for the user's agreement.
 #[derive(Debug, Clone, PartialEq)]
@@ -287,10 +287,10 @@ impl RongtaGui {
         if import.problems.is_empty() {
             self.toast(unchanged, true);
         } else {
-            let count = import.problems.len();
+            let count = counted(import.problems.len(), "line");
             self.log_import_messages(import);
             self.report_error(format!(
-                "{unchanged} {count} line(s) of it could not be used. See Activity."
+                "{unchanged} {count} of it could not be used. See Activity."
             ));
         }
     }
@@ -319,9 +319,9 @@ impl RongtaGui {
             import.path.display()
         );
         if count > 0 {
-            let noun = if count == 1 { "setting" } else { "settings" };
             message.push_str(&format!(
-                " The import skipped {count} {noun} managed by the Windows queue."
+                " The import skipped {} managed by the Windows queue.",
+                counted(count, "setting")
             ));
         }
         self.log_import_messages(import);

@@ -25,8 +25,8 @@ use rongta_image::{logo, ImageOptions};
 use super::files::{dropped_file, file_field, full_path, user_files_blocked};
 use super::preview::Preview;
 use super::{
-    ask, check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send, send_button,
-    split, untested, warn, PageAction, PageEnv, Worker,
+    ask, check_print, choice, counted, dpi, fail, hint, labelled, main_button, page_head, send,
+    send_button, split, untested, warn, PageAction, PageEnv, Worker,
 };
 
 /// Largest design file. The template language has the same limit.
@@ -1443,7 +1443,7 @@ impl ReceiptPage {
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(&table.name);
-            ui.label(format!("{} rows", table.rows.len()));
+            ui.label(counted(table.rows.len(), "row"));
             close = ui.button("Close file").clicked();
         });
         let unused: Vec<&str> = (table.headings.iter().enumerate())

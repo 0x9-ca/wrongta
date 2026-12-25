@@ -382,6 +382,12 @@ pub(crate) fn question<T: Copy>(
     answer.or_else(|| response.should_close().then_some(None))
 }
 
+/// "1 queue" or "2 queues".
+pub(crate) fn counted(count: usize, noun: &str) -> String {
+    let end = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{end}")
+}
+
 /// Dots per inch of the print head. 203 for an unknown printer.
 pub(crate) fn dpi(printer: Option<&UsbPrinter>) -> u32 {
     printer.map_or(203, |printer| model_for_printer(printer).dpi)

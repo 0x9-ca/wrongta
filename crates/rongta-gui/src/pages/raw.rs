@@ -20,7 +20,7 @@ use rongta_escpos::EscPos;
 use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
 use super::text::push_text;
-use super::{fail, hint, main_button, page_head, send, send_button, split, warn};
+use super::{counted, fail, hint, main_button, page_head, send, send_button, split, warn};
 use super::{PageAction, PageEnv, Worker};
 
 /// Largest file that can be sent.
@@ -294,7 +294,7 @@ impl RawPage {
             ui.label(format!(
                 "Loaded: {}, {}",
                 file.name,
-                plural(file.data.len(), "byte")
+                counted(file.data.len(), "byte")
             ));
         }
     }
@@ -574,8 +574,8 @@ fn policy_colour(ui: &egui::Ui, policy: Policy) -> egui::Color32 {
 fn commands_ui(ui: &mut egui::Ui, data: &[u8], findings: &Findings) {
     ui.label(format!(
         "{} in {}. The number in front is the place in the data.",
-        plural(findings.total, "command"),
-        plural(data.len(), "byte")
+        counted(findings.total, "command"),
+        counted(data.len(), "byte")
     ));
     let height = ui.text_style_height(&egui::TextStyle::Body);
     egui::ScrollArea::vertical()
@@ -607,13 +607,9 @@ fn commands_ui(ui: &mut egui::Ui, data: &[u8], findings: &Findings) {
     if findings.total > findings.commands.len() {
         ui.label(format!(
             "The list stops after {}.",
-            plural(findings.commands.len(), "command")
+            counted(findings.commands.len(), "command")
         ));
     }
-}
-
-fn plural(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

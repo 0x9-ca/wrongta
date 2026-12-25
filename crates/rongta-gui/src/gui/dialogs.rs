@@ -225,7 +225,7 @@ impl RongtaGui {
                 .button("Replace", Answer::Go),
             Confirm::Import(import) => import_question(import),
             Confirm::RemoveQueues => {
-                let mut question = Question::new("Remove Rongta printers").text(
+                let mut question = Question::new("Remove the Rongta queues?").text(
                     "Delete every Windows print queue of this PC that uses a Rongta driver? A \
                      queue with waiting print jobs goes away only after they were printed or \
                      deleted.",
@@ -401,7 +401,7 @@ fn import_question(import: &Import) -> Question {
     question.details = import
         .changes
         .iter()
-        .map(|c| format!("{}: {} -> {}", c.label, c.before, c.after))
+        .map(|c| format!("{}: {} instead of {}", c.label, c.after, c.before))
         .collect();
     if !import.problems.is_empty() {
         question.details.push(format!(

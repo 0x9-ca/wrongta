@@ -869,10 +869,10 @@ impl RongtaGui {
         });
         ui.label(
             RichText::new(if every_user {
-                "Printer properties: the queue's, for every user (administrator)."
+                "Printer properties: one setting for all users. Saving needs an administrator."
             } else {
-                "Printer properties: the queue's, for every user. Choose Default for every user \
-                 to change them."
+                "Printer properties: one setting for all users. To change them, choose \"Default \
+                 for every user\" above."
             })
             .small()
             .weak(),
