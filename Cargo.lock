@@ -2003,7 +2003,6 @@ dependencies = [
  "rongta-driver",
  "rongta-escpos",
  "rongta-image",
- "rongta-monreg",
  "rongta-settings",
  "rongta-usb",
  "windows-sys 0.61.2",

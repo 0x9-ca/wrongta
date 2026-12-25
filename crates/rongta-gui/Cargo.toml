@@ -24,6 +24,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,7 +36,6 @@ rongta-image = { path = "../rongta-image" }
 rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-driver = { path = "../rongta-driver" }
-rongta-monreg = { path = "../rongta-monreg" }
 rongta-usb = { workspace = true }
 
 [dev-dependencies]

@@ -37,6 +37,7 @@ mod windows_page;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,7 +49,10 @@ use rongta_driver::queues::QueueInfo;
 use rongta_settings::Section;
 use rongta_usb::NotAllowedPrinter;
 
+use crate::options::Start;
+
 use dialogs::{Confirm, Toast};
+pub(crate) use jobs::panic_message;
 use jobs::{BackendKind, Jobs, RemovalRefresh};
 use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
 use printers::EditOwner;
@@ -60,9 +64,18 @@ use tools_page::ToolState;
 /// The program's own name. Wrongta is this project, not Rongta's software:
 /// "Rongta" stays only where it names the printers, their driver and other
 /// Windows objects.
-const APP_TITLE: &str = "Wrongta Printer Tool";
+pub const APP_TITLE: &str = "Wrongta Printer Tool";
 
-pub fn run(demo: bool) -> Result<(), String> {
+/// Set once the window has drawn a frame.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window was open in this run, so that an error is not about
+/// opening it.
+pub fn was_shown() -> bool {
+    SHOWN.load(Ordering::Relaxed)
+}
+
+pub fn run(start: Start) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_drag_and_drop(true)
@@ -74,7 +87,7 @@ pub fn run(demo: bool) -> Result<(), String> {
     eframe::run_native(
         APP_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(RongtaGui::new(cc, demo)))),
+        Box::new(move |cc| Ok(Box::new(RongtaGui::new(cc, start)))),
     )
     .map_err(|e| e.to_string())
 }
@@ -260,6 +273,8 @@ pub struct RongtaGui {
     queues_generation: u64,
     /// The first search for printers has ended.
     searched: bool,
+    /// The printer named with `--port`, until the printers are known.
+    start_port: Option<String>,
     /// Windows' queues changed while a Refresh was running.
     refresh_again: bool,
     /// The printer that unsaved changes belong to, while it is not connected.
@@ -292,13 +307,14 @@ pub struct RongtaGui {
 }
 
 impl RongtaGui {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         apply_style(&cc.egui_ctx);
         // The program handles Ctrl+plus, Ctrl+minus and Ctrl+0 itself (the
         // text size rule in docs/ui-readability.md).
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let mut gui = Self::build(demo, Jobs::new(Some(cc.egui_ctx.clone()), false));
+        let mut gui = Self::build(start.demo, Jobs::new(Some(cc.egui_ctx.clone()), false));
+        gui.start_port = start.port;
         gui.follow_text_scale = true;
         if let Some(notice) = gui.app.old_profiles_notice() {
             gui.add_notice(notice);
@@ -366,6 +382,7 @@ impl RongtaGui {
             queue_access: (!demo).then(|| Arc::new(WindowsQueues) as Arc<dyn QueueAccess>),
             queues_generation: 0,
             searched: false,
+            start_port: None,
             refresh_again: false,
             missing: None,
             status_failed: false,
@@ -420,6 +437,7 @@ impl eframe::App for RongtaGui {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+        SHOWN.store(true, Ordering::Relaxed);
     }
 }
 

@@ -179,6 +179,36 @@ impl RongtaGui {
         }
         self.drop_stale_queue_data();
         self.drop_read_only_logo_drafts();
+        if let Some(name) = self.start_port.take() {
+            self.select_named(&name);
+        }
+    }
+
+    /// Select the printer that `--port` names: by its port, by its Windows
+    /// port or by the name of its Windows printer.
+    fn select_named(&mut self, name: &str) {
+        let name = name.trim();
+        let is = |other: &str| other.eq_ignore_ascii_case(name);
+        let printers = &self.app.printers;
+        let by_port = printers.iter().position(|p| is(&p.port_name));
+        let index = by_port.or_else(|| {
+            let mut others = printers.iter().enumerate().filter(|(_, p)| {
+                p.usb_port.as_deref().is_some_and(is)
+                    || p.is_legacy_port_name(name)
+                    || self.queues_of(p).iter().any(|queue| is(queue))
+            });
+            // Never a guess between two printers.
+            let first = others.next();
+            first.filter(|_| others.next().is_none()).map(|(i, _)| i)
+        });
+        match index {
+            Some(index) => self.request_select(index),
+            None => self.report_error(format!(
+                "The program was started for the printer \"{name}\", but no connected printer \
+                 has that name. Check that it is switched on and connected, press Refresh and \
+                 select it in the list."
+            )),
+        }
     }
 
     /// Bring the Windows queue settings tab and the Dashboard up to date with
@@ -350,7 +380,9 @@ mod tests {
     use super::super::jobs::JobOutput;
     use super::super::queue_panel::QueueOutcome;
     use super::super::style::warning_text;
-    use super::super::testing::{contrast, demo_gui, draw_once, on_usb_ports, rongta_queue, sized};
+    use super::super::testing::{
+        contrast, demo_gui, draw_once, on_usb_ports, queue_gui, relist, rongta_queue, sized,
+    };
     use super::*;
     use egui::Color32;
     use rongta_settings::SettingValue;
@@ -371,6 +403,34 @@ mod tests {
         // With several printers, the GUI selects the first so the list marks
         // the printer whose settings are shown.
         assert_eq!(gui.app.selected, Some(0));
+    }
+
+    #[test]
+    fn the_window_starts_with_the_printer_it_was_started_for() {
+        let queues = [("Front", "USB001"), ("Back counter", "USB003")];
+        let (mut gui, _) = queue_gui("start_port", &queues);
+        let printers = gui.app.printers.clone();
+        let names = [
+            printers[1].port_name.clone(),
+            printers[1].port_name.to_lowercase(),
+            printers[1].legacy_port_name(),
+            "usb003".into(),
+            "Back counter".into(),
+        ];
+        for name in names {
+            gui.select_printer(0);
+            gui.start_port = Some(name.clone());
+            relist(&mut gui, printers.clone());
+            assert_eq!(gui.app.selected, Some(1), "{name}");
+            assert_eq!(gui.app.last_error, None);
+        }
+        // An unknown name is a message. Nothing is guessed, and it is not
+        // looked for again.
+        gui.start_port = Some("USB999".into());
+        relist(&mut gui, printers);
+        assert_eq!(gui.app.selected, Some(1));
+        assert!(gui.app.last_error.as_ref().unwrap().contains("\"USB999\""));
+        assert_eq!(gui.start_port, None);
     }
 
     #[test]
