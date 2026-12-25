@@ -229,6 +229,46 @@ fn a_file_that_cannot_be_read_is_never_replaced() {
     assert_eq!(profiles(&tool), 1);
 }
 
+/// The demo printer was named after its USB connection while another one with
+/// its serial number was connected, and its settings were saved then.
+#[test]
+fn settings_under_another_name_are_mentioned_until_there_are_new_ones() {
+    let tool = Tool::new();
+    let other = rongta_app::settings_file_name("RongtaUSB PORT:ID-5&2a5d1e1&0&1");
+    profile(&tool, &other, "[base]\npaper_width=58\n[communication]\nnetwork_ip=192.168.7.50\n");
+    let path = tool.settings().join(&other);
+    let import = ["import", "--id", "serial:DEMO0001", "--file", path.to_str().unwrap()];
+    let advice = format!("settings import --id \"{}\" --file \"{}\"", import[2], import[4]);
+    for args in [
+        &["list"][..],
+        &["get", "paper_width"],
+        &["export", "--file", "-"],
+        &["apply"],
+        &["send-group", "ethernet-address", "--confirm", "ethernet-address"],
+        &["diff"],
+    ] {
+        let run = tool.run(&demo(args));
+        assert_eq!(run.code, 0, "{args:?}: {run:?}");
+        assert_eq!(run.err.matches(&advice).count(), 1, "{args:?}: {run:?}");
+    }
+    let (_, document) = tool.json(&demo(&["list"]));
+    let warnings = document.get("warnings").list();
+    assert!(warnings.iter().any(|w| w.str().contains(&advice)), "{document:?}");
+    // Other settings of a user are no reason for the warning.
+    let run = tool.run(&default(&["list"]));
+    assert!(!run.err.contains("another name"), "{run:?}");
+
+    // The advice works, and following it is not answered with the same advice.
+    let run = tool.run(&demo(&import));
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.err.is_empty(), "{run:?}");
+    for (id, value) in [("paper_width", "58"), ("network_ip", "192.168.7.50")] {
+        let run = tool.run(&demo(&["get", id]));
+        assert!(run.out.contains(value) && run.err.is_empty(), "{run:?}");
+    }
+    assert!(path.exists());
+}
+
 #[test]
 fn a_damaged_file_is_copied_before_it_is_replaced() {
     let tool = Tool::new();

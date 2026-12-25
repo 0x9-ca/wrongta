@@ -6,7 +6,7 @@ use rongta_app::jobs::{self, Queue};
 use rongta_app::queue::Scope;
 
 use super::files::{left_out_secrets, read_backup};
-use super::{changes_json, print_changes, Profile, Whose};
+use super::{changes_json, print_changes, OtherName, Profile, Whose};
 use crate::ask::consent;
 use crate::cli::{group_name, BackupArgs, Cli, PrinterQueue, RestoreArgs};
 use crate::commands::queue_settings::{
@@ -22,7 +22,16 @@ use crate::target::Target;
 /// Save the setup of a printer to a file.
 pub(crate) fn backup(cli: &Cli, target: &Target, args: &BackupArgs) -> Outcome {
     files::check(&args.file)?;
-    let profile = Profile::open(cli, target, Whose::Printer)?;
+    let profile = Profile::load(cli, target, Whose::Printer)?;
+    if let Some(other) = OtherName::find(&profile.device.app) {
+        // The file would hold defaults and look complete.
+        return Err(format!(
+            "nothing was saved: {}. If they are not, run `wrongta-tool settings save {}` first, \
+             which saves the default values for this printer",
+            other.notice, other.printer
+        )
+        .into());
+    }
     let mut bundle = Bundle::from_app(&profile.device.app);
     if let Some(queue) = printer_queue(&profile, target, &args.queue)? {
         // Without them the file would be incomplete, and nobody would see it

@@ -12,6 +12,8 @@ mod show;
 pub(super) use files::read_backup;
 pub(super) use setup::{backup, restore};
 
+use std::path::{Path, PathBuf};
+
 use rongta_app::backup::SettingChange;
 use rongta_app::{default_settings_dir, App, ProfileState, SavedProfile};
 use rongta_usb::{DeviceId, UsbPrinter, PORT_PREFIX};
@@ -21,7 +23,7 @@ use crate::delivery::divert;
 use crate::error::{Failure, Kind, Outcome};
 use crate::json::{object, Json};
 use crate::output::{self, note, out, warning};
-use crate::select::{select_index, Selector};
+use crate::select::{id_option, select_index, Selector};
 use crate::target::{Device, Target};
 
 pub(crate) fn settings(cli: &Cli, target: &Target, args: &SettingsArgs) -> Outcome {
@@ -87,7 +89,14 @@ pub(crate) fn settings(cli: &Cli, target: &Target, args: &SettingsArgs) -> Outco
         }
         SettingsAction::Import { file } => {
             let new = files::SettingsFile::read(file)?;
-            files::import(&mut Profile::open(cli, target, whose)?, &new)
+            let mut profile = Profile::load(cli, target, whose)?;
+            // Nothing to warn about when this is the file with the settings.
+            if let Some(other) = OtherName::find(&profile.device.app) {
+                if !same_file(&other.path, Path::new(file)) {
+                    warning!("{}", other.notice);
+                }
+            }
+            files::import(&mut profile, &new)
         }
         SettingsAction::Export { file, with_secrets } => {
             crate::files::check(file)?;
@@ -161,9 +170,21 @@ struct Profile {
 }
 
 impl Profile {
-    /// Load the settings. Fails when their file exists but cannot be read,
-    /// because the command would then pass on defaults as the saved values.
+    /// Load the settings, and say so when others were found that can belong
+    /// to the printer.
     fn open(cli: &Cli, target: &Target, whose: Whose) -> Outcome<Self> {
+        let profile = Self::load(cli, target, whose)?;
+        if let Some(other) = OtherName::find(&profile.device.app) {
+            warning!("{}", other.notice);
+        }
+        Ok(profile)
+    }
+
+    /// [`Profile::open`] without that warning, for a command that says it in
+    /// another way. Fails when the file of the settings exists but cannot be
+    /// read, because the command would then pass on defaults as the saved
+    /// values.
+    fn load(cli: &Cli, target: &Target, whose: Whose) -> Outcome<Self> {
         let mut app = App::new(default_settings_dir());
         app.timeout = cli.timeout();
         let mut backend = target.backend()?;
@@ -276,6 +297,42 @@ impl Profile {
         self.document();
         Ok(())
     }
+}
+
+/// Settings that were saved for the printer under its other name
+/// ([`App::other_identity_profile`]). Without them a command works with
+/// defaults, which look like saved values.
+struct OtherName {
+    path: PathBuf,
+    /// What the user should know, without a full stop at the end.
+    notice: String,
+    /// `--id ...` for the printer that the command works on.
+    printer: String,
+}
+
+impl OtherName {
+    fn find(app: &App) -> Option<Self> {
+        let path = app.other_identity_profile()?.path;
+        let printer = app.selected_printer()?;
+        let option = id_option(&printer.id);
+        let notice = format!(
+            "no settings are saved for {}. Settings under another name of this printer were \
+             found. They can belong to another printer with the same serial number, so they are \
+             not used. If they are for this printer, take them over with `wrongta-tool settings \
+             import {option} --file \"{}\"`",
+            printer.port_name,
+            path.display()
+        );
+        Some(OtherName {
+            path,
+            notice,
+            printer: option,
+        })
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Say where the settings went, and what else happened to the file.
