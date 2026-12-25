@@ -11,6 +11,7 @@ description = "Image files as printer dots, and the saved copies of stored logos
 [dependencies]
 rongta-app = { path = "../rongta-app" }
 rongta-escpos = { workspace = true }
+rongta-usb = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
 
 [target.'cfg(windows)'.dependencies]

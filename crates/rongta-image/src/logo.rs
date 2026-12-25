@@ -75,8 +75,8 @@ pub fn load(path: &str) -> Result<DynamicImage, String> {
 
 /// [`load`] without the path in its messages.
 pub(crate) fn decode_file(path: &Path) -> Result<DynamicImage, String> {
-    // Opening a pipe or a serial port can block for ever.
-    if path.exists() && !path.is_file() {
+    // Before opening it: a pipe or a serial port can block for ever.
+    if !path.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("it is not a regular file".into());
     }
     let file = File::open(path).map_err(|e| e.to_string())?;

@@ -1991,6 +1991,7 @@ dependencies = [
  "image",
  "rongta-app",
  "rongta-escpos",
+ "rongta-usb",
  "windows-sys 0.61.2",
 ]
 

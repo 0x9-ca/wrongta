@@ -1,12 +1,23 @@
+//! The logos for the printer's memory: the list to upload, and the copies of
+//! the last upload on this PC.
+//!
 //! The printer replaces all slots on upload and cannot read them back.
 //! Each filename records the set size so that any surviving logo reveals missing slots.
+//!
+//! The copies are in the user's profile. A program with administrator rights
+//! must not use [`load`], [`save`] or [`remove`] when other programs of the
+//! user run without them, because those could redirect the folder. See
+//! `rongta_app::elevate::shares_profile_with_unelevated`.
 
 use crate::logo;
-use image::{codecs::png::PngDecoder, DynamicImage, GrayImage, ImageDecoder, ImageFormat, Limits};
+use crate::options::ImageOptions;
+use crate::raster::Raster;
+use image::{codecs::png::PngDecoder, DynamicImage, ImageDecoder, ImageFormat, Limits};
 use rongta_app::settings_file_name;
 use rongta_escpos::rp332::{
     NvLogo, NV_LOGO_MAX_COUNT, NV_LOGO_MAX_DATA, NV_LOGO_MAX_HEIGHT_UNITS, NV_LOGO_MAX_WIDTH_UNITS,
 };
+use rongta_usb::UsbPrinter;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -19,13 +30,31 @@ const MAX_HEIGHT: u32 = NV_LOGO_MAX_HEIGHT_UNITS as u32 * 8;
 // A grayscale PNG needs eight samples per raster byte plus space for encoding overhead.
 const MAX_FILE: u64 = NV_LOGO_MAX_DATA as u64 * 16;
 
+/// How long a save or removal waits for other programs, twice at most.
+/// Virus scanners and the search indexer open new files for a moment, and
+/// Windows then refuses to rename or delete their folder. Together it is less
+/// than another window waits for the lock.
+const BUSY_WAIT: Duration = Duration::from_millis(2000);
+
+/// One logo of a [`LogoList`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// For the user. The printer knows only the slot.
     pub name: String,
     pub width_bytes: u16,
+    /// Whole rows of `width_bytes` bytes, high bit first, 1 = black.
     pub rows: Vec<u8>,
 }
 
+impl Entry {
+    /// The dots of the logo, for example for [`Raster::warning`], a preview
+    /// or a test print before the upload.
+    pub fn to_raster(&self) -> Result<Raster, String> {
+        Raster::from_rows(self.width_bytes, self.rows.clone())
+    }
+}
+
+/// Logos in the order of the printer's slots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogoList {
     entries: Vec<Entry>,
@@ -56,7 +85,13 @@ fn check_count(count: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// A file name that is safe to show in one line.
+fn display_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
 impl LogoList {
+    /// A list with a single logo.
     pub fn from_raster(name: &str, width_bytes: u16, rows: Vec<u8>) -> Result<Self, String> {
         let list = Self {
             entries: vec![Entry {
@@ -74,33 +109,47 @@ impl LogoList {
         &self.entries
     }
 
+    /// Append an image file, converted with the default options for the
+    /// paper width.
     pub fn add(&mut self, path: &str, paper_width_mm: u32) -> Result<(), String> {
-        if self.entries.len() >= NV_LOGO_MAX_COUNT {
-            return Err(format!(
-                "The list already holds {NV_LOGO_MAX_COUNT} logos. Remove one before adding another."
-            ));
-        }
-        let name: String = Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(80)
-            .collect();
-        let img = logo::load(path).map_err(|_| {
-            format!("Cannot open {name} as an image. Choose a readable image file.")
-        })?;
-        let (width_bytes, rows) = logo::raster(&img, logo::max_width_dots(paper_width_mm))
-            .map_err(|_| format!("Cannot convert {name} to raster rows. Choose a smaller image with nonzero dimensions."))?;
+        self.add_with(path, &ImageOptions::for_paper(paper_width_mm))
+    }
+
+    /// Append an image file. The logo can be blank or nearly black, see
+    /// [`Entry::to_raster`].
+    pub fn add_with(&mut self, path: &str, options: &ImageOptions) -> Result<(), String> {
+        // Before the work of decoding.
+        self.check_room()?;
+        let path = Path::new(path);
+        let name = display_name(&path.file_name().unwrap_or_default().to_string_lossy());
+        let img =
+            logo::decode_file(path).map_err(|e| format!("Cannot open {name} as an image: {e}."))?;
+        let raster = logo::convert(&img, options)
+            .map_err(|e| format!("Cannot convert {name} to dots: {e}."))?;
+        self.add_raster(&name, raster)
+    }
+
+    /// Append finished dots, so that the logo is exactly what a preview
+    /// showed.
+    pub fn add_raster(&mut self, name: &str, raster: Raster) -> Result<(), String> {
+        self.check_room()?;
         self.entries.push(Entry {
-            name,
-            width_bytes,
-            rows,
+            name: display_name(name),
+            width_bytes: raster.width_bytes(),
+            rows: raster.into_rows(),
         });
         if let Err(e) = self.check_limits() {
             self.entries.pop();
             return Err(e);
+        }
+        Ok(())
+    }
+
+    fn check_room(&self) -> Result<(), String> {
+        if self.entries.len() >= NV_LOGO_MAX_COUNT {
+            return Err(format!(
+                "The list already holds {NV_LOGO_MAX_COUNT} logos. Remove one before adding another."
+            ));
         }
         Ok(())
     }
@@ -123,6 +172,7 @@ impl LogoList {
         }
     }
 
+    /// Memory that the logos need in the printer.
     pub fn total_bytes(&self) -> usize {
         self.entries.iter().fold(0usize, |total, entry| {
             let stride = usize::from(entry.width_bytes);
@@ -133,6 +183,7 @@ impl LogoList {
         })
     }
 
+    /// Whether the printer can store the list. An empty list is an error.
     pub fn check_limits(&self) -> Result<(), String> {
         check_count(self.entries.len())?;
         for (i, entry) in self.entries.iter().enumerate() {
@@ -158,6 +209,7 @@ impl LogoList {
         check_bytes(self.total_bytes())
     }
 
+    /// The logos as the upload command needs them.
     pub fn to_nv_logos(&self) -> Result<Vec<NvLogo>, String> {
         self.check_limits()?;
         self.entries
@@ -227,6 +279,41 @@ fn directory(path: &Path) -> io::Result<bool> {
     }
 }
 
+fn is_busy(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    // Renaming a folder with an open file gives "access is denied".
+    e.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows)
+            && matches!(
+                e.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ))
+}
+
+/// Repeat `operation` until `deadline` while another program has a file open.
+fn while_busy(deadline: Instant, mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match operation() {
+            Err(e) if is_busy(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// What [`Store::open`] does when it cannot delete what an interrupted save
+/// left behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leftovers {
+    /// Go on. Enough for reading, because the current set is complete.
+    Tolerate,
+    /// Fail. An old set that stays while the current one is removed would
+    /// come back at the next start.
+    MustGo,
+}
+
 struct Store {
     current: PathBuf,
     backup: PathBuf,
@@ -254,7 +341,7 @@ fn lock_with_timeout(file: &File, timeout: Duration) -> io::Result<()> {
 }
 
 impl Store {
-    fn open(settings: &Path, port: &str) -> io::Result<Option<Self>> {
+    fn open(settings: &Path, port: &str, leftovers: Leftovers) -> io::Result<Option<Self>> {
         let root = settings.join("logos");
         if !directory(&root)? {
             return Ok(None);
@@ -279,15 +366,19 @@ impl Store {
             staging: root.join(format!("{name}._new")),
             _lock: lock,
         };
+        let discard = |folder: &Path| match fs::remove_dir_all(folder) {
+            Err(_) if leftovers == Leftovers::Tolerate => Ok(()),
+            result => result,
+        };
         if directory(&store.backup)? {
             if directory(&store.current)? {
-                fs::remove_dir_all(&store.backup)?;
+                discard(&store.backup)?;
             } else {
                 fs::rename(&store.backup, &store.current)?;
             }
         }
         if directory(&store.staging)? {
-            fs::remove_dir_all(&store.staging)?;
+            discard(&store.staging)?;
         }
         Ok(Some(store))
     }
@@ -296,13 +387,18 @@ impl Store {
         fs::create_dir(&self.staging).map_err(storage_error)?;
         write(&self.staging)?;
         let previous = directory(&self.current).map_err(storage_error)?;
+        let deadline = Instant::now() + BUSY_WAIT;
+        let rename = |from: &Path, to: &Path| while_busy(deadline, || fs::rename(from, to));
         if previous {
-            fs::rename(&self.current, &self.backup).map_err(storage_error)?;
+            rename(&self.current, &self.backup).map_err(storage_error)?;
         }
-        if let Err(e) = fs::rename(&self.staging, &self.current) {
+        if let Err(e) = rename(&self.staging, &self.current) {
             if previous {
                 // If rollback fails, the next open restores the intact backup.
-                fs::rename(&self.backup, &self.current).map_err(storage_error)?;
+                while_busy(Instant::now() + BUSY_WAIT, || {
+                    fs::rename(&self.backup, &self.current)
+                })
+                .map_err(storage_error)?;
             }
             return Err(storage_error(e));
         }
@@ -322,28 +418,19 @@ fn logo_filename(slot: usize, total: usize) -> String {
     format!("{slot:02}-of-{total:02}.png")
 }
 
+/// Replace the copies for a printer. Call it after the printer has accepted
+/// the list. When it fails, the previous copies stay, and it can be called
+/// again without another upload.
 pub fn save(settings_dir: &Path, port_name: &str, list: &LogoList) -> Result<(), String> {
     fs::create_dir_all(settings_dir.join("logos")).map_err(storage_error)?;
-    let store = Store::open(settings_dir, port_name)
+    let store = Store::open(settings_dir, port_name, Leftovers::MustGo)
         .map_err(storage_error)?
         .ok_or("The logo folder disappeared during saving.")?;
     list.check_limits()?;
     store.replace(|dir| {
         for (i, entry) in list.entries.iter().enumerate() {
             let name = logo_filename(i + 1, list.entries.len());
-            let stride = usize::from(entry.width_bytes);
-            let img = GrayImage::from_fn(
-                stride as u32 * 8,
-                (entry.rows.len() / stride) as u32,
-                |x, y| {
-                    let byte = entry.rows[y as usize * stride + x as usize / 8];
-                    image::Luma([if byte & (0x80 >> (x % 8)) == 0 {
-                        255
-                    } else {
-                        0
-                    }])
-                },
-            );
+            let img = entry.to_raster()?.to_image();
             let mut file = File::create_new(dir.join(&name)).map_err(storage_error)?;
             img.write_to(&mut file, ImageFormat::Png)
                 .map_err(|e| format!("Cannot write {name}. {e}"))?;
@@ -353,11 +440,16 @@ pub fn save(settings_dir: &Path, port_name: &str, list: &LogoList) -> Result<(),
     })
 }
 
+/// Delete the copies for a printer. Call it after the printer's memory was
+/// cleared.
 pub fn remove(settings_dir: &Path, port_name: &str) -> Result<(), String> {
-    if let Some(store) = Store::open(settings_dir, port_name).map_err(storage_error)? {
+    let store = Store::open(settings_dir, port_name, Leftovers::MustGo).map_err(storage_error)?;
+    if let Some(store) = store {
         if directory(&store.current).map_err(storage_error)? {
-            fs::rename(&store.current, &store.staging).map_err(storage_error)?;
-            fs::remove_dir_all(&store.staging).map_err(storage_error)?;
+            let deadline = Instant::now() + BUSY_WAIT;
+            while_busy(deadline, || fs::rename(&store.current, &store.staging))
+                .and_then(|()| while_busy(deadline, || fs::remove_dir_all(&store.staging)))
+                .map_err(storage_error)?;
         }
     }
     Ok(())
@@ -503,9 +595,12 @@ fn saved_count(dir: &Path) -> Result<usize, String> {
         .ok_or_else(|| "The saved logo folder holds no logo files.".into())
 }
 
+/// The copies of the last upload for a printer, or an empty list if there are
+/// none. See [`other_identity_copies`] for that case.
 pub fn load(settings_dir: &Path, port_name: &str) -> Result<LogoList, String> {
     let mut list = LogoList::default();
-    let Some(store) = Store::open(settings_dir, port_name).map_err(storage_error)? else {
+    let store = Store::open(settings_dir, port_name, Leftovers::Tolerate).map_err(storage_error)?;
+    let Some(store) = store else {
         return Ok(list);
     };
     if !directory(&store.current).map_err(storage_error)? {
@@ -531,10 +626,47 @@ pub fn load(settings_dir: &Path, port_name: &str) -> Result<LogoList, String> {
     Ok(list)
 }
 
+/// Copies that are saved under another name of a printer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherCopies {
+    /// The name for [`load`].
+    pub port_name: String,
+    pub folder: PathBuf,
+}
+
+/// Copies saved for `printer` under its other name, if it has none under the
+/// current one. A printer is named after its serial number, but after its USB
+/// connection while another printer with the same serial number is connected
+/// or when its serial number cannot be read.
+///
+/// The copies can belong to that other printer, so show where they are and
+/// load them only if the user says so. The list then counts as not uploaded.
+pub fn other_identity_copies(settings_dir: &Path, printer: &UsbPrinter) -> Option<OtherCopies> {
+    let folder = |port_name: &str| {
+        let folder = settings_dir
+            .join("logos")
+            .join(printer_folder(port_name).ok()?);
+        directory(&folder).ok()?.then_some(folder)
+    };
+    if folder(&printer.port_name).is_some() {
+        return None;
+    }
+    [printer.serial_id(), Some(printer.instance_id())]
+        .into_iter()
+        .flatten()
+        .map(|id| id.port_name())
+        .filter(|port_name| *port_name != printer.port_name)
+        .find_map(|port_name| {
+            let folder = folder(&port_name)?;
+            Some(OtherCopies { port_name, folder })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Luma;
+    use crate::raster::RasterWarning;
+    use image::{GrayImage, Luma};
 
     struct Temp(PathBuf);
 
@@ -565,7 +697,9 @@ mod tests {
     fn load_waits_for_another_printer_to_release_the_lock() {
         let temp = Temp::new("release");
         save(&temp.0, "a", &sample(1)).unwrap();
-        let holder = Store::open(&temp.0, "b").unwrap().unwrap();
+        let holder = Store::open(&temp.0, "b", Leftovers::MustGo)
+            .unwrap()
+            .unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(75));
             drop(holder);
@@ -840,7 +974,9 @@ mod tests {
     fn failed_writes_and_interrupted_replacements_preserve_a_complete_set() {
         let temp = Temp::new("recovery");
         save(&temp.0, "a", &sample(1)).unwrap();
-        let store = Store::open(&temp.0, "a").unwrap().unwrap();
+        let store = Store::open(&temp.0, "a", Leftovers::MustGo)
+            .unwrap()
+            .unwrap();
         let result = store.replace(|dir| {
             fs::write(dir.join("01-of-01.png"), b"partial").unwrap();
             Err("The write failed.".into())
@@ -867,5 +1003,142 @@ mod tests {
         fs::write(backup.join("01-of-01.png"), b"obsolete").unwrap();
         assert_eq!(first(), 2);
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn rejected_files_are_named_with_the_reason() {
+        let temp = Temp::new("reasons");
+        let path = temp.0.join("shop.webp");
+        fs::write(&path, b"RIFF\x04\0\0\0WEBPVP8 ").unwrap();
+        let mut list = LogoList::default();
+        assert_eq!(
+            list.add(path.to_str().unwrap(), 80).unwrap_err(),
+            "Cannot open shop.webp as an image: it is not a PNG, JPEG or BMP file."
+        );
+        let path = temp.0.join("roll.png");
+        GrayImage::new(8, 8001).save(&path).unwrap();
+        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        assert!(error.starts_with("Cannot convert roll.png to dots: "));
+        assert!(error.contains("8001 dots tall"), "{error}");
+        GrayImage::new(8, 2305).save(&path).unwrap();
+        let error = list.add(path.to_str().unwrap(), 80).unwrap_err();
+        assert!(error.contains("2305 dots tall"), "{error}");
+        assert!(list.entries().is_empty());
+    }
+
+    #[test]
+    fn options_and_previews_reach_the_list() {
+        let temp = Temp::new("options");
+        let path = temp.0.join("light.png");
+        GrayImage::from_pixel(16, 8, Luma([200]))
+            .save(&path)
+            .unwrap();
+        let path = path.to_str().unwrap();
+        let mut list = LogoList::default();
+        // A blank logo can be intended, so it is only reported.
+        list.add(path, 80).unwrap();
+        let warning = |list: &LogoList, index: usize| {
+            let raster = list.entries()[index].to_raster().unwrap();
+            raster.warning()
+        };
+        assert_eq!(warning(&list, 0), Some(RasterWarning::Blank));
+        let options = ImageOptions {
+            dither: crate::Dither::Ordered,
+            ..ImageOptions::default()
+        };
+        list.add_with(path, &options).unwrap();
+        assert_eq!(warning(&list, 1), None);
+        let raster = logo::convert(&logo::load(path).unwrap(), &options).unwrap();
+        list.add_raster("light\n.png", raster).unwrap();
+        assert_eq!(list.entries()[2], list.entries()[1]);
+    }
+
+    #[test]
+    fn a_busy_folder_is_tried_again() {
+        let mut attempts = 0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while_busy(deadline, || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+        // Other errors and the end of the time are final.
+        for (deadline, kind) in [
+            (deadline, io::ErrorKind::NotFound),
+            (Instant::now(), io::ErrorKind::PermissionDenied),
+        ] {
+            let mut attempts = 0;
+            let error = while_busy(deadline, || {
+                attempts += 1;
+                Err(kind.into())
+            });
+            assert_eq!(error.unwrap_err().kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_that_cannot_be_deleted_does_not_hide_the_logos() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new("leftover");
+        save(&temp.0, "a", &sample(1)).unwrap();
+        let name = printer_folder("a").unwrap();
+        for suffix in ["._old", "._new"] {
+            let leftover = temp.0.join("logos").join(format!("{name}{suffix}"));
+            fs::create_dir(&leftover).unwrap();
+            fs::write(leftover.join("01-of-01.png"), b"obsolete").unwrap();
+            let allow = |mode| {
+                fs::set_permissions(&leftover, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o555);
+            let loaded = load(&temp.0, "a");
+            // The administrator of a Linux system can delete it all the same.
+            if leftover.exists() {
+                let results = [save(&temp.0, "a", &sample(2)), remove(&temp.0, "a")];
+                allow(0o755);
+                assert!(results.iter().all(Result::is_err));
+                fs::remove_dir_all(&leftover).unwrap();
+            }
+            assert_eq!(loaded.unwrap(), load(&temp.0, "a").unwrap());
+            assert_eq!(load(&temp.0, "a").unwrap().entries[0].rows, [1]);
+        }
+    }
+
+    #[test]
+    fn copies_under_the_other_name_are_found_but_not_loaded() {
+        let temp = Temp::new("names");
+        let id = rongta_usb::Ieee1284Id::parse("MFG:RONGTA;MDL:RP332;SN:SAME;");
+        let mut printer = UsbPrinter::new(
+            "path".into(),
+            "5&2a5d1e1&0&1".into(),
+            0x0FE6,
+            0x811E,
+            Some(&id),
+        );
+        let by_serial = printer.port_name.clone();
+        let by_instance = printer.instance_id().port_name();
+        assert_ne!(by_serial, by_instance);
+        assert_eq!(other_identity_copies(&temp.0, &printer), None);
+        save(&temp.0, &by_serial, &sample(7)).unwrap();
+        assert_eq!(other_identity_copies(&temp.0, &printer), None);
+
+        // A second printer with the same serial number is connected.
+        printer.port_name = by_instance.clone();
+        printer.serial_conflict = true;
+        assert!(load(&temp.0, &by_instance).unwrap().entries().is_empty());
+        let other = other_identity_copies(&temp.0, &printer).unwrap();
+        assert_eq!(other.port_name, by_serial);
+        assert!(other.folder.join("01-of-01.png").is_file());
+        assert_eq!(
+            load(&temp.0, &other.port_name).unwrap().entries[0].rows,
+            [7]
+        );
+        save(&temp.0, &by_instance, &sample(8)).unwrap();
+        assert_eq!(other_identity_copies(&temp.0, &printer), None);
     }
 }
