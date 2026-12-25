@@ -176,8 +176,10 @@ fn replace_folder_after(text: &str, parent: &str) -> String {
     let mut rest = text;
     while let Some(at) = find(rest, parent) {
         let start = at + parent.len();
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
+        // A path in quotes can have doubled separators.
+        let name = rest[start..].trim_start_matches(['\\', '/']);
+        out.push_str(&rest[..rest.len() - name.len()]);
+        rest = name;
         // Names can contain spaces, so without another separator the name
         // ends only at a character that no folder name can have. That can
         // remove too much, never too little.
@@ -224,7 +226,9 @@ impl Redaction {
     /// Remove the private values of a profile.
     pub fn add_settings(&mut self, settings: &PrinterSettings) {
         for def in private_settings() {
-            let value = settings.get_str(def.id);
+            // A key can start or end with spaces. Another program or the cut
+            // at the end of a line may have removed them.
+            let value = settings.get_str(def.id).trim();
             if !value.is_empty() {
                 self.secrets.push(value.to_string());
             }
@@ -279,7 +283,9 @@ impl Redaction {
         }
         // Printers that are not connected now, in port names, in names of
         // profile files and in identities.
-        for marker in [":SN-", "_SN-", "serial:"] {
+        // An instance (`ID-`) is a serial number too when the USB device has
+        // one of its own.
+        for marker in [":SN-", "_SN-", "serial:", ":ID-", "_ID-", "instance:"] {
             text = shorten_after(&text, marker);
         }
         text = shorten_usb_paths(&text);
@@ -863,6 +869,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_outer_spaces_is_removed_at_the_end_of_a_line() {
+        let mut settings = PrinterSettings::default();
+        settings.set_text("wifi_key", " pass word ").unwrap();
+        let mut inputs = Inputs::default();
+        inputs.redaction.add_settings(&settings);
+        // A report cuts the spaces at the end of a line.
+        inputs.log = vec![LogEntry::error("not accepted:  pass word ")];
+        let text = build(&inputs);
+        assert!(text.contains("not accepted:  [removed]\n"), "{text}");
+    }
+
+    #[test]
     fn overlapping_secrets_leave_nothing_behind() {
         let mut settings = PrinterSettings::default();
         settings.set_text("wifi_ssid", "shop").unwrap();
@@ -904,6 +922,16 @@ mod tests {
                 r"\\?\usb#vid_0fe6&pid_811e#gd100000000000001#{28d78fad}",
                 r"\\?\usb#vid_0fe6&pid_811e#***0001#{28d78fad}",
             ),
+            // A USB serial number that Windows uses as the instance.
+            (
+                "RongtaUSB PORT:ID-GD100000000000001 is no longer connected",
+                "RongtaUSB PORT:ID-***0001 is no longer connected",
+            ),
+            (
+                r"Saved settings to D:\x\RongtaUSB_PORT_ID-GD10000001.ini",
+                r"Saved settings to D:\x\RongtaUSB_PORT_ID-***0001.ini",
+            ),
+            ("now instance:ABCDEFGH.", "now instance:***EFGH."),
             (
                 r"USB\VID_0FE6&PID_811E\GD100000000000001",
                 r"USB\VID_0FE6&PID_811E\***0001",
@@ -953,6 +981,8 @@ mod tests {
                 r"cannot open C:\Users\[user]: access denied",
             ),
             (r"C:\Users\bob", r"C:\Users\[user]"),
+            // As Rust and JSON write a path in quotes.
+            (r#""C:\\Users\\bob\\x""#, r#""C:\\Users\\[user]\\x""#),
             (r"D:\Profiles\Alice\x", r"D:\Profiles\[user]\x"),
             (r"SHOP\alice printed", r"SHOP\[user] printed"),
             // Only as a whole part of a path.
