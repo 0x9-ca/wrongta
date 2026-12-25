@@ -56,7 +56,12 @@ impl RongtaGui {
             JobKey::Windows if self.monitor_state.is_none() => {
                 self.monitor_state = Some(Err(error.clone()));
             }
-            JobKey::Enumerate => self.searched = true,
+            JobKey::Enumerate => {
+                self.searched = true;
+                for entry in &mut self.pages {
+                    entry.page.refreshed(Some(&error));
+                }
+            }
             _ => {}
         }
         self.report_error(error);
@@ -110,6 +115,12 @@ impl RongtaGui {
 
     /// Start `op` on the selected printer.
     pub(super) fn start_device_op(&mut self, label: &str, op: DeviceOp) {
+        let _ = self.try_device_op(label, op);
+    }
+
+    /// Start `op` on the selected printer. False when it could not start, which
+    /// the user has been told then.
+    pub(super) fn try_device_op(&mut self, label: &str, op: DeviceOp) -> bool {
         self.pending_logo = None;
         let invalid = match &op {
             DeviceOp::Apply(_) => !self.text_edits.is_empty(),
@@ -119,13 +130,13 @@ impl RongtaGui {
         if invalid {
             self.pending_group = None;
             self.report_error("Correct the fields with errors before sending settings.");
-            return;
+            return false;
         }
         let printer = match self.app.require_printer() {
             Ok(p) => p.clone(),
             Err(e) => {
                 self.toast(e, false);
-                return;
+                return false;
             }
         };
         let (kind, timeout) = (self.backend.clone(), self.app.timeout);
@@ -149,9 +160,8 @@ impl RongtaGui {
             }
             JobOutput::Device(Box::new(outcome))
         });
-        if let Err(e) = result {
-            self.toast(e, false);
-        }
+        let started = result.map_err(|e| self.toast(e, false));
+        started.is_ok()
     }
 
     /// True when an operation on the selected printer is running.
@@ -177,6 +187,8 @@ impl RongtaGui {
     pub(super) fn poll_jobs(&mut self) {
         while let Ok(done) = self.jobs.rx.try_recv() {
             self.jobs.finished(&done.key);
+            let ok = matches!(&done.output, Ok(JobOutput::Device(o)) if o.result.is_ok());
+            self.page_print_ended(&done.key, ok);
             match done.output {
                 Ok(output) => self.finish_job(&done.label, output),
                 Err(panic) => self.job_failed(&done.key, format!("{} failed: {panic}", done.label)),
@@ -216,6 +228,11 @@ impl RongtaGui {
                     }
                 }
                 self.windows_queues = queues;
+                for entry in &mut self.pages {
+                    entry
+                        .page
+                        .refreshed(printers.as_ref().err().map(String::as_str));
+                }
                 match printers {
                     Ok(printers) => self.printers_read(label, printers),
                     Err(e) => self.report_error(format!("{label} failed: {e}")),
@@ -270,6 +287,16 @@ impl RongtaGui {
             return;
         }
         let current = self.is_selected(&outcome.printer);
+        if outcome.status_query {
+            for entry in &mut self.pages {
+                entry.page.status_read(
+                    &outcome.printer,
+                    &outcome.result,
+                    outcome.status,
+                    outcome.status_raw,
+                );
+            }
+        }
         if outcome.status_query && current {
             self.app.status = outcome.status;
             self.app.status_raw = outcome.status_raw;

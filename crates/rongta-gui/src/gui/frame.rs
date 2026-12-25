@@ -69,52 +69,60 @@ impl RongtaGui {
         // A list that opens has to fit into a window that is small in points.
         let height = root.ctx().content_rect().height();
         root.spacing_mut().combo_height = (height * 0.45).min(200.0);
-        let compact = is_compact(root.ctx());
-
-        egui::Panel::top("top").show(root, |ui| {
-            if compact {
-                self.compact_bar(ui);
-            } else {
-                self.title_and_tabs(ui);
-            }
-        });
-        if !compact {
+        if self.tab != Tab::Settings || self.listed_page().is_some() {
+            // A confirmation is for what is on screen now.
+            self.pending_logo = None;
+            self.pending_group = None;
+        }
+        if is_compact(root.ctx()) {
+            egui::CentralPanel::default().show(root, |ui| self.compact_window(ui));
+        } else {
+            egui::Panel::top("top").show(root, |ui| self.title_and_tabs(ui));
             let width = root.ctx().content_rect().width();
             egui::Panel::left("printers")
                 .resizable(true)
                 .default_size(270.0)
                 .size_range(160.0..=(width * LIST_MAX_SHARE).max(160.0))
                 .show(root, |ui| self.printers_panel(ui));
+            egui::CentralPanel::default().show(root, |ui| {
+                self.messages(ui, Some(110.0));
+                self.page_choice(ui, false);
+                let height = ui.available_height();
+                match self.listed_page() {
+                    Some(index) => self.show_listed_page(ui, index),
+                    // Its newest entries stay in view.
+                    None if self.tab == Tab::Log => self.log_page(ui, true),
+                    None => scroll_page(ui, self.tab.label(), |ui| self.page(ui, height)),
+                }
+            });
         }
 
-        egui::CentralPanel::default().show(root, |ui| {
-            if self.tab != Tab::Settings {
-                // A confirmation is for what is on screen now.
-                self.pending_logo = None;
-                self.pending_group = None;
-            }
-            if compact {
-                // The messages scroll away with the page.
-                let height = ui.available_height();
-                scroll_page(ui, self.tab.label(), |ui| {
-                    self.messages(ui, None);
-                    self.page(ui, height);
-                });
-                return;
-            }
-            self.messages(ui, Some(110.0));
-            let height = ui.available_height();
-            if self.tab == Tab::Log {
-                // Its newest entries stay in view.
-                self.log_page(ui, true);
-            } else {
-                scroll_page(ui, self.tab.label(), |ui| self.page(ui, height));
-            }
-        });
-
         let ctx = root.ctx().clone();
+        self.run_hidden_pages(&ctx);
         self.confirm_dialog(&ctx);
         self.toast_area(&ctx);
+    }
+
+    /// A small window is one column that scrolls as a whole, from the lists in
+    /// place of the tabs and the printers down to the end of the page. At
+    /// 300 % text size a bar that stayed in view would leave three lines for
+    /// the page.
+    fn compact_window(&mut self, ui: &mut egui::Ui) {
+        let height = ui.available_height();
+        let page = self.listed_page();
+        scroll_page(ui, &format!("{} {page:?}", self.tab.label()), |ui| {
+            self.compact_bar(ui);
+            ui.separator();
+            self.messages(ui, None);
+            match page {
+                // It scrolls itself, in an area as high as the window.
+                Some(index) => {
+                    let size = egui::vec2(ui.available_width(), height);
+                    ui.allocate_ui(size, |ui| self.show_listed_page(ui, index));
+                }
+                None => self.page(ui, height),
+            }
+        });
     }
 
     /// The page of the tab shown, inside an area of `height` points that
@@ -195,6 +203,7 @@ impl RongtaGui {
                     .response
                     .accessible_name("Page");
             });
+            self.page_choice(ui, true);
             in_row(ui, 190.0, |ui, width| self.printer_choice(ui, width));
             self.refresh_button(ui);
             ui.allocate_ui_with_layout(

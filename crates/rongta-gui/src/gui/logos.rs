@@ -172,7 +172,7 @@ impl RongtaGui {
 
     pub(super) fn read_logos(&mut self, port: String, paths: Vec<PathBuf>) {
         self.pending_logo = None;
-        let width = self.width_dots();
+        let width = u32::from(self.width_dots());
         if self.jobs.is_running(&JobKey::LogoFiles(port.clone())) {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.queued_drops.entry(port) {
                 slot.insert((paths, width));

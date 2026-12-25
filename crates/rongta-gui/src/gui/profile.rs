@@ -126,19 +126,15 @@ impl RongtaGui {
         }
     }
 
-    /// Dots across the paper of the selected printer. A model with another
-    /// number of dots than usual for its paper has its own.
-    pub(super) fn width_dots(&self) -> u32 {
-        let paper = self.app.settings.get_u32("paper_width");
-        self.app
-            .selected_printer()
-            .and_then(rongta_driver::models::identify_model)
-            .map(rongta_driver::models::DriverVariant::for_model)
-            .filter(|variant| variant.paper_width_mm == paper)
-            .map_or_else(
-                || rongta_image::logo::max_width_dots(paper),
-                |variant| variant.max_dots,
-            )
+    /// Dots across the paper of the selected printer: the paper width of the
+    /// settings with the resolution of the printer's model. 80 mm paper has
+    /// 576 dots, but only 512 in a model with 180 dpi.
+    pub(super) fn width_dots(&self) -> u16 {
+        use rongta_driver::models::{dots_for, model_for_printer, GENERIC_MODEL};
+        let printer = self.app.selected_printer();
+        let dpi = printer.map_or(GENERIC_MODEL.dpi, |p| model_for_printer(p).dpi);
+        let dots = dots_for(self.app.settings.get_u32("paper_width"), dpi);
+        u16::try_from(dots).unwrap_or(u16::MAX)
     }
 
     /// Say in the banner when the saved settings could not be loaded whole.
@@ -501,9 +497,8 @@ mod tests {
             (Some("RP58"), 58, 384),
             // 180 dots per inch.
             (Some("RP807"), 80, 512),
-            // Narrower paper than usual in a printer of 180 dpi: nothing is
-            // known about it.
-            (Some("RP807"), 58, 384),
+            (Some("RP807"), 58, 344),
+            (Some("RP76"), 76, 512),
             (Some("RP80"), 58, 384),
             (None, 80, 576),
         ] {

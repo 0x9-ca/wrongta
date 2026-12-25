@@ -191,6 +191,7 @@ impl RongtaGui {
                 work.push(format!("The list of logos for {name}, not uploaded yet."));
             }
         }
+        work.extend(self.unfinished_pages());
         work.sort();
         work
     }

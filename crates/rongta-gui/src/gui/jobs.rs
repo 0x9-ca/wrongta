@@ -12,7 +12,7 @@ use eframe::egui;
 use rongta_app::sim::{demo_printers, Sim, SimBackend};
 use rongta_app::{App, Backend, Connection, LogEntry, StoredLogoError, TestPage, UsbBackend};
 use rongta_driver::queues::QueueInfo;
-use rongta_escpos::{CutMode, StatusReport};
+use rongta_escpos::{guard, CutMode, StatusReport};
 use rongta_image::logo;
 use rongta_image::stored_logos::LogoList;
 use rongta_settings::PrinterSettings;
@@ -70,7 +70,10 @@ pub(super) enum DeviceOp {
     SendHex(String),
     PrintTest(TestPage),
     Initialize,
-    FeedCut { feed: u8, mode: CutMode },
+    FeedCut {
+        feed: u8,
+        mode: CutMode,
+    },
     SelfTest,
     Apply(PrinterSettings),
     ApplyGroup(PrinterSettings, rongta_settings::ConfigGroup),
@@ -79,7 +82,15 @@ pub(super) enum DeviceOp {
     UploadLogos(LogoList),
     ClearLogos,
     QueryStatus,
-    Logo { path: String, paper_width_mm: u32 },
+    Logo {
+        path: String,
+        paper_width_mm: u32,
+    },
+    /// Data that a page made (see [`print_page`]).
+    Page {
+        data: Vec<u8>,
+        private: bool,
+    },
 }
 
 /// What a device operation produced.
@@ -178,6 +189,10 @@ impl Jobs {
             repaint,
             synchronous,
         }
+    }
+
+    pub(super) fn synchronous(&self) -> bool {
+        self.synchronous
     }
 
     pub(super) fn is_running(&self, key: &JobKey) -> bool {
@@ -371,6 +386,7 @@ pub(super) fn run_device_op(
         } => {
             logo::escpos_from_file(&path, paper_width_mm).and_then(|data| app.write(backend, &data))
         }
+        DeviceOp::Page { data, private } => print_page(&mut app, backend, &data, private),
     };
     DeviceOutcome {
         printer,
@@ -382,6 +398,59 @@ pub(super) fn run_device_op(
         applied,
         logos,
         storage_error: None,
+    }
+}
+
+/// From this size on a print does not fit into the printer's buffer, so that
+/// a printer which is not ready takes only its beginning.
+const LARGE_PRINT: usize = 16 * 1024;
+
+/// Print what a page made.
+///
+/// A page asks before it sends a command that changes the printer. What must
+/// never be sent is refused here as well, whatever the page did.
+///
+/// A large print goes only to a printer that does not say it is out of
+/// service. It would take the beginning, and after the timeout the next
+/// receipt would be read as the missing part of an image. A printer that does
+/// not answer gets the print: some models never answer.
+fn print_page(
+    app: &mut App,
+    backend: &mut dyn Backend,
+    data: &[u8],
+    private: bool,
+) -> Result<(), String> {
+    let report = guard::inspect(data);
+    let refused = report.with_policy(guard::Policy::Refuse).next();
+    if let Some(finding) = refused {
+        return Err(if private {
+            "nothing was sent, because the data holds a command that must not be sent".into()
+        } else {
+            format!("nothing was sent, because the data holds this: {finding}")
+        });
+    }
+    if data.len() >= LARGE_PRINT {
+        let entries = app.log.len();
+        match app.query_status(backend) {
+            Ok(status) if !status.printer.online => {
+                return Err(format!(
+                    "nothing was sent, because the printer is not ready ({})",
+                    status.summary()
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                app.log.truncate(entries);
+                app.log.push(LogEntry::info(
+                    "The printer did not say whether it is ready. The print is sent all the same.",
+                ));
+            }
+        }
+    }
+    if private {
+        app.write_private(backend, data)
+    } else {
+        app.write(backend, data)
     }
 }
 

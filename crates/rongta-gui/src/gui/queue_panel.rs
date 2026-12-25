@@ -452,6 +452,30 @@ impl RongtaGui {
         }
     }
 
+    /// Fill in `settings` (setting id, option name) as changes that are not
+    /// saved. What the queue does not offer is dropped, at the latest when its
+    /// settings have been read.
+    pub(super) fn load_queue_settings(&mut self, settings: Vec<(&'static str, String)>) {
+        if self.queue_access.is_none() {
+            self.toast("Demo mode: no Windows print queues.", false);
+            return;
+        }
+        if let Err(e) = self.app.require_printer() {
+            self.toast(e, false);
+            return;
+        }
+        let panel = &mut self.queue_panel;
+        for (id, option) in settings {
+            panel.set_edit(id, option, None);
+        }
+        panel.drop_settled_edits();
+        self.toast(
+            "The Windows queue settings are filled in on the Settings page. Save them there to \
+             keep them.",
+            true,
+        );
+    }
+
     /// Keep the reason when the queue could not be read at all. Without it
     /// the pages would start the same read again in every frame.
     pub(super) fn queue_read_failed(&mut self, error: &str) {

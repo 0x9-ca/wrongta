@@ -266,6 +266,19 @@ fn the_messages_above_a_page_leave_room_for_it() {
     });
 }
 
+/// Such a page scrolls itself in the room that is left for it.
+#[test]
+fn every_control_of_a_listed_page_can_be_reached() {
+    for message in [false, true] {
+        check("listed page", true, |gui| {
+            super::page_host::tests::add_probe(gui);
+            if message {
+                gui.report_error("The tool failed. ".repeat(100));
+            }
+        });
+    }
+}
+
 #[test]
 fn every_button_of_a_dialog_can_be_reached() {
     let path: std::path::PathBuf = "C:/Users/somebody/Documents/rongta-settings.ini".into();

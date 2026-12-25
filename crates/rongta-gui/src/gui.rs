@@ -24,6 +24,7 @@ mod layout_tests;
 mod log_page;
 mod logos;
 mod operations;
+mod page_host;
 mod printers;
 mod profile;
 mod queue_panel;
@@ -54,7 +55,7 @@ use crate::options::Start;
 
 use dialogs::{Confirm, Toast};
 pub(crate) use jobs::panic_message;
-use jobs::{BackendKind, Jobs, RemovalRefresh};
+use jobs::{BackendKind, JobKey, Jobs, RemovalRefresh};
 use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
 use printers::EditOwner;
 use queue_panel::{QueueAccess, QueuePanel, WindowsQueues};
@@ -121,6 +122,7 @@ pub fn self_check(demo: bool) -> Result<(), String> {
         draw_frame(&mut gui);
         gui.settings_queue_tab = false;
     }
+    gui.draw_every_listed_page(draw_frame);
     // The dialogs. The question about another printer goes away by itself
     // when nothing is unsaved.
     gui.app.dirty = true;
@@ -142,7 +144,7 @@ pub fn self_check(demo: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Dashboard,
     Settings,
@@ -277,6 +279,12 @@ pub struct RongtaGui {
     queues_generation: u64,
     /// The first search for printers has ended.
     searched: bool,
+    /// The pages in files of their own.
+    pages: Vec<page_host::Entry>,
+    /// The page last chosen on a tab with more than one, by its name.
+    chosen_pages: HashMap<Tab, &'static str>,
+    /// The page that started the print running on a device.
+    page_prints: HashMap<JobKey, usize>,
     /// The printer named with `--port`, until the printers are known.
     start_port: Option<String>,
     /// Windows' queues changed while a Refresh was running.
@@ -387,6 +395,9 @@ impl RongtaGui {
             queue_access: (!demo).then(|| Arc::new(WindowsQueues) as Arc<dyn QueueAccess>),
             queues_generation: 0,
             searched: false,
+            pages: page_host::pages(),
+            chosen_pages: HashMap::new(),
+            page_prints: HashMap::new(),
             start_port: None,
             refresh_again: false,
             missing: None,
@@ -449,7 +460,7 @@ impl eframe::App for RongtaGui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::jobs::{JobKey, JobOutput, WindowsOutcome};
+    use super::jobs::{JobOutput, WindowsOutcome};
     use super::settings_page::{settings_tabs, tab_key, HELP_MAX};
     use super::testing::{Tex, demo_gui, draw_once, frame, logo_gui, on_usb_ports, queue_read, rongta_queue, save_png, sized};
 
