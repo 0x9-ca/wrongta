@@ -140,6 +140,11 @@ impl Job {
         JobState::new(self.status, queue_paused)
     }
 
+    /// True when Windows was told to cancel the document and still lists it.
+    pub fn is_being_cancelled(&self) -> bool {
+        self.status & DELETING != 0
+    }
+
     /// Time since the document was sent to the queue. It includes the time
     /// spent waiting behind other documents. Zero when the clock was set
     /// back in the meantime.
@@ -168,7 +173,7 @@ impl Job {
                 state.words()
             },
         ];
-        if self.status & DELETING != 0 && state != JobState::Deleting && state != JobState::Finished
+        if self.is_being_cancelled() && state != JobState::Deleting && state != JobState::Finished
         {
             parts.push(JobState::Deleting.words());
         }
@@ -450,7 +455,7 @@ mod buffer {
 
 /// Text from another program, safe to show in a terminal and in one line.
 #[cfg(any(windows, test))]
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     const MAX_CHARS: usize = 256;
     let clean: String = text
         .chars()
@@ -464,10 +469,13 @@ fn clean(text: &str) -> String {
 pub use win::{default_printer, list, queues, usb_ports};
 
 #[cfg(windows)]
+pub(crate) use win::Printer;
+
+#[cfg(windows)]
 use win::change;
 
 #[cfg(not(windows))]
-const WINDOWS_ONLY: &str = "print queues exist only on Windows";
+pub(crate) const WINDOWS_ONLY: &str = "print queues exist only on Windows";
 
 /// Print queues need Windows.
 #[cfg(not(windows))]
@@ -608,11 +616,16 @@ mod win {
         Some(String::from_utf16_lossy(&name[..end]))
     }
 
-    struct Printer(PRINTER_HANDLE);
+    /// An open queue.
+    pub(crate) struct Printer(PRINTER_HANDLE);
 
     impl Printer {
+        pub(crate) fn handle(&self) -> PRINTER_HANDLE {
+            self.0
+        }
+
         /// Open a local queue with the rights the user has.
-        fn open(queue: &str) -> Result<Self, String> {
+        pub(crate) fn open(queue: &str) -> Result<Self, String> {
             // OpenPrinterW also understands server names and suffixes such
             // as ",XcvPort". Only a name from the list of queues is opened.
             let name = queues()?

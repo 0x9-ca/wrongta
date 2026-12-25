@@ -358,6 +358,7 @@ impl Backend for SimBackend {
             port_name: printer.port_name.clone(),
             sim: self.sim.clone(),
             scanner: RequestScanner::new(),
+            rest: Vec::new(),
         }))
     }
 }
@@ -367,6 +368,16 @@ struct SimConnection {
     port_name: String,
     sim: Sim,
     scanner: RequestScanner,
+    /// What one read did not return of the last answer.
+    rest: Vec<u8>,
+}
+
+impl SimConnection {
+    /// The next part of the answer, as long as a real connection reads at once.
+    fn take_part(&mut self) -> Vec<u8> {
+        let n = self.rest.len().min(crate::ANSWER_BUFFER_LEN);
+        self.rest.drain(..n).collect()
+    }
 }
 
 impl Connection for SimConnection {
@@ -383,14 +394,22 @@ impl Connection for SimConnection {
     fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
         self.sim.accept(&self.port_name, data, true)?;
         let state = self.sim.state_of(&self.port_name);
-        let mut answer = Vec::new();
+        let answer = &mut self.rest;
         self.scanner.feed(data, |request| {
             answer.extend(state.answer(request).unwrap_or_default());
         });
         if answer.is_empty() {
             return Err("timed out reading from printer".into());
         }
-        Ok(answer)
+        Ok(self.take_part())
+    }
+
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        Ok(self.take_part())
+    }
+
+    fn drain_input(&mut self) -> Result<usize, String> {
+        Ok(std::mem::take(&mut self.rest).len())
     }
 
     fn device_path(&self) -> &str {
@@ -441,6 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_of_a_long_answer_can_be_read_or_dropped() {
+        let printers = demo_printers();
+        let mut backend = SimBackend::new(SimState::Ok);
+        let mut conn = backend.open(&printers[0]).unwrap();
+        let wait = Duration::from_millis(1);
+        let request = [0x1D, b'I', 67].repeat(5);
+        let first = conn.query(&request, wait).unwrap();
+        assert_eq!(first.len(), crate::ANSWER_BUFFER_LEN);
+        assert_eq!(conn.drain_input().unwrap(), 5 * 19 - first.len());
+        // The next answer does not start with what is left of this one.
+        assert_eq!(conn.query(b"\x10\x04\x01", wait).unwrap().len(), 1);
+        assert!(conn.read_more(wait).unwrap().is_empty());
+    }
+
+    #[test]
     fn silent_and_garbage_printers_fail_the_status_query() {
         let (mut app, mut backend) = app(SimState::Silent);
         let err = app.query_status(&mut backend).unwrap_err();
@@ -454,10 +488,10 @@ mod tests {
     #[test]
     fn writes_are_recorded_per_printer_and_apart_from_queries() {
         let (mut app, mut backend) = app(SimState::Ok);
-        app.send_text(&mut backend, "one").unwrap();
+        app.write(&mut backend, b"one").unwrap();
         app.query_status(&mut backend).unwrap();
         app.select(1);
-        app.send_text(&mut backend, "two").unwrap();
+        app.write(&mut backend, b"two").unwrap();
         let sim = backend.sim();
         assert_eq!(sim.written(&app.printers[0].port_name), b"one");
         assert_eq!(sim.written(&app.printers[1].port_name), b"two");
@@ -473,14 +507,14 @@ mod tests {
         let sim = backend.sim().clone();
         let port = app.printers[0].port_name.clone();
         sim.fail_after(Some(5));
-        app.send_text(&mut backend, "abc").unwrap();
-        let err = app.send_text(&mut backend, "defg").unwrap_err();
+        app.write(&mut backend, b"abc").unwrap();
+        let err = app.write(&mut backend, b"defg").unwrap_err();
         assert!(err.contains("after 2 of 4 bytes"), "{err}");
         assert_eq!(sim.written(&port), b"abcde");
-        assert!(app.send_text(&mut backend, "h").is_err());
+        assert!(app.write(&mut backend, b"h").is_err());
         assert!(app.query_status(&mut backend).is_err());
         sim.fail_after(None);
-        app.send_text(&mut backend, "h").unwrap();
+        app.write(&mut backend, b"h").unwrap();
         assert_eq!(sim.written(&port), b"abcdeh");
     }
 

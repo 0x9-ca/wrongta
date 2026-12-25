@@ -52,6 +52,7 @@ for variant in 58:203 76:203 80:180 80:203; do
   paper=${variant%:*} dpi=${variant#*:}
   expect 0 "WRONGTA_${paper}_${dpi}.GPD" "$tool" driver gpd --paper "$paper" --dpi "$dpi"
 done
+expect 0 "wrongta-gui $version" "$gui" --version
 expect 0 "--self-check" "$gui" --help
 expect 1 "unknown argument: --no-such-option" "$gui" --no-such-option
 # Draw every page without a window, with simulated printers and with what this

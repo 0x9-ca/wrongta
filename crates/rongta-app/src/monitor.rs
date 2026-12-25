@@ -106,8 +106,9 @@ pub struct Verdict {
     pub health: Health,
     /// The most serious reason first. Empty when the printer is OK.
     pub reasons: Vec<Reason>,
-    /// `None` when it could not be read. A network printer counts as
-    /// connected when it accepted a connection for the status query.
+    /// `None` when it could not be read, and for a Windows queue. A network
+    /// printer counts as connected when it accepted a connection for the
+    /// status query.
     pub connected: Option<bool>,
     /// `None` when it could not be read or does not matter.
     pub spooler_running: Option<bool>,
@@ -186,6 +187,8 @@ pub fn evaluate(facts: &Facts, limits: &Limits) -> Verdict {
                 StatusFact::Answered(_) | StatusFact::NoAnswer(_) => Some(true),
                 _ => unreachable.then_some(false),
             },
+            // A queue is there whether its printer is connected or not.
+            _ if crate::raw_queue::queue_of_port(&facts.printer).is_some() => None,
             Presence::Found => Some(true),
             Presence::Missing => Some(false),
             Presence::Unknown(_) => None,

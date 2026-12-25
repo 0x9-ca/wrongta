@@ -8,7 +8,7 @@
 //! Decoding a photo takes far longer than converting it, so a preview should
 //! keep the loaded image while the user changes the options.
 //!
-//! [`escpos`] and [`escpos_from_file`] are the short way with the defaults.
+//! [`escpos`] is the short way with the defaults.
 //! Images are sent as consecutive `GS v 0` bands with
 //! [`EscPos::raster_image`](rongta_escpos::EscPos::raster_image), whose
 //! headers always describe exactly the data that follows them.
@@ -415,11 +415,6 @@ pub fn escpos(img: &DynamicImage, paper_width_mm: u32) -> Result<Vec<u8>, String
     raster.to_escpos(Align::Center, options.max_width)
 }
 
-/// Load an image file and convert it with [`escpos`].
-pub fn escpos_from_file(path: &str, paper_width_mm: u32) -> Result<Vec<u8>, String> {
-    escpos(&load(path)?, paper_width_mm)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,8 +508,8 @@ mod tests {
 
     #[test]
     fn empty_path_is_rejected() {
-        assert!(escpos_from_file("", 80).is_err());
-        assert!(escpos_from_file("/nonexistent/logo.png", 80).is_err());
+        assert!(load("").is_err());
+        assert!(load("/nonexistent/logo.png").is_err());
     }
 
     #[test]

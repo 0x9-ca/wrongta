@@ -13,15 +13,20 @@ name = "wrongta-gui"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
+# accesskit: Narrator and other screen readers can read and use the window.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -33,7 +38,6 @@ rongta-image = { path = "../rongta-image" }
 rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-driver = { path = "../rongta-driver" }
-rongta-monreg = { path = "../rongta-monreg" }
 rongta-usb = { workspace = true }
 
 [dev-dependencies]

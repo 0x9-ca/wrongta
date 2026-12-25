@@ -254,6 +254,9 @@ pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
 pub struct Loaded {
     /// The values that could be used, defaults for the rest.
     pub settings: PrinterSettings,
+    /// The settings whose value came from the file. A front end that adds a
+    /// file to the settings it shows takes over these and leaves the others.
+    pub present: Vec<&'static str>,
     /// What is wrong with the file, in the order it was found. Saving the
     /// settings over the file would lose what these lines hold.
     pub problems: Vec<String>,
@@ -391,6 +394,7 @@ pub fn load(text: &str) -> Loaded {
     }
     Loaded {
         settings,
+        present: set_on.into_keys().collect(),
         problems: problems.finish(),
         notes: notes.finish(),
     }
