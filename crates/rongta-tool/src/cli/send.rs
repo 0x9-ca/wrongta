@@ -7,7 +7,7 @@ use rongta_escpos::{CutMode, DrawerPin};
 use crate::error::{Failure, Outcome};
 use crate::files;
 
-const NO_PRINTER: &str = "Without a printer";
+pub(super) const NO_PRINTER: &str = "Without a printer";
 
 /// Options of every command that sends data.
 #[derive(Args, Debug, Default)]

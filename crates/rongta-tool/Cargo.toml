@@ -18,6 +18,7 @@ rongta-escpos = { workspace = true }
 rongta-settings = { workspace = true }
 rongta-app = { path = "../rongta-app" }
 rongta-driver = { path = "../rongta-driver" }
+rongta-image = { path = "../rongta-image" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 

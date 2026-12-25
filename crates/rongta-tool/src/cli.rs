@@ -3,10 +3,12 @@
 //! A subcommand's argument must not have the name of a global option. clap
 //! would store both under one id (there is a test for that).
 
+mod print;
 mod queues;
 mod send;
 mod settings;
 
+pub(crate) use print::*;
 pub(crate) use queues::*;
 pub(crate) use send::*;
 pub(crate) use settings::*;
@@ -155,9 +157,39 @@ pub(crate) enum Command {
     /// The exit status is 0 when all four registers answer, also when the
     /// printer reports a problem such as missing paper.
     Status,
+    /// Print text.
+    ///
+    /// Every argument is a line: `text "Table 4" "2 x Espresso"`. Code pages,
+    /// styles and sizes have not been tested on the RP332.
+    Text(TextArgs),
+    /// Print a barcode. Not tested on the RP332.
+    ///
+    /// A code that is wider than the paper would not print at all, so that is
+    /// an error, which names the largest width that fits.
+    Barcode(BarcodeArgs),
+    /// Print a QR code: text, a web page, Wi-Fi, a phone number and more. Not
+    /// tested on the RP332.
+    ///
+    /// A code that is wider than the paper would not print at all, so that is
+    /// an error, which names the largest size that fits.
+    Qr(QrArgs),
+    /// Print a PDF417 code. Not tested on the RP332.
+    ///
+    /// Rongta's documents for this printer do not name the command. It is the
+    /// common one of ESC/POS printers, and a printer without it prints
+    /// nothing or some of the data as text. Try it with --cut none first.
+    Pdf417(Pdf417Args),
+    /// Print a picture: PNG, JPEG or BMP.
+    ///
+    /// The printer only has black dots. For photos try `--dither
+    /// floyd-steinberg` and look at the result with --preview.
+    Image(ImageArgs),
     /// Print a short ESC/POS test receipt and cut (not the printer's
-    /// built-in self test, which only the GUI sends).
-    Test(SendOptions),
+    /// built-in self test, which only the GUI sends), or a test sheet.
+    Test(TestArgs),
+    /// Print the name of a printer in large letters, to find out which of
+    /// several printers it is.
+    NameSlip(NameSlipArgs),
     /// Initialize the printer (ESC @).
     Init(SendOptions),
     /// Feed paper and cut.
@@ -191,6 +223,11 @@ pub(crate) enum Command {
     /// and the meaning. Warnings name what `send` would ask about or refuse.
     /// The passwords in Wi-Fi codes are shown.
     Decode(DataSource),
+    /// Draw printer data as a picture or as text. Nothing is sent.
+    ///
+    /// The letters look different on real paper. Warnings name what a printer
+    /// does that the drawing does not show.
+    Render(RenderArgs),
     /// Show the printer's manufacturer, model and serial (parsed from its
     /// IEEE-1284 ID), VID/PID, device path and port.
     Id,
@@ -407,7 +444,13 @@ impl Command {
             | Command::Doctor
             | Command::Backup(_)
             | Command::Restore(_) => Accepts::ANSWERS,
-            Command::Test(_)
+            Command::Text(_)
+            | Command::Barcode(_)
+            | Command::Qr(_)
+            | Command::Pdf417(_)
+            | Command::Image(_)
+            | Command::Test(_)
+            | Command::NameSlip(_)
             | Command::Init(_)
             | Command::Cut(_)
             | Command::Feed(_)
@@ -416,6 +459,7 @@ impl Command {
             | Command::Send(_) => Accepts::DATA,
             Command::Monitor { .. }
             | Command::Decode(_)
+            | Command::Render(_)
             | Command::Install(_)
             | Command::Identify { .. }
             | Command::SerialFlag { .. }

@@ -95,12 +95,46 @@ pub(crate) fn read(file: &str, most: u64) -> Outcome<Vec<u8>> {
     read().map_err(|e| format!("cannot read {}: {e}", source_name(file)).into())
 }
 
+/// Read a text file: UTF-8, or UTF-16 with a mark in front, which Windows
+/// PowerShell writes. Any other encoding would have to be guessed, and a wrong
+/// guess is only noticed on paper.
+pub(crate) fn read_text(file: &str, most: u64) -> Outcome<String> {
+    text(&read(file, most)?)
+        .map_err(|reason| format!("cannot read {}: {reason}", source_name(file)).into())
+}
+
 /// `file` as the user knows it.
 pub(crate) fn source_name(file: &str) -> &str {
     match file {
         "-" => "stdin",
         file => file,
     }
+}
+
+fn text(data: &[u8]) -> Result<String, &'static str> {
+    if data.starts_with(b"PK\x03\x04") {
+        return Err("it is a workbook or an archive and not a text file. In Excel, save it as CSV UTF-8");
+    }
+    let utf16 = |data: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, rest) = data.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16(&units)
+            .ok()
+            .filter(|_| rest.is_empty())
+            .ok_or("its UTF-16 text is damaged")
+    };
+    let text = match data {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes)?,
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes)?,
+        _ => std::str::from_utf8(data)
+            .map_err(|_| "it is not UTF-8 text. Save it as UTF-8 (in Excel: CSV UTF-8)")?
+            .trim_start_matches('\u{feff}')
+            .to_string(),
+    };
+    if text.contains('\0') {
+        return Err("it is not a text file");
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -134,6 +168,31 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), "through the link\n");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_is_read_as_windows_programs_write_it() {
+        let wide = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
+            let units = "Caf\u{e9}\n".encode_utf16().flat_map(unit);
+            mark.into_iter().chain(units).collect::<Vec<u8>>()
+        };
+        for data in [
+            "Caf\u{e9}\n".as_bytes().to_vec(),
+            "\u{feff}Caf\u{e9}\n".as_bytes().to_vec(),
+            wide(u16::to_le_bytes, [0xFF, 0xFE]),
+            wide(u16::to_be_bytes, [0xFE, 0xFF]),
+        ] {
+            assert_eq!(text(&data).unwrap(), "Caf\u{e9}\n");
+        }
+        // The Windows code page, a workbook, half a character and an image.
+        for (data, reason) in [
+            (&b"Caf\xe9"[..], "CSV UTF-8"),
+            (b"PK\x03\x04...", "workbook"),
+            (b"\xff\xfea", "damaged"),
+            (b"a\0b", "not a text file"),
+        ] {
+            assert!(text(data).unwrap_err().contains(reason), "{data:?}");
+        }
     }
 
     #[test]

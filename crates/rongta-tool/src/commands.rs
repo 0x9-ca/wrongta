@@ -9,9 +9,11 @@ mod identify;
 mod inspect;
 mod install;
 mod jobs;
+mod layout;
 mod printers;
 mod queue_settings;
 mod settings;
+mod sheets;
 mod uninstall;
 mod usb_ids;
 
@@ -43,7 +45,13 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
             None | Some(PortsAction::List) => printers::ports(target),
         },
         Command::Status => device::status(cli, target),
-        Command::Test(options) => actions::test(cli, target, options),
+        Command::Text(args) => layout::text(cli, target, args),
+        Command::Barcode(args) => layout::barcode(cli, target, args),
+        Command::Qr(args) => layout::qr(cli, target, args),
+        Command::Pdf417(args) => layout::pdf417(cli, target, args),
+        Command::Image(args) => layout::image(cli, target, args),
+        Command::Test(args) => sheets::test(cli, target, args),
+        Command::NameSlip(args) => sheets::name_slip(cli, target, args),
         Command::Init(options) => actions::init(cli, target, options),
         Command::Cut(args) => actions::cut(cli, target, args),
         Command::Feed(args) => actions::feed(cli, target, args),
@@ -52,6 +60,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Send(args) => actions::send(cli, target, args),
         Command::Query(args) => device::query(cli, target, args),
         Command::Decode(source) => inspect::decode(source),
+        Command::Render(args) => inspect::render(args),
         Command::Monitor { action } => uninstall::monitor(action),
         Command::Gui { demo } => gui::launch(target, *demo),
         Command::Install(args) => install::install(args),

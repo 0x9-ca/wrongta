@@ -4,8 +4,7 @@
 //! LPT/network device access with ESC/POS configuration dialogs and logo or
 //! firmware downloads. This tool keeps the USB device, the plain network
 //! connection and the protocol core as scriptable subcommands. COM and LPT
-//! printers, firmware download, PDF417 and page mode were not carried over;
-//! barcode, QR, logo and formatted-text printing are only in `wrongta-gui`.
+//! printers, firmware download and page mode were not carried over.
 //!
 //! Exit status: see [`error::EXIT_STATUS_HELP`]. Errors are `error: ...` on
 //! stderr, and results are on stdout.
@@ -18,6 +17,7 @@
 //! wrongta-tool status --port "RongtaUSB PORT:SN-ABC123"
 //! wrongta-tool test --id serial:ABC123
 //! wrongta-tool send --hex "1b 40 48 65 6c 6c 6f 0a"
+//! wrongta-tool qr url https://example.com --preview code.png
 //! wrongta-tool check --format prometheus --output printer.prom
 //! ```
 //!
@@ -50,6 +50,7 @@ mod ask;
 mod cli;
 mod commands;
 mod delivery;
+mod drawing;
 mod error;
 mod files;
 mod json;

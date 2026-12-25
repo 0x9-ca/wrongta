@@ -1,7 +1,7 @@
-//! `test`, `init`, `cut`, `feed`, `drawer`, `beep` and `send`: single commands
-//! and prepared data.
+//! `init`, `cut`, `feed`, `drawer`, `beep` and `send`: single commands and
+//! prepared data.
 
-use rongta_escpos::{Align, CutMode, EscPos};
+use rongta_escpos::EscPos;
 
 use crate::cli::{BeepArgs, Cli, CutArgs, DrawerArgs, FeedArgs, SendArgs, SendOptions};
 use crate::delivery::deliver;
@@ -11,25 +11,6 @@ use crate::target::Target;
 
 /// Dots per millimetre at 203 dpi.
 const DOTS_PER_MM: u16 = 8;
-
-pub(crate) fn test(cli: &Cli, target: &Target, options: &SendOptions) -> Outcome {
-    let mut esc = EscPos::new();
-    esc.init()
-        .align(Align::Center)
-        .bold(true)
-        .size(2, 2)
-        .line("RONGTA")
-        .size(1, 1)
-        .bold(false)
-        .line("Printer test")
-        .line("========================")
-        .align(Align::Left)
-        .line("1234567890 ABCDEFGHIJ")
-        .line("ESC/POS test page")
-        .feed(2)
-        .cut(CutMode::Partial);
-    deliver(cli, target, options, esc.as_bytes(), false)
-}
 
 pub(crate) fn init(cli: &Cli, target: &Target, options: &SendOptions) -> Outcome {
     let mut esc = EscPos::new();

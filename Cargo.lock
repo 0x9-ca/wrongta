@@ -2054,6 +2054,7 @@ dependencies = [
  "rongta-app",
  "rongta-driver",
  "rongta-escpos",
+ "rongta-image",
  "rongta-monreg",
  "rongta-settings",
  "rongta-usb",
