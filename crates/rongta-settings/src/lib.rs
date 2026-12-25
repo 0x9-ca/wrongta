@@ -1307,9 +1307,10 @@ pub const SETTING_DEFS: &[SettingDef] = &[
 /// Rongta configuration settings that are sent together by one explicit
 /// "Apply" of the user. Each group's frames come from
 /// [`rongta_escpos::rp332`]: what Rongta's PrinterTool sends. A printer test
-/// showed the effect of some groups on the RP332 ([`ConfigGroup::confirmed`]);
-/// the response to the others is NOT verified. The printer cannot report any
-/// of these values back, so the app keeps the values it last wrote.
+/// showed the effect of paper save and print width mode on the RP332
+/// ([`ConfigGroup::confirmed`]); the other groups were not tried on it. The
+/// printer cannot report any of these values back, so the app keeps the
+/// values it last wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigGroup {
     BlackMark,
@@ -2508,6 +2509,18 @@ mod tests {
         let text = settings.to_ini();
         let back = PrinterSettings::from_ini(&text).unwrap();
         assert_eq!(settings, back);
+    }
+
+    /// The driver file holds these commands, so a wrong one moves every
+    /// document of a queue.
+    #[test]
+    fn the_left_margin_is_sent_in_dots() {
+        for (dots, low) in [(0, 0), (8, 8), (255, 0xFF)] {
+            assert_eq!(
+                escpos_command("left_margin", dots, &PrinterSettings::default()),
+                Some(vec![0x1D, 0x4C, low, 0])
+            );
+        }
     }
 
     /// These constants group the 11 queue settings by store.

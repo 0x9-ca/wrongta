@@ -113,6 +113,22 @@ pub enum OptInError {
     Unreadable(i32),
 }
 
+impl OptInError {
+    /// What an administrator can do about it. Allowing or removing an ID does
+    /// not help, because it would replace a list nobody could read.
+    pub fn advice(self) -> String {
+        match self {
+            OptInError::Untrusted => format!(
+                "Delete the key HKLM\\{OPT_IN_KEY} as an administrator and allow the IDs again."
+            ),
+            OptInError::WrongType | OptInError::TooLarge => format!(
+                "Delete the value {OPT_IN_VALUE} there as an administrator and allow the IDs again."
+            ),
+            OptInError::Unreadable(_) => "Try again as an administrator.".into(),
+        }
+    }
+}
+
 impl fmt::Display for OptInError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "The list of allowed USB IDs in HKLM\\{OPT_IN_KEY} is not used: ")?;
@@ -301,7 +317,11 @@ mod tests {
             let start = r"The list of allowed USB IDs in HKLM\SOFTWARE\wrongta is not used: ";
             assert!(text.starts_with(start) && text.len() > start.len(), "{text}");
             assert!(!text.contains("  ") && !text.contains('\n'), "{text}");
+            let advice = error.advice();
+            assert!(advice.contains("as an administrator") && advice.ends_with('.'), "{advice}");
+            assert!(!advice.contains("  ") && !advice.contains('\n'), "{advice}");
         }
+        assert!(OptInError::WrongType.advice().contains(OPT_IN_VALUE));
     }
 
     #[test]
