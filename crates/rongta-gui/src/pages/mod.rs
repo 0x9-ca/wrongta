@@ -10,6 +10,7 @@
 
 pub(crate) mod documents;
 pub(crate) mod preview;
+pub(crate) mod report;
 pub(crate) mod troubleshoot;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
