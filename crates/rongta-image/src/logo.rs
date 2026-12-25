@@ -1,10 +1,17 @@
-//! Conversion of image files into ESC/POS raster data.
+//! Conversion of image files into dots and ESC/POS raster data.
 //!
-//! The image is composited onto white paper (so transparent backgrounds
-//! print as nothing rather than black), scaled down to the printable width,
-//! thresholded and sent as consecutive `GS v 0` bands with
-//! [`EscPos::raster_image`], whose headers always describe exactly the data
-//! that follows them.
+//! [`load`] decodes a file and [`convert`] turns the image into a [`Raster`]
+//! as [`ImageOptions`] say. By default the image is composited onto white
+//! paper (so transparent backgrounds print as nothing rather than black),
+//! scaled down to the printable width and thresholded.
+//!
+//! Decoding a photo takes far longer than converting it, so a preview should
+//! keep the loaded image while the user changes the options.
+//!
+//! [`escpos`] and [`escpos_from_file`] are the short way with the defaults.
+//! Images are sent as consecutive `GS v 0` bands with
+//! [`EscPos::raster_image`](rongta_escpos::EscPos::raster_image), whose
+//! headers always describe exactly the data that follows them.
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -14,10 +21,14 @@ use std::path::Path;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{
-    DynamicImage, ImageBuffer, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, Luma,
-    LumaA, Pixel,
+    DynamicImage, GrayImage, ImageBuffer, ImageDecoder, ImageError, ImageFormat, ImageReader,
+    Limits, Luma, LumaA, Pixel,
 };
-use rongta_escpos::{Align, EscPos, GS, RASTER_MAX_WIDTH_BYTES};
+use rongta_escpos::{Align, RASTER_MAX_WIDTH_BYTES};
+
+use crate::dither;
+use crate::options::{Fit, ImageOptions, Rotation};
+use crate::raster::{Raster, RasterWarning};
 
 /// The image formats that [`load`] reads, for messages and hints.
 pub const SUPPORTED_FORMATS: &str = "PNG, JPEG or BMP";
@@ -37,7 +48,7 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// 203 dpi). Taller images are rejected instead of wasting a roll.
 pub const MAX_LOGO_ROWS: u32 = 8_000;
 /// Printable width of 80 mm paper, which the RP332 uses after `ESC @`.
-const DEFAULT_WIDTH_DOTS: u32 = 576;
+pub(crate) const DEFAULT_WIDTH_DOTS: u32 = 576;
 
 /// Printable width in dots for a paper width in millimetres.
 pub fn max_width_dots(paper_width_mm: u32) -> u32 {
@@ -125,12 +136,16 @@ fn decode_error(e: ImageError) -> String {
 /// keep them until they are scaled, so that rounding happens only once.
 trait Sample: Copy + Into<u64> + TryFrom<u64> {
     const WHITE: Self;
+    fn inverted(self) -> Self;
     /// Red, green, blue and alpha of every pixel.
     fn rgba(img: DynamicImage) -> Vec<Self>;
 }
 
 impl Sample for u8 {
     const WHITE: u8 = u8::MAX;
+    fn inverted(self) -> u8 {
+        !self
+    }
     fn rgba(img: DynamicImage) -> Vec<u8> {
         img.into_rgba8().into_raw()
     }
@@ -138,6 +153,9 @@ impl Sample for u8 {
 
 impl Sample for u16 {
     const WHITE: u16 = u16::MAX;
+    fn inverted(self) -> u16 {
+        !self
+    }
     fn rgba(img: DynamicImage) -> Vec<u16> {
         img.into_rgba16().into_raw()
     }
@@ -206,68 +224,159 @@ fn to_shades(img: DynamicImage) -> DynamicImage {
 
 /// The image as grey shades on white paper, without an alpha channel.
 ///
+/// `invert` changes the image and not the paper, so transparent areas stay
+/// white.
+///
 /// This comes before scaling. A scaled image mixes the hidden colour of
 /// transparent pixels into the visible ones, and when that is white, thin
 /// dark lines beside them fade away.
-fn on_paper(img: &DynamicImage) -> Cow<'_, DynamicImage> {
-    fn shades<S: Sample>(img: &DynamicImage) -> Vec<S> {
-        map_pixels(img, |[r, g, b, a], out| {
-            out.push(on_white(luma(r, g, b), a))
-        })
-    }
+fn on_paper(img: &DynamicImage, invert: bool) -> Cow<'_, DynamicImage> {
+    let shades8 = || shades::<u8>(img, invert);
+    let shades16 = || shades::<u16>(img, invert);
     match img {
-        DynamicImage::ImageLuma8(_) | DynamicImage::ImageLuma16(_) => Cow::Borrowed(img),
-        DynamicImage::ImageLumaA16(_)
+        DynamicImage::ImageLuma8(_) | DynamicImage::ImageLuma16(_) if !invert => Cow::Borrowed(img),
+        DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageLumaA16(_)
         | DynamicImage::ImageRgb16(_)
-        | DynamicImage::ImageRgba16(_) => Cow::Owned(image_like::<Luma<u16>>(img, shades(img))),
-        _ => Cow::Owned(image_like::<Luma<u8>>(img, shades(img))),
+        | DynamicImage::ImageRgba16(_) => Cow::Owned(image_like::<Luma<u16>>(img, shades16())),
+        _ => Cow::Owned(image_like::<Luma<u8>>(img, shades8())),
     }
 }
 
-/// Convert an image to 1-bit raster rows (MSB first, 1 = black dot).
+/// Shades of the pixels on white paper.
+fn shades<S: Sample>(img: &DynamicImage, invert: bool) -> Vec<S> {
+    map_pixels(img, |[r, g, b, a], out| {
+        let shade: S = luma(r, g, b);
+        let shade = if invert { shade.inverted() } else { shade };
+        out.push(on_white(shade, a));
+    })
+}
+
+/// `img` without the white margins, or all of it if there is nothing else.
+fn trimmed(img: Cow<'_, DynamicImage>) -> Cow<'_, DynamicImage> {
+    /// Shades from here on count as white. JPEG files rarely have margins
+    /// that are exactly white.
+    const NEARLY_WHITE: u8 = 248;
+    let shades = match &*img {
+        DynamicImage::ImageLuma8(shades) => Cow::Borrowed(shades),
+        other => Cow::Owned(other.to_luma8()),
+    };
+    // Left, top, right and bottom edge of the picture.
+    let mut edges: Option<[u32; 4]> = None;
+    for (x, y, Luma([shade])) in shades.enumerate_pixels() {
+        if *shade < NEARLY_WHITE {
+            let [left, top, right, bottom] = edges.unwrap_or([x, y, x, y]);
+            edges = Some([left.min(x), top, right.max(x), bottom.max(y)]);
+        }
+    }
+    match edges {
+        Some([left, top, right, bottom])
+            if (right - left + 1, bottom - top + 1) != shades.dimensions() =>
+        {
+            Cow::Owned(img.crop_imm(left, top, right - left + 1, bottom - top + 1))
+        }
+        _ => img,
+    }
+}
+
+/// Size in dots of an image of `width` x `height` pixels.
+fn target_size(width: u32, height: u32, options: &ImageOptions) -> Result<(u32, u32), String> {
+    let max_width = options
+        .max_width
+        .clamp(8, u32::from(RASTER_MAX_WIDTH_BYTES) * 8);
+    let target = match options.fit {
+        Fit::Shrink => width.min(max_width),
+        Fit::Fill => max_width,
+        Fit::Width(dots) => dots.clamp(1, max_width),
+        Fit::Exact if width <= max_width => width,
+        Fit::Exact => {
+            return Err(format!(
+                "the image is {width} dots wide, and the paper has room for {max_width}"
+            ))
+        }
+    };
+    // The same rounding as in DynamicImage::resize.
+    let ratio = f64::from(target) / f64::from(width);
+    let rows = ((f64::from(height) * ratio).round() as u32).max(1);
+    // Before the image is scaled, because that takes memory for each row.
+    if rows > MAX_LOGO_ROWS {
+        return Err(format!(
+            "the image is {rows} dots tall at the printable width; the maximum is {MAX_LOGO_ROWS}"
+        ));
+    }
+    Ok((target, rows))
+}
+
+/// Apply [`ImageOptions::brightness`] and [`ImageOptions::contrast`].
+fn adjust(shades: &mut GrayImage, brightness: i32, contrast: i32) {
+    if (brightness, contrast) == (0, 0) {
+        return;
+    }
+    let brightness = f64::from(brightness.clamp(-100, 100));
+    let contrast = f64::from(contrast.clamp(-100, 100));
+    let table: Vec<u8> = (0..=255u8)
+        .map(|shade| {
+            // A gamma curve from 4 to 1/4. Adding a constant instead would
+            // turn the paper grey or make black areas pale.
+            let mut value = (f64::from(shade) / 255.0).powf((-brightness / 50.0).exp2());
+            if contrast >= 100.0 {
+                value = if value < 0.5 { 0.0 } else { 1.0 };
+            } else if contrast > 0.0 {
+                value = 0.5 + (value - 0.5) * 100.0 / (100.0 - contrast);
+            } else {
+                value = 1.0 - (1.0 - value) * (100.0 + contrast) / 100.0;
+            }
+            // The cast limits the value to 0 to 255.
+            (value * 255.0).round() as u8
+        })
+        .collect();
+    for Luma([shade]) in shades.pixels_mut() {
+        *shade = table[usize::from(*shade)];
+    }
+}
+
+/// Convert an image to dots.
+///
+/// The proportions are kept. An image that is taller than [`MAX_LOGO_ROWS`]
+/// after scaling is an error. Look at [`Raster::warning`] before printing: a
+/// light image can give blank paper.
+pub fn convert(img: &DynamicImage, options: &ImageOptions) -> Result<Raster, String> {
+    if img.width() == 0 || img.height() == 0 {
+        return Err("the image is empty".into());
+    }
+    let mut paper = on_paper(img, options.invert);
+    if options.trim {
+        paper = trimmed(paper);
+    }
+    paper = match options.rotate {
+        Rotation::None => paper,
+        Rotation::Quarter => Cow::Owned(paper.rotate90()),
+        Rotation::Half => Cow::Owned(paper.rotate180()),
+        Rotation::ThreeQuarters => Cow::Owned(paper.rotate270()),
+    };
+    let (width, height) = target_size(paper.width(), paper.height(), options)?;
+    let mut shades = if (width, height) == (paper.width(), paper.height()) {
+        paper.into_owned().into_luma8()
+    } else {
+        paper
+            .resize_exact(width, height, FilterType::Triangle)
+            .into_luma8()
+    };
+    adjust(&mut shades, options.brightness, options.contrast);
+    let rows = dither::to_rows(&shades, options.dither);
+    Ok(Raster::new(width, height, rows))
+}
+
+/// Convert an image to 1-bit raster rows (MSB first, 1 = black dot) with the
+/// default options.
 ///
 /// Returns `(width_bytes, data)`, where `data.len()` is a multiple of
 /// `width_bytes`. Images wider than `max_width` dots are scaled down,
 /// keeping the aspect ratio; images taller than [`MAX_LOGO_ROWS`] after
 /// scaling are rejected.
 pub fn raster(img: &DynamicImage, max_width: u32) -> Result<(u16, Vec<u8>), String> {
-    if img.width() == 0 || img.height() == 0 {
-        return Err("the image is empty".into());
-    }
-    let max_width = max_width.clamp(8, u32::from(RASTER_MAX_WIDTH_BYTES) * 8);
-    let (mut width, mut height) = (img.width(), img.height());
-    if width > max_width {
-        // The size that DynamicImage::resize would choose.
-        let ratio = f64::from(max_width) / f64::from(width);
-        width = max_width;
-        height = ((f64::from(height) * ratio).round() as u32).max(1);
-    }
-    if height > MAX_LOGO_ROWS {
-        return Err(format!(
-            "the image is {height} dots tall at the printable width; the maximum is {MAX_LOGO_ROWS}"
-        ));
-    }
-    let paper = on_paper(img);
-    let shades = if (width, height) == (img.width(), img.height()) {
-        paper.to_luma8()
-    } else {
-        paper
-            .resize_exact(width, height, FilterType::Triangle)
-            .into_luma8()
-    };
-    let width_bytes = u16::try_from(width.div_ceil(8))
-        .ok()
-        .filter(|w| *w <= RASTER_MAX_WIDTH_BYTES)
-        .ok_or_else(|| format!("the image is {width} dots wide, too wide for the printer"))?;
-    let row_len = usize::from(width_bytes);
-    let mut data = vec![0u8; row_len * height as usize];
-    for (x, y, Luma([shade])) in shades.enumerate_pixels() {
-        if *shade < 128 {
-            let index = y as usize * row_len + (x / 8) as usize;
-            data[index] |= 0x80 >> (x % 8);
-        }
-    }
-    Ok((width_bytes, data))
+    let raster = convert(img, &ImageOptions::for_dots(max_width))?;
+    Ok((raster.width_bytes(), raster.into_rows()))
 }
 
 /// ESC/POS bytes that print `img` centred, followed by a short feed.
@@ -275,28 +384,14 @@ pub fn raster(img: &DynamicImage, max_width: u32) -> Result<(u16, Vec<u8>), Stri
 /// An image without any dark area is an error. It would only feed blank
 /// paper, and that looks like a fault of the printer.
 pub fn escpos(img: &DynamicImage, paper_width_mm: u32) -> Result<Vec<u8>, String> {
-    let paper_dots = max_width_dots(paper_width_mm);
-    let (width_bytes, data) = raster(img, paper_dots)?;
-    if data.iter().all(|byte| *byte == 0) {
+    let options = ImageOptions::for_paper(paper_width_mm);
+    let raster = convert(img, &options)?;
+    if raster.warning() == Some(RasterWarning::Blank) {
         return Err(
             "the image has no dark areas, so the paper would stay blank; use a darker image".into(),
         );
     }
-    let mut esc = EscPos::new();
-    esc.init();
-    if paper_dots != DEFAULT_WIDTH_DOTS {
-        // ESC @ also restores the printer's own print width. An image for
-        // narrower paper would be centred on that width and run over the
-        // edge. The Windows driver sends the same command for each paper
-        // size. Not tested on the RP332 with narrow paper.
-        let [low, high] = (paper_dots as u16).to_le_bytes();
-        esc.raw(&[GS, b'W', low, high]);
-    }
-    esc.align(Align::Center);
-    esc.raster_image(width_bytes, &data)
-        .map_err(|e| format!("cannot encode the image: {e}"))?;
-    esc.align(Align::Left).feed(3);
-    Ok(esc.into_bytes())
+    raster.to_escpos(Align::Center, options.max_width)
 }
 
 /// Load an image file and convert it with [`escpos`].
@@ -307,10 +402,11 @@ pub fn escpos_from_file(path: &str, paper_width_mm: u32) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::Dither;
     use crate::test_dir::TestDir;
     use image::codecs::jpeg::JpegEncoder;
-    use image::{GrayImage, ImageEncoder, RgbImage, Rgba, RgbaImage};
-    use rongta_escpos::RASTER_BAND_ROWS;
+    use image::{ImageEncoder, RgbImage, Rgba, RgbaImage};
+    use rongta_escpos::{GS, RASTER_BAND_ROWS};
 
     /// Offsets of `GS v 0` headers and the (width, height) they announce,
     /// walking the stream band by band (so pixel data is never misread as
@@ -567,5 +663,168 @@ mod tests {
         assert!(load("/dev/zero")
             .unwrap_err()
             .contains("not a regular file"));
+    }
+
+    /// The dots of a conversion as text, one string per row.
+    fn dots(img: &DynamicImage, options: &ImageOptions) -> Vec<String> {
+        let img = convert(img, options).unwrap().to_image();
+        img.rows()
+            .map(|row| row.map(|p| if p.0[0] == 0 { '#' } else { '.' }).collect())
+            .collect()
+    }
+
+    /// An L in one shade on another, with the corner at the bottom left.
+    fn letter(ink: u8, background: u8) -> DynamicImage {
+        let img = GrayImage::from_fn(5, 4, |x, y| {
+            let is_ink = (x == 1 && y < 3) || (y == 2 && (1..4).contains(&x));
+            Luma([if is_ink { ink } else { background }])
+        });
+        img.into()
+    }
+
+    #[test]
+    fn images_can_be_rotated_trimmed_and_inverted() {
+        let defaults = ImageOptions::default();
+        let img = letter(0, 255);
+        assert_eq!(dots(&img, &defaults), [".#...", ".#...", ".###.", "....."]);
+        let trim = ImageOptions {
+            trim: true,
+            ..defaults
+        };
+        assert_eq!(dots(&img, &trim), ["#..", "#..", "###"]);
+        for (degrees, expected) in [
+            (90, ["###", "#..", "#.."]),
+            (180, ["###", "..#", "..#"]),
+            (270, ["..#", "..#", "###"]),
+        ] {
+            let rotate = Rotation::from_degrees(degrees).unwrap();
+            assert_eq!(dots(&img, &ImageOptions { rotate, ..trim }), expected);
+        }
+        let invert = ImageOptions {
+            invert: true,
+            ..defaults
+        };
+        let expected = ["#.###", "#.###", "#...#", "#####"];
+        assert_eq!(dots(&img, &invert), expected);
+        assert_eq!(dots(&img.to_luma16().into(), &invert), expected);
+        // The margin of a light letter on black is only white when inverted.
+        let light = letter(255, 0);
+        assert_eq!(dots(&light, &trim).len(), 4);
+        let both = ImageOptions {
+            trim: true,
+            ..invert
+        };
+        assert_eq!(dots(&light, &both), ["#..", "#..", "###"]);
+        // Nothing is left to trim to.
+        let blank = letter(255, 250);
+        assert_eq!(dots(&blank, &trim), ["....."; 4]);
+    }
+
+    #[test]
+    fn inverting_prints_a_white_logo_on_a_transparent_background() {
+        let mut img = RgbaImage::from_pixel(4, 1, Rgba([0, 0, 0, 0]));
+        img.put_pixel(1, 0, Rgba([255, 255, 255, 255]));
+        let img = DynamicImage::from(img);
+        let options = ImageOptions::default();
+        let blank = convert(&img, &options).unwrap();
+        assert_eq!(blank.warning(), Some(RasterWarning::Blank));
+        let invert = ImageOptions {
+            invert: true,
+            ..options
+        };
+        assert_eq!(dots(&img, &invert), [".#.."]);
+        assert_eq!(dots(&img.to_rgba16().into(), &invert), [".#.."]);
+    }
+
+    #[test]
+    fn the_size_follows_the_fit() {
+        let size = |width, height, fit| {
+            let img = DynamicImage::from(GrayImage::new(width, height));
+            let options = ImageOptions {
+                fit,
+                ..ImageOptions::for_paper(58)
+            };
+            convert(&img, &options).map(|raster| (raster.width(), raster.height()))
+        };
+        assert_eq!(size(100, 50, Fit::Shrink), Ok((100, 50)));
+        assert_eq!(size(768, 50, Fit::Shrink), Ok((384, 25)));
+        assert_eq!(size(100, 50, Fit::Fill), Ok((384, 192)));
+        assert_eq!(size(768, 50, Fit::Fill), Ok((384, 25)));
+        assert_eq!(size(100, 50, Fit::Width(50)), Ok((50, 25)));
+        assert_eq!(size(100, 50, Fit::Width(200)), Ok((200, 100)));
+        assert_eq!(size(100, 50, Fit::Width(5000)), Ok((384, 192)));
+        assert_eq!(size(100, 1, Fit::Width(0)), Ok((1, 1)));
+        assert_eq!(size(384, 50, Fit::Exact), Ok((384, 50)));
+        let error = size(385, 50, Fit::Exact).unwrap_err();
+        assert!(error.contains("385") && error.contains("384"), "{error}");
+        // The limit counts the rows on paper, not those of the file.
+        assert!(size(100, 3000, Fit::Shrink).is_ok());
+        let error = size(100, 3000, Fit::Fill).unwrap_err();
+        assert!(error.contains("11520"), "{error}");
+        assert!(size(0, 0, Fit::Fill).is_err());
+    }
+
+    #[test]
+    fn scaling_up_keeps_edges_sharp() {
+        let options = ImageOptions {
+            fit: Fit::Width(15),
+            ..Default::default()
+        };
+        let enlarged = dots(&letter(0, 255), &options);
+        assert_eq!(enlarged.len(), 12);
+        assert_eq!(enlarged[0], "...###.........");
+        assert_eq!(enlarged[7], "...#########...");
+        assert_eq!(enlarged[9], "...............");
+    }
+
+    #[test]
+    fn brightness_and_contrast_leave_paper_white() {
+        let shade = |shade, brightness, contrast| {
+            let mut img = GrayImage::from_pixel(1, 1, Luma([shade]));
+            adjust(&mut img, brightness, contrast);
+            img.get_pixel(0, 0).0[0]
+        };
+        for value in 0..=255 {
+            assert_eq!(shade(value, 0, 0), value);
+        }
+        for brightness in [-1000, -100, -30, 0, 30, 100] {
+            for contrast in [-100, -50, 0, 50, 100, 1000] {
+                assert_eq!(shade(255, brightness, contrast), 255);
+                if contrast >= 0 {
+                    assert_eq!(shade(0, brightness, contrast), 0);
+                }
+            }
+        }
+        assert!(shade(128, 50, 0) > 160 && shade(128, -50, 0) < 90);
+        assert!(shade(100, 0, 50) < 80 && shade(156, 0, 50) > 176);
+        assert_eq!([shade(127, 0, 100), shade(128, 0, 100)], [0, 255]);
+        assert_eq!([shade(0, 0, -50), shade(0, 0, -100)], [128, 255]);
+        // Darkening makes an orange logo printable.
+        let orange = RgbaImage::from_pixel(8, 1, Rgba([247, 147, 26, 255])).into();
+        let darker = ImageOptions {
+            brightness: -40,
+            ..Default::default()
+        };
+        assert_eq!(dots(&orange, &ImageOptions::default()), ["........"]);
+        assert_eq!(dots(&orange, &darker), ["########"]);
+    }
+
+    #[test]
+    fn dithering_shows_shades_that_a_threshold_loses() {
+        let img = DynamicImage::from(GrayImage::from_pixel(1152, 64, Luma([200])));
+        let black = |dither| {
+            let options = ImageOptions {
+                dither,
+                ..Default::default()
+            };
+            let raster = convert(&img, &options).unwrap();
+            assert_eq!((raster.width(), raster.height()), (576, 32));
+            raster.black_dots()
+        };
+        assert_eq!(black(Dither::Threshold(128)), 0);
+        assert_eq!(black(Dither::Threshold(201)), 576 * 32);
+        for dither in [Dither::FloydSteinberg, Dither::Atkinson, Dither::Ordered] {
+            assert!((2000..5000).contains(&black(dither)), "{dither}");
+        }
     }
 }
