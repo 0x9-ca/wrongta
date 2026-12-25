@@ -738,8 +738,11 @@ so they exercised Wrongta's own overlapped reads and writes as well.
 
 ### Not tested yet
 
-**Nothing that was added after 0.4.0 has run on a printer or on Windows.** Try it in
-this order:
+**Nothing that was added after 0.4.0 has run on a printer or been used on a Windows
+PC.** GitHub's build service runs the automatic tests on Windows Server 2025 and
+starts the programs of all three packages (ARM64 on Windows 11). But it has no
+printer, installs no driver and does not open the window of `wrongta-gui`. Try the new
+parts in this order:
 
 1. The upgrade of an installed 0.4.0, and `install` with its new checks and questions
 2. The test sheets, and text with styles, sizes, accents and code pages
