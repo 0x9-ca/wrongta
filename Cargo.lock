@@ -1977,8 +1977,20 @@ dependencies = [
  "rongta-app",
  "rongta-driver",
  "rongta-escpos",
+ "rongta-image",
  "rongta-monreg",
  "rongta-settings",
+ "rongta-usb",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rongta-image"
+version = "0.4.0"
+dependencies = [
+ "image",
+ "rongta-app",
+ "rongta-escpos",
  "rongta-usb",
  "windows-sys 0.61.2",
 ]

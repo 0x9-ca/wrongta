@@ -24,12 +24,11 @@ use rongta_app::{
     UsbBackend,
 };
 use rongta_escpos::{BarcodeKind, CutMode, EscPos, QrErrorCorrection, StatusReport};
+use rongta_image::logo;
+use rongta_image::stored_logos::{self, LogoList};
 use rongta_settings::{defs_in, Gpd, Kind, PrinterSettings, Section, SettingDef, SettingValue};
 use rongta_driver::queues::{queues_of_printer, QueueInfo};
 use rongta_usb::{normalize_device_key, Ieee1284Id, UsbPrinter};
-
-use crate::logo;
-use crate::stored_logos::{self, LogoList};
 
 /// The program's own name. Wrongta is this project, not Rongta's software:
 /// "Rongta" stays only where it names the printers, their driver and other
