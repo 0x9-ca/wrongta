@@ -3,17 +3,21 @@
 //! This replaces the command-generation parts of the original `PrinterTool`
 //! dialogs ("80Cmd Test", "Set Printer", ...) with a small, testable library.
 
+mod bitmap;
 pub mod codepage;
 mod commands;
 pub mod decode;
+mod font;
 #[cfg(test)]
 mod fuzz;
 pub mod guard;
 pub mod qr;
+pub mod render;
 pub mod rp332;
 mod status;
 pub mod symbols;
 
+pub use bitmap::Bitmap;
 pub use commands::{
     Align, BarcodeKind, CutMode, EscPos, EscPosError, QrErrorCorrection, COLUMN_BITMAP_MAX_DOTS,
     QR_MAX_DATA, RASTER_BAND_ROWS, RASTER_MAX_ROWS, RASTER_MAX_WIDTH_BYTES,
