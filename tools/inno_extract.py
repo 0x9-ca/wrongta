@@ -14,17 +14,24 @@ checked against real installers).
 The installer is untrusted input. The extractor therefore:
   * validates every destination path component (after stripping Inno's
     "{app}"-style braces) and refuses traversal, control characters, empty
-    or dot-only components and trailing dots/spaces; Windows device names
-    (CON, NUL, COM1, LPT1, ...) are renamed with a leading underscore;
+    or dot-only components, trailing dots/spaces and very long or deep
+    paths; Windows device names (CON, NUL, COM1, LPT1, ...) are renamed with
+    a leading underscore;
   * writes only into a new or empty output directory, never follows a
     symlink, junction or other reparse point, and never overwrites a file
     (colliding names, compared case-insensitively, get a "~N" suffix);
-  * bounds every decompression (header streams, per-chunk and total output)
-    and clamps the LZMA dictionary to the output it can actually need;
+  * bounds every decompression (header streams, per-chunk and total) and the
+    total size of the files to write, counted once for every name a file has.
+    The chunk and total limits are checked before anything is written;
+  * clamps the LZMA dictionary to the output it can actually need;
   * checks block CRCs, requires every chunk to decompress to the full size
     its files need, undoes Inno's x86 CALL/JMP transform, and verifies each
     file against the SHA-1/MD5/CRC32 stored in the installer. Files that
-    fail are not written and the exit status is non-zero.
+    fail are not written and the exit status is non-zero;
+  * escapes text from the installer before printing it, so that it cannot
+    control the terminal.
+
+tools/test_inno_extract.py tests this with small installers it builds itself.
 
 Usage: inno_extract.py [--force] [--max-chunk-mib N] [--max-total-mib N]
                        <installer.exe> [<output-dir>]
@@ -116,6 +123,11 @@ class Reader:
 
 def warn(msg):
     print("warning:", msg, file=sys.stderr)
+
+
+def _error(dest, problem):
+    # repr() also escapes control and direction characters in the name.
+    print(f"error: {dest!r}: {problem}", file=sys.stderr)
 
 
 # ---------- bounded decompression ----------
@@ -696,7 +708,7 @@ class Setup:
         self.find_offsets()
         vs = self.data[self.header_offset:self.header_offset + 64]
         txt = vs.split(b"\x00")[0].decode("latin-1")
-        print("setup data version string:", txt)
+        print("setup data version string:", ascii(txt))
         m = re.search(r"\((\d+)\.(\d+)\.(\d+)(?:\.(\d+))?\)", txt)
         if m is None:
             raise InnoError(f"unrecognised setup data version string {txt!r}")
@@ -901,15 +913,12 @@ class Setup:
             if getattr(self, name) > left:
                 raise InnoError(f"{name} {getattr(self, name)} exceeds the header stream size")
 
-    def chunk_reader(self, chunk, need, limit):
+    def chunk_reader(self, chunk, need):
         """Return the first `need` decompressed bytes of a chunk.
 
         `need` is the end of the furthest file stored in the chunk; a chunk
         that decompresses to fewer bytes is truncated or corrupt.
         """
-        if need > limit:
-            raise InnoError(f"chunk at {chunk['offset']:#x} needs {need} bytes, over the "
-                            f"{limit}-byte limit (raise --max-chunk-mib / --max-total-mib)")
         pos = self.data_offset + chunk["offset"]
         d = self.data
         if d[pos:pos + 4] != b"zlb\x1a":
@@ -937,64 +946,103 @@ class Setup:
             got = zlib.adler32(content) & 0xFFFFFFFF
         return got == want, kind
 
-    def extract(self, outdir, max_chunk=DEFAULT_MAX_CHUNK, max_total=DEFAULT_MAX_TOTAL):
-        """Extract every file; returns the number of files that failed."""
-        writer = SafeWriter(outdir)
-        locs = {}
+    def _plan(self, max_chunk, max_total):
+        """Decide what to extract, before anything is written.
+
+        Returns the names of each data entry, the chunks as (first entry,
+        bytes needed, indexes of its data entries) in the order of the file,
+        and the number of files that cannot be extracted. Raises InnoError if
+        a limit would be exceeded. One chunk can hold many files and one file
+        can have many names, so the size of the output is counted separately
+        from the size of the chunks.
+        """
+        failed = 0
+        dests = {}
         for dest, loc in zip(self._file_dests, self._file_locations):
             if loc < len(self.data_entries):
-                locs.setdefault(loc, []).append(dest)
-            elif loc != 0xFFFFFFFF:
-                warn(f"{dest!r}: location {loc} is outside the data table, skipped")
-        chunks = {}
+                dests.setdefault(loc, []).append(dest)
+            elif loc != 0xFFFFFFFF:  # that value marks a file outside the installer
+                _error(dest, f"location {loc} is outside the data table")
+                failed += 1
+        grouped = {}
         for i, e in enumerate(self.data_entries):
             if e["first_slice"] != 0 or e["last_slice"] != 0:
                 raise InnoError("multi-slice (disk-spanning) installers are not supported")
             key = (e["first_slice"], e["offset"], e["chunk_size"], e["compression"], e["encrypted"])
-            chunks.setdefault(key, []).append(i)
-        written = failed = 0
-        total = 0
+            grouped.setdefault(key, []).append(i)
+        chunks = []
+        unpacked = output = 0
+        for key, idxs in sorted(grouped.items()):
+            first = self.data_entries[idxs[0]]
+            if first["encrypted"]:
+                warn(f"skipping encrypted chunk {key}")
+                failed += sum(len(dests.get(i, [])) for i in idxs)
+                continue
+            entries = [self.data_entries[i] for i in idxs]
+            need = max(e["file_offset"] + e["file_size"] for e in entries)
+            if need > max_chunk:
+                raise InnoError(f"chunk at {first['offset']:#x} needs {need} bytes, over the "
+                                f"{max_chunk}-byte limit (raise --max-chunk-mib)")
+            unpacked += need
+            output += sum(self.data_entries[i]["file_size"] * len(dests.get(i, [])) for i in idxs)
+            chunks.append((first, need, sorted(idxs, key=lambda i: self.data_entries[i]["file_offset"])))
+        for what, size in (("decompressed", unpacked), ("extracted", output)):
+            if size > max_total:
+                raise InnoError(f"total {what} size {size} would exceed {max_total} bytes "
+                                "(raise --max-total-mib)")
+        return dests, chunks, failed
+
+    def _file_content(self, e, data):
+        """Cut one file out of its chunk, undo the transform and verify it."""
+        content = data[e["file_offset"]:e["file_offset"] + e["file_size"]]
+        if e["call_instruction_optimized"]:
+            if self.setup_version < (5, 2, 0):
+                raise InnoError("pre-5.2.0 CALL transform not supported")
+            content = undo_call_filter(content)
+        ok, kind = self._verify(e, content)
+        if not ok:
+            raise InnoError(f"{kind} mismatch, file not written")
+        return content
+
+    def extract(self, outdir, max_chunk=DEFAULT_MAX_CHUNK, max_total=DEFAULT_MAX_TOTAL):
+        """Extract every file; returns the number of files that failed.
+
+        A chunk or file that is damaged is reported and the others are still
+        extracted. An exceeded limit raises InnoError before anything is
+        written.
+        """
+        dests, chunks, failed = self._plan(max_chunk, max_total)
+        written = 0
+        writer = SafeWriter(outdir)
         try:
-            for key, idxs in sorted(chunks.items()):
-                first = self.data_entries[idxs[0]]
-                if first["encrypted"]:
-                    warn(f"skipping encrypted chunk {key}")
-                    failed += sum(len(locs.get(i, [])) for i in idxs)
+            for first, need, idxs in chunks:
+                try:
+                    data = self.chunk_reader(first, need)
+                except InnoError as ex:
+                    names = [dest for i in idxs for dest in dests.get(i, [])]
+                    if not names:
+                        warn(f"{ex} (no file uses this chunk)")
+                    for dest in names:
+                        _error(dest, ex)
+                    failed += len(names)
                     continue
-                need = max(self.data_entries[i]["file_offset"] + self.data_entries[i]["file_size"]
-                           for i in idxs)
-                total += need
-                if total > max_total:
-                    raise InnoError(f"total decompressed size would exceed {max_total} bytes "
-                                    "(raise --max-total-mib)")
-                data = self.chunk_reader(first, need, max_chunk)
-                for i in sorted(idxs, key=lambda x: self.data_entries[x]["file_offset"]):
-                    e = self.data_entries[i]
-                    dests = locs.get(i, [])
-                    if not dests:
+                for i in idxs:
+                    names = dests.get(i, [])
+                    if not names:
                         continue
-                    content = data[e["file_offset"]:e["file_offset"] + e["file_size"]]
-                    if e["call_instruction_optimized"]:
-                        if self.setup_version < (5, 2, 0):
-                            for dest in dests:
-                                print(f"error: {dest!r}: pre-5.2.0 CALL transform not supported",
-                                      file=sys.stderr)
-                            failed += len(dests)
-                            continue
-                        content = undo_call_filter(content)
-                    ok, kind = self._verify(e, content)
-                    if not ok:
-                        for dest in dests:
-                            print(f"error: {dest!r}: {kind} mismatch, file not written",
-                                  file=sys.stderr)
-                        failed += len(dests)
+                    try:
+                        content = self._file_content(self.data_entries[i], data)
+                    except InnoError as ex:
+                        for dest in names:
+                            _error(dest, ex)
+                        failed += len(names)
                         continue
-                    for dest in dests:
+                    for dest in names:
                         try:
                             if writer.write(dest, content):
                                 written += 1
                         except (InnoError, OSError) as ex:
-                            print(f"error: {dest!r}: {ex}", file=sys.stderr)
+                            _error(dest, ex)
                             failed += 1
         finally:
             writer.close()
@@ -1012,6 +1060,10 @@ _RESERVED_NAMES = frozenset(
 )
 _WINDOWS_INVALID = re.compile(r'[<>:"|?*]')
 _MAX_COMPONENT_BYTES = 255
+# Far above what an installer needs; deeper trees cannot be opened or deleted
+# by many programs.
+_MAX_COMPONENTS = 64
+_MAX_PATH_CHARS = 1024
 
 
 def sanitize_components(dest):
@@ -1022,7 +1074,7 @@ def sanitize_components(dest):
     that a Windows file system cannot represent faithfully.
     """
     for ch in dest:
-        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+        if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F:
             raise UnsafePath(f"control character {ch!r} in destination")
     d = dest.replace("\\", "/")
     if len(d) >= 2 and d[1] == ":" and d[0].isascii() and d[0].isalpha():
@@ -1046,6 +1098,8 @@ def sanitize_components(dest):
         parts.append(part)
     if not parts:
         raise UnsafePath(f"destination {dest!r} has no file name")
+    if len(parts) > _MAX_COMPONENTS or sum(map(len, parts)) + len(parts) - 1 > _MAX_PATH_CHARS:
+        raise UnsafePath("the path is too long or too deep")
     return parts
 
 
@@ -1091,6 +1145,10 @@ class SafeWriter:
                                    | getattr(os, "O_CLOEXEC", 0))
         self.files = {}  # case-folded relative path -> sha256 of content
         self.dirs = set()
+        # Key of a wanted name -> (number of the next "~N" to try, digests of
+        # the files that have the earlier ones). Without it, many files with
+        # one name would take quadratic time.
+        self.taken = {}
 
     def close(self):
         if self.root_fd is not None:
@@ -1108,17 +1166,22 @@ class SafeWriter:
             stem, ext = parts[-1], ""
         else:
             ext = "." + ext
-        candidate = parts
-        n = 1
+        wanted = self._key(parts)
+        n, digests = self.taken.get(wanted, (1, set()))
+        if digest in digests:
+            return None
         while True:
+            candidate = parts if n == 1 else parts[:-1] + [f"{stem}~{n}{ext}"]
             key = self._key(candidate)
             prev = self.files.get(key)
             if prev is None and key not in self.dirs:
                 return candidate
+            if prev is not None:
+                digests.add(prev)
+            n += 1
+            self.taken[wanted] = (n, digests)
             if prev == digest:
                 return None
-            n += 1
-            candidate = parts[:-1] + [f"{stem}~{n}{ext}"]
 
     def write(self, dest, content):
         """Write one file; returns False if an identical copy was already written."""
@@ -1128,10 +1191,10 @@ class SafeWriter:
         if target is None:
             return False
         if target is not parts:
-            warn(f"{dest!r} collides with an earlier file, written as {'/'.join(target)}")
+            warn(f"{dest!r} collides with an earlier file, written as {'/'.join(target)!r}")
         for i in range(1, len(target)):
             if self._key(target[:i]) in self.files:
-                raise UnsafePath(f"{'/'.join(target[:i])} is already a file")
+                raise UnsafePath(f"{'/'.join(target[:i])!r} is already a file")
         if self.root_fd is not None:
             self._write_dirfd(target, content)
         else:
@@ -1170,10 +1233,10 @@ class SafeWriter:
                 os.mkdir(cur)
                 st = os.lstat(cur)
             if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
-                raise UnsafePath(f"{cur} is a link, reparse point or file")
+                raise UnsafePath(f"{str(cur)!r} is a link, reparse point or file")
         out = cur / parts[-1]
         if not out.parent.resolve().is_relative_to(self.root_real):
-            raise UnsafePath(f"{out} resolves outside {self.root_real}")
+            raise UnsafePath(f"{str(out)!r} resolves outside {self.root_real}")
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
                      | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0), 0o644)
         with os.fdopen(fd, "wb") as f:
@@ -1190,8 +1253,13 @@ def main(argv=None):
     ap.add_argument("--max-chunk-mib", type=int, default=DEFAULT_MAX_CHUNK // MIB,
                     help="largest decompressed chunk accepted (default %(default)s)")
     ap.add_argument("--max-total-mib", type=int, default=DEFAULT_MAX_TOTAL // MIB,
-                    help="largest total decompressed size accepted (default %(default)s)")
+                    help="largest total size accepted, both of the decompressed data and of the "
+                    "files to write (default %(default)s)")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        # A name the terminal's encoding lacks must not stop the extraction.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     try:
         s = Setup(args.installer, force=args.force)
         s.parse()

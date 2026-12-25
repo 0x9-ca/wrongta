@@ -1,0 +1,23 @@
+# One pull request a month for the pinned actions and one for Cargo.lock, so
+# that neither goes stale unnoticed. CI tests them like any other change, but
+# the sign and release jobs run only for a tag: read the changes of the actions
+# used there, and try them with a pre-release tag such as v0.5.0-rc.1.
+# Not covered: RUST_TOOLCHAIN, CARGO_XWIN_VERSION and the cargo-audit version
+# in the workflows, which are changed by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    versioning-strategy: lockfile-only
+    groups:
+      crates:
+        patterns: ["*"]
