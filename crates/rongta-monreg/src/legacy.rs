@@ -90,12 +90,12 @@ impl fmt::Display for RemovalError {
     }
 }
 
-/// A registry name made safe for a log line: control characters escaped,
-/// at most 80 characters.
+/// A registry name made safe for a log line: characters that would change
+/// how the line is shown escaped, at most 80 characters.
 pub fn printable_name(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars().take(80) {
-        if c.is_control() {
+        if rongta_usb::identity::is_hidden_char(c) {
             out.push_str(&format!("\\u{{{:04x}}}", c as u32));
         } else {
             out.push(c);
@@ -368,6 +368,11 @@ mod tests {
     #[test]
     fn names_are_printable() {
         assert_eq!(printable_name("a\u{1b}[2Jb"), "a\\u{001b}[2Jb");
+        // Characters that reorder or split the line, or cannot be seen.
+        assert_eq!(
+            printable_name("a\u{202E}b\u{2028}c\u{200B}d\u{FEFF}"),
+            "a\\u{202e}b\\u{2028}c\\u{200b}d\\u{feff}"
+        );
         let long = "x".repeat(200);
         assert_eq!(printable_name(&long), format!("{}...", "x".repeat(80)));
     }
