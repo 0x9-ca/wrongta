@@ -254,6 +254,9 @@ pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
 pub struct Loaded {
     /// The values that could be used, defaults for the rest.
     pub settings: PrinterSettings,
+    /// The settings whose value comes from the file, in table order. An
+    /// import can leave the others as they are.
+    pub present: Vec<&'static str>,
     /// What is wrong with the file, in the order it was found. Saving the
     /// settings over the file would lose what these lines hold.
     pub problems: Vec<String>,
@@ -391,6 +394,11 @@ pub fn load(text: &str) -> Loaded {
     }
     Loaded {
         settings,
+        present: SETTING_DEFS
+            .iter()
+            .map(|def| def.id)
+            .filter(|id| set_on.contains_key(id))
+            .collect(),
         problems: problems.finish(),
         notes: notes.finish(),
     }
@@ -443,6 +451,16 @@ mod tests {
         assert!(text.contains("[base]"));
         assert!(text.contains("wifi_ssid=a b\\\\c"));
         assert_eq!(decode(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn names_the_settings_that_the_file_has() {
+        let loaded = load("[base]\ncode_page=16\ndensity=oops\npaper_width=58\n[paper]\n");
+        // Neither the queue's setting nor the value that cannot be used.
+        assert_eq!(loaded.present, ["paper_width"]);
+        assert!(load("").present.is_empty());
+        let all = load(&PrinterSettings::default().to_ini()).present;
+        assert_eq!(all.len(), SETTING_DEFS.iter().filter(|d| !d.in_queue()).count());
     }
 
     #[test]
