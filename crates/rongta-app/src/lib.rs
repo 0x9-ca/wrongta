@@ -8,11 +8,11 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rongta_escpos::{
-    is_status_byte, CutMode, ErrorStatus, EscPos, OfflineStatus, PaperStatus, PrinterStatus,
-    StatusReport,
+    is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
+    OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
 };
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
 use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
@@ -46,6 +46,11 @@ pub trait Connection {
     /// [`query`]: Connection::query
     fn drain_input(&mut self) -> Result<usize, String> {
         Ok(0)
+    }
+
+    /// Connections that wait for stale input must limit the drain to this timeout.
+    fn drain_input_with_timeout(&mut self, _timeout: Duration) -> Result<usize, String> {
+        self.drain_input()
     }
 }
 
@@ -97,6 +102,31 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
 /// bulk-IN packet never overflows the request.
 const ANSWER_BUFFER_LEN: usize = 64;
 
+const LOGO_STATUS_WAIT: Duration = Duration::from_secs(45);
+const LOGO_STATUS_PAUSE: Duration = Duration::from_millis(250);
+
+/// A failed logo operation records whether the printer may have received data.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredLogoError {
+    NotSent(String),
+    /// The write failed after the printer may have received part of the command.
+    MayHaveSent(String),
+    /// The write completed, but the printer did not confirm its status.
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for StoredLogoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(message) | Self::MayHaveSent(message) | Self::Unconfirmed(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoredLogoError {}
+
 struct UsbConnection {
     // Field order matters: the handle is closed before the lock is released.
     conn: rongta_usb::Connection,
@@ -133,9 +163,18 @@ impl Connection for UsbConnection {
     }
 
     fn drain_input(&mut self) -> Result<usize, String> {
+        self.drain_input_with_timeout(Duration::MAX)
+    }
+
+    fn drain_input_with_timeout(&mut self, timeout: Duration) -> Result<usize, String> {
         let mut buf = [0u8; ANSWER_BUFFER_LEN];
         let mut total = 0usize;
+        let start = Instant::now();
         for _ in 0..MAX_DRAIN_READS {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining < DRAIN_TIMEOUT {
+                return Err("The printer did not clear pending input in time.".into());
+            }
             match self.conn.read(&mut buf, DRAIN_TIMEOUT) {
                 Ok(0) => break,
                 Ok(n) => total = total.saturating_add(n),
@@ -633,6 +672,88 @@ impl App {
         Ok(())
     }
 
+    /// Replace all stored logos on the selected printer.
+    pub fn define_stored_logos(
+        &mut self,
+        backend: &mut dyn Backend,
+        logos: &[NvLogo],
+    ) -> Result<(), StoredLogoError> {
+        let command = nv_logo_define(logos).map_err(|e| StoredLogoError::NotSent(e.to_string()))?;
+        self.send_stored_logos(
+            backend,
+            &command,
+            logos.len(),
+            LOGO_STATUS_WAIT,
+            LOGO_STATUS_PAUSE,
+        )
+    }
+
+    /// Clear the stored logos by replacing them with one blank image.
+    pub fn clear_stored_logos(&mut self, backend: &mut dyn Backend) -> Result<(), StoredLogoError> {
+        self.send_stored_logos(
+            backend,
+            &nv_logo_clear(),
+            0,
+            LOGO_STATUS_WAIT,
+            LOGO_STATUS_PAUSE,
+        )
+    }
+
+    fn send_stored_logos(
+        &mut self,
+        backend: &mut dyn Backend,
+        command: &[u8],
+        count: usize,
+        wait: Duration,
+        pause: Duration,
+    ) -> Result<(), StoredLogoError> {
+        let printer = self.require_printer().map_err(StoredLogoError::NotSent)?;
+        let mut conn = backend
+            .open_with_timeout(printer, self.timeout)
+            .map_err(StoredLogoError::NotSent)?;
+        const NOT_READY: &str = "The printer is not ready, so nothing was sent.";
+        let status = logo_readiness(conn.as_mut(), self.timeout, pause)
+            .map_err(|cause| StoredLogoError::NotSent(format!("{NOT_READY} {cause}")))?;
+        if !PrinterStatus::from_byte(status).online {
+            return Err(StoredLogoError::NotSent(format!(
+                "{NOT_READY} The printer is offline."
+            )));
+        }
+
+        // Allow a longer write timeout because Rongta's RP80 command set says
+        // the printer stays busy while storing images and may restart afterward.
+        // The command set gives no duration, and none was measured on the RP332.
+        conn.set_timeout(self.timeout.max(Duration::from_secs(30)));
+        // ESC @ clears any buffered text so FS q starts at the beginning of a line.
+        let mut esc = EscPos::new();
+        esc.init().raw(command);
+        let bytes = esc.len();
+        let description = match count {
+            0 => format!("the clear command with 1 blank logo ({bytes} bytes)"),
+            1 => format!("the upload command for 1 logo ({bytes} bytes)"),
+            _ => format!("the upload command for {count} logos ({bytes} bytes)"),
+        };
+        // Pass the complete command in one request because Windows print jobs
+        // bypass the device lock and could supply image data between writes.
+        // rongta-usb issues another request only if Windows reports success
+        // for fewer bytes than requested. No such case is known.
+        if let Err(cause) = conn.write_all(esc.as_bytes()) {
+            self.log.push(LogEntry::error(format!(
+                "The write failed while sending {description}."
+            )));
+            let message = if count == 0 {
+                "The clear command was interrupted, so the stored logos may be incomplete and the printer may still be waiting for image data. Switch the printer off and on before anything is printed, then clear the logos again."
+            } else {
+                "The upload was interrupted, so the stored logos may be incomplete and the printer may still be waiting for image data. Switch the printer off and on before anything is printed, then upload the logos again."
+            };
+            return Err(StoredLogoError::MayHaveSent(format!("{message} {cause}")));
+        }
+        let result = wait_for_logo_status(backend, printer, conn, wait, pause);
+        self.log
+            .push(LogEntry::sent(format!("Sent {description}.")));
+        result.map_err(StoredLogoError::Unconfirmed)
+    }
+
     pub fn send_hex(&mut self, backend: &mut dyn Backend, hex: &str) -> Result<(), String> {
         let data = parse_hex(hex)?;
         self.write(backend, &data)
@@ -826,6 +947,102 @@ pub fn format_hex(data: &[u8]) -> String {
 /// How often one status register is requested before giving up on an
 /// invalid answer.
 const STATUS_ATTEMPTS: usize = 2;
+
+fn logo_readiness(
+    conn: &mut dyn Connection,
+    timeout: Duration,
+    pause: Duration,
+) -> Result<u8, String> {
+    // An RP332 once missed the first request and answered the next.
+    // Repeating DLE EOT 1 is safe because it reads status without changing the printer.
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+        let start = Instant::now();
+        let result = conn.drain_input_with_timeout(timeout).and_then(|_| {
+            // Reserve half the remaining time for the read. Short writes can
+            // require a separate write timeout for each of the three bytes.
+            let read_timeout = timeout.saturating_sub(start.elapsed()) / 2;
+            let write_timeout = read_timeout / 3;
+            if write_timeout < Duration::from_millis(1) {
+                return Err("The status request timed out.".into());
+            }
+            conn.set_timeout(write_timeout);
+            conn.query(&[0x10, 0x04, 1], read_timeout)
+        });
+        match result.and_then(|answer| validate_status_answer(&answer)) {
+            Ok(status) => return Ok(status),
+            Err(cause) => last = cause,
+        }
+    }
+    Err(last)
+}
+
+fn wait_for_logo_status(
+    backend: &mut dyn Backend,
+    printer: &UsbPrinter,
+    connection: Box<dyn Connection>,
+    wait: Duration,
+    pause: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let remaining = || wait.saturating_sub(start.elapsed());
+    let mut connection = Some(connection);
+    let mut last_cause = None;
+    while !remaining().is_zero() {
+        // A restart can invalidate the handle. Release it before taking the
+        // lock again and verify the original identity even if the port is reused.
+        if connection.is_none() {
+            let identity = backend
+                .printers()
+                .and_then(|current| check_identity(printer, &current));
+            match identity {
+                Err(cause) => last_cause = Some(cause),
+                Ok(()) if remaining().is_zero() => break,
+                Ok(()) => match backend
+                    .open_with_timeout(printer, remaining().min(Duration::from_secs(1)))
+                {
+                    Ok(conn) => connection = Some(conn),
+                    Err(cause) => last_cause = Some(cause),
+                },
+            }
+        }
+        if remaining() < Duration::from_millis(2) {
+            break;
+        }
+        if let Some(conn) = connection.as_mut() {
+            let answer = conn.drain_input().and_then(|_| {
+                // The query uses separate timeouts for its write and read.
+                let timeout = (remaining() / 2).min(Duration::from_secs(1));
+                if timeout < Duration::from_millis(1) {
+                    return Ok(None);
+                }
+                conn.set_timeout(timeout);
+                conn.query(&[0x10, 0x04, 1], timeout).map(Some)
+            });
+            match answer {
+                Ok(None) => break,
+                Ok(Some(bytes)) => match validate_status_answer(&bytes) {
+                    Ok(_) if remaining().is_zero() => break,
+                    Ok(_) => return Ok(()),
+                    Err(cause) => last_cause = Some(cause),
+                },
+                Err(cause) => {
+                    last_cause = Some(cause);
+                    connection = None;
+                }
+            }
+        }
+        std::thread::sleep(pause.min(remaining()));
+    }
+    let message = "The command was sent and the printer has not answered since. Check its power, then print a logo.";
+    Err(match last_cause {
+        Some(cause) => format!("{message} {cause}"),
+        None => message.into(),
+    })
+}
 
 /// Send `DLE EOT request` and return the validated answer byte.
 fn query_status_register(
@@ -1242,9 +1459,14 @@ pub fn default_settings_dir() -> PathBuf {
 #[cfg(test)]
 #[derive(Default)]
 struct MockDevice {
+    writes: usize,
+    fail_write: bool,
+    disconnect_after_write: bool,
+    busy: bool,
+    busy_after_write: bool,
     written: Vec<u8>,
     /// Answers returned by successive queries.
-    answers: std::collections::VecDeque<Vec<u8>>,
+    answers: std::collections::VecDeque<Option<Vec<u8>>>,
     /// Stale input returned by the next drain.
     pending: usize,
     drains: usize,
@@ -1270,7 +1492,10 @@ impl MockBackend {
     }
 
     fn answer(&self, bytes: &[u8]) {
-        self.device.borrow_mut().answers.push_back(bytes.to_vec());
+        self.device
+            .borrow_mut()
+            .answers
+            .push_back(Some(bytes.to_vec()));
     }
 
     fn written(&self) -> Vec<u8> {
@@ -1286,15 +1511,27 @@ struct MockConnection {
 #[cfg(test)]
 impl Connection for MockConnection {
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        self.device.borrow_mut().written.extend_from_slice(data);
+        let mut dev = self.device.borrow_mut();
+        dev.writes += 1;
+        if dev.busy_after_write {
+            dev.busy = true;
+        }
+        if dev.fail_write {
+            return Err("The device disconnected.".into());
+        }
+        dev.written.extend_from_slice(data);
         Ok(())
     }
     fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
         let mut dev = self.device.borrow_mut();
         dev.written.extend_from_slice(data);
         dev.timeouts.push(timeout);
+        if dev.writes > 0 && std::mem::take(&mut dev.disconnect_after_write) {
+            return Err("The device disconnected.".into());
+        }
         dev.answers
             .pop_front()
+            .flatten()
             .ok_or_else(|| "timed out reading from printer".to_string())
     }
     fn device_path(&self) -> &str {
@@ -1317,6 +1554,9 @@ impl Backend for MockBackend {
     }
     fn open(&mut self, _printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
         self.opened += 1;
+        if self.device.borrow().busy {
+            return Err("The print queue is busy.".into());
+        }
         Ok(Box::new(MockConnection {
             device: self.device.clone(),
         }))
@@ -1449,6 +1689,270 @@ mod tests {
         let mut backend = MockBackend::new(vec![printer("A1")]);
         app.refresh(&mut backend).unwrap();
         (app, backend)
+    }
+
+    #[test]
+    fn stored_logos_use_one_write_and_poll_status() {
+        let (mut app, mut backend) = app_with_one("logos");
+        backend.answer(&[HEALTHY]);
+        backend.answer(&[HEALTHY]);
+        let logo = NvLogo::from_raster(1, &[0x80]).unwrap();
+        let logos = [logo];
+        app.define_stored_logos(&mut backend, &logos).unwrap();
+        assert_eq!(&backend.written()[5..20], nv_logo_define(&logos).unwrap());
+        assert_eq!(
+            backend.written(),
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
+        );
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert!(backend.device.borrow().timeouts[3] >= Duration::from_secs(30));
+        assert_eq!(
+            app.log.last().unwrap().message,
+            "Sent the upload command for 1 logo (17 bytes)."
+        );
+    }
+
+    #[test]
+    fn clear_stored_logos_sends_one_blank_image() {
+        let (mut app, mut backend) = app_with_one("clear");
+        backend.answer(&[HEALTHY]);
+        backend.answer(&[HEALTHY]);
+        app.clear_stored_logos(&mut backend).unwrap();
+        assert_eq!(&backend.written()[5..20], nv_logo_clear());
+        assert_eq!(
+            backend.written(),
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
+        );
+        assert_eq!(backend.opened, 1);
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert!(app.log.last().unwrap().message.contains("clear"));
+    }
+
+    fn clear_without_pauses(
+        app: &mut App,
+        backend: &mut MockBackend,
+    ) -> Result<(), StoredLogoError> {
+        app.send_stored_logos(
+            backend,
+            &nv_logo_clear(),
+            0,
+            LOGO_STATUS_WAIT,
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn stored_logos_retry_missing_and_invalid_answers() {
+        for first in [None, Some(vec![]), Some(vec![0xff])] {
+            let (mut app, mut backend) = app_with_one("retry");
+            backend.device.borrow_mut().answers.push_back(first);
+            backend.answer(&[HEALTHY]);
+            backend.answer(&[HEALTHY]);
+            clear_without_pauses(&mut app, &mut backend).unwrap();
+            assert_eq!(
+                backend.written(),
+                [
+                    0x10, 4, 1, 0x10, 4, 1,
+                    0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x10, 4, 1
+                ]
+            );
+            assert_eq!(backend.device.borrow().drains, 3);
+            assert_eq!(backend.device.borrow().writes, 1);
+        }
+    }
+
+    #[test]
+    fn stored_logos_stop_at_the_first_offline_answer() {
+        let (mut app, mut backend) = app_with_one("offline");
+        backend.answer(&[0x1a]);
+        backend.answer(&[HEALTHY]);
+        let initial_log = app.log.clone();
+        assert_eq!(
+            clear_without_pauses(&mut app, &mut backend).unwrap_err(),
+            StoredLogoError::NotSent(
+                "The printer is not ready, so nothing was sent. The printer is offline.".into()
+            )
+        );
+        assert_eq!(backend.written(), [0x10, 4, 1]);
+        assert_eq!(backend.device.borrow().drains, 1);
+        assert_eq!(backend.device.borrow().writes, 0);
+        assert_eq!(app.log, initial_log);
+    }
+
+    #[test]
+    fn stored_logos_report_the_last_of_three_failures() {
+        for (answer, cause) in [
+            (Some(vec![0xff]), "invalid status answer FF"),
+            (
+                Some(vec![HEALTHY, HEALTHY]),
+                "invalid status answer: 2 bytes (12 12)",
+            ),
+            (Some(vec![]), "no answer"),
+            (None, "timed out reading from printer"),
+        ] {
+            let (mut app, mut backend) = app_with_one("readiness");
+            backend.answer(&[0xfe]);
+            backend.answer(&[]);
+            if let Some(bytes) = answer {
+                backend.answer(&bytes);
+            }
+            let initial_log = app.log.clone();
+            assert_eq!(
+                clear_without_pauses(&mut app, &mut backend).unwrap_err(),
+                StoredLogoError::NotSent(format!(
+                    "The printer is not ready, so nothing was sent. {cause}"
+                ))
+            );
+            assert_eq!(backend.written(), [0x10, 4, 1, 0x10, 4, 1, 0x10, 4, 1]);
+            assert_eq!(backend.device.borrow().drains, 3);
+            assert_eq!(backend.device.borrow().writes, 0);
+            assert_eq!(app.log, initial_log);
+        }
+    }
+
+    #[test]
+    fn stored_logo_errors_before_writing_leave_the_log_unchanged() {
+        let mut app = App::new(temp_dir("missing-printer"));
+        let mut backend = MockBackend::new(vec![]);
+        let initial_log = app.log.clone();
+        assert_eq!(
+            app.clear_stored_logos(&mut backend).unwrap_err(),
+            StoredLogoError::NotSent("no printer connected".into())
+        );
+        assert_eq!(app.log, initial_log);
+
+        let (mut app, mut backend) = app_with_one("busy");
+        let initial_log = app.log.clone();
+        assert!(matches!(
+            app.define_stored_logos(&mut backend, &[]),
+            Err(StoredLogoError::NotSent(_))
+        ));
+        assert_eq!(backend.opened, 0);
+        backend.device.borrow_mut().busy = true;
+        assert_eq!(
+            app.clear_stored_logos(&mut backend).unwrap_err(),
+            StoredLogoError::NotSent("The print queue is busy.".into())
+        );
+        assert_eq!(backend.device.borrow().writes, 0);
+        assert!(backend.written().is_empty());
+        assert_eq!(app.log, initial_log);
+    }
+
+    #[test]
+    fn stored_logo_clear_reports_and_logs_a_failed_write() {
+        let (mut app, mut backend) = app_with_one("failed-clear");
+        let start = app.log.len();
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().fail_write = true;
+        assert_eq!(
+            app.clear_stored_logos(&mut backend).unwrap_err(),
+            StoredLogoError::MayHaveSent("The clear command was interrupted, so the stored logos may be incomplete and the printer may still be waiting for image data. Switch the printer off and on before anything is printed, then clear the logos again. The device disconnected.".into())
+        );
+        assert_eq!(
+            &app.log[start..],
+            &[LogEntry::error(
+                "The write failed while sending the clear command with 1 blank logo (17 bytes)."
+            )]
+        );
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert_eq!(backend.written(), [0x10, 4, 1]);
+    }
+
+    #[test]
+    fn stored_logo_upload_reports_and_logs_a_failed_write() {
+        let (mut app, mut backend) = app_with_one("failed-upload");
+        let start = app.log.len();
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().fail_write = true;
+        let logos = [
+            NvLogo::from_raster(1, &[0x80]).unwrap(),
+            NvLogo::from_raster(1, &[0x40]).unwrap(),
+        ];
+        assert_eq!(
+            app.define_stored_logos(&mut backend, &logos).unwrap_err(),
+            StoredLogoError::MayHaveSent("The upload was interrupted, so the stored logos may be incomplete and the printer may still be waiting for image data. Switch the printer off and on before anything is printed, then upload the logos again. The device disconnected.".into())
+        );
+        assert_eq!(
+            &app.log[start..],
+            &[LogEntry::error(
+                "The write failed while sending the upload command for 2 logos (29 bytes)."
+            )]
+        );
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert_eq!(backend.written(), [0x10, 4, 1]);
+    }
+
+    #[test]
+    fn stored_logo_timeout_reports_completed_write() {
+        let (mut app, mut backend) = app_with_one("silent");
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().busy_after_write = true;
+        let err = app
+            .send_stored_logos(
+                &mut backend,
+                &nv_logo_clear(),
+                0,
+                Duration::from_millis(10),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert_eq!(err, StoredLogoError::Unconfirmed("The command was sent and the printer has not answered since. Check its power, then print a logo. The print queue is busy.".into()));
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert_eq!(
+            backend.written(),
+            [
+                0x10, 4, 1, 0x1b, 0x40, 0x1c, 0x71, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x10, 4, 1
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_logo_restart_retries_only_status() {
+        let (mut app, mut backend) = app_with_one("restart");
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().disconnect_after_write = true;
+        backend.answer(&[0xff]);
+        backend.answer(&[HEALTHY]);
+        app.send_stored_logos(
+            &mut backend,
+            &nv_logo_clear(),
+            0,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(backend.opened, 2);
+        assert_eq!(backend.device.borrow().writes, 1);
+        assert_eq!(backend.device.borrow().drains, 4);
+    }
+
+    #[test]
+    fn stored_logo_restart_rejects_replacement_at_same_port() {
+        let (mut app, mut backend) = app_with_one("replacement");
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().disconnect_after_write = true;
+        backend.printers = vec![printer_at(Some("B2"), "A1")];
+        backend.answer(&[HEALTHY]);
+        assert!(app
+            .send_stored_logos(
+                &mut backend,
+                &nv_logo_clear(),
+                0,
+                Duration::from_millis(10),
+                Duration::ZERO
+            )
+            .is_err());
+        assert_eq!(backend.opened, 1);
+        assert_eq!(backend.device.borrow().drains, 2);
+        assert_eq!(backend.device.borrow().answers.len(), 1);
     }
 
     #[test]

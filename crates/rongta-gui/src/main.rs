@@ -17,6 +17,7 @@
 mod console;
 mod gui;
 mod logo;
+mod stored_logos;
 
 use std::process::ExitCode;
 
