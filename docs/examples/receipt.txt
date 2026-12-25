@@ -1,0 +1,30 @@
+@# A receipt with a list of items. Try it without a printer:
+@#
+@#   wrongta-tool print receipt.txt --data receipt.json --preview receipt.png
+@#
+@# {name} stands for a value from the file. Lines between @each and @end
+@# print once for every entry of the list.
+@#
+@# With a line @drawer the receipt also opens the cash drawer. The program
+@# then asks before it prints, or needs --allow-drawer.
+@center @bold @size 2x2 {shop.name}
+@center {shop.address}
+@rule
+@row Receipt {number} | {date}
+@rule
+@each items
+@row {count} x {name} | {price}
+@end
+@rule
+@bold @size 1x2 @row Total | {total}
+@row Paid with {payment} | {paid}
+@row Change | {change}
+
+@# @if leaves its lines out when the value is empty.
+@if note
+{note}
+
+@end
+@center @qr {link}
+@center Thank you!
+@cut

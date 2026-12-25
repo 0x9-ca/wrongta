@@ -450,6 +450,16 @@ mod tests {
     }
 
     #[test]
+    fn names_the_settings_that_the_file_has() {
+        let loaded = load("[base]\ncode_page=16\ndensity=oops\npaper_width=58\n[paper]\n");
+        // Neither the queue's setting nor the value that cannot be used.
+        assert_eq!(loaded.present, ["paper_width"]);
+        assert!(load("").present.is_empty());
+        let all = load(&PrinterSettings::default().to_ini()).present;
+        assert_eq!(all.len(), SETTING_DEFS.iter().filter(|d| !d.in_queue()).count());
+    }
+
+    #[test]
     fn rejects_unknown_keys_and_wrong_sections() {
         assert!(decode("[base]\nnot_a_setting=1\n").is_err());
         assert!(decode("[paper]\ndensity=1\n").is_err());
