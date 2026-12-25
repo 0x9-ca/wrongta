@@ -9,7 +9,7 @@
 //! the same behaviour as every other write to the store. The readers ignore
 //! the list when the key's owner or DACL is anything else.
 
-use rongta_usb::usb_ids::{check_opt_in, format_usb_id, OptInError, OPT_IN_KEY, OPT_IN_VALUE};
+use rongta_usb::usb_ids::{check_opt_in, format_usb_id, OPT_IN_KEY, OPT_IN_VALUE};
 
 /// Read the allowed USB IDs using the same checks as the tools. Empty as
 /// well when the stored list is not used, see [`ignored_list_warning`].
@@ -37,11 +37,8 @@ pub fn set_opted_in_ids(ids: &[(u16, u16)]) -> Result<(), String> {
     for &id in ids {
         check_opt_in(id)?;
     }
-    match rongta_usb::read_opted_in_usb_ids() {
-        // The write below refuses an untrusted key and says how to repair it.
-        Ok(_) | Err(OptInError::Untrusted) => {}
-        Err(error) => return Err(format!("Nothing was changed. {error}. {}", error.advice())),
-    }
+    rongta_usb::read_opted_in_usb_ids()
+        .map_err(|e| format!("Nothing was changed. {e}. {}", e.advice()))?;
     rongta_monreg::registry::save_opt_in_ids(ids)
         .map_err(|e| format!(r"cannot write HKLM\{OPT_IN_KEY}\{OPT_IN_VALUE}: {e}"))?;
     let mut stored = opted_in_ids();
