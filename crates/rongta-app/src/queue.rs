@@ -16,6 +16,10 @@
 //! properties outside the print ticket, so `printer_props` handles reads
 //! and writes for both settings.
 
+#[cfg(any(windows, test))]
+use std::io;
+use std::rc::Rc;
+
 use rongta_settings::{queue_defs, QueueStore, SettingDef};
 
 /// Print Schema framework namespace.
@@ -29,6 +33,11 @@ pub const PSK: &str = "http://schemas.microsoft.com/windows/2003/08/printing/pri
 pub const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_ELEMENTS: usize = 200_000;
+/// Attributes of one element, and namespace declarations in scope. Both are
+/// searched one by one, and the documents of a queue have a handful.
+const MAX_ATTRIBUTES: usize = 256;
+const MAX_NAMESPACE_LEN: usize = 1024;
+const MAX_OPTIONS: usize = 1024;
 const MAX_NAME_LEN: usize = 128;
 const MAX_LABEL_CHARS: usize = 256;
 
@@ -39,17 +48,18 @@ const MAX_LABEL_CHARS: usize = 256;
 /// One element, with namespaces resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Element {
-    ns: String,
+    ns: Rc<str>,
     local: String,
-    /// The `name` attribute, resolved as a QName (namespace, local part).
-    name: Option<(String, String)>,
+    /// The `name` attribute of a Print Schema framework element, resolved
+    /// as a QName (namespace, local part). Elsewhere it can be any text.
+    name: Option<(Rc<str>, String)>,
     children: Vec<Element>,
     text: String,
 }
 
 impl Element {
     fn is(&self, ns: &str, local: &str) -> bool {
-        self.ns == ns && self.local == local
+        &*self.ns == ns && self.local == local
     }
 
     fn children_named<'a>(&'a self, ns: &'a str, local: &'a str) -> impl Iterator<Item = &'a Element> {
@@ -60,7 +70,7 @@ impl Element {
 struct Parser<'a> {
     s: &'a str,
     pos: usize,
-    scopes: Vec<Vec<(String, String)>>,
+    scopes: Vec<Vec<(String, Rc<str>)>>,
     elements: usize,
 }
 
@@ -99,7 +109,7 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    fn resolve(&self, prefix: &str) -> Result<String, String> {
+    fn resolve(&self, prefix: &str) -> Result<Rc<str>, String> {
         if prefix == "xml" {
             return Ok("http://www.w3.org/XML/1998/namespace".into());
         }
@@ -109,13 +119,13 @@ impl<'a> Parser<'a> {
             }
         }
         if prefix.is_empty() {
-            Ok(String::new())
+            Ok("".into())
         } else {
             Err(err(format!("undeclared prefix {prefix}")))
         }
     }
 
-    fn qname(&self, raw: &str) -> Result<(String, String), String> {
+    fn qname(&self, raw: &str) -> Result<(Rc<str>, String), String> {
         let (prefix, local) = raw.split_once(':').unwrap_or(("", raw));
         if local.is_empty() || local.contains(':') {
             return Err(err(format!("bad QName {raw}")));
@@ -168,6 +178,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 break false;
             }
+            if attrs.len() >= MAX_ATTRIBUTES {
+                return Err(err("too many attributes"));
+            }
             let attr = self.read_name()?;
             self.skip_ws();
             if !self.rest().starts_with('=') {
@@ -190,16 +203,26 @@ impl<'a> Parser<'a> {
             attrs.push((attr, unescape(value)?));
         };
         // Namespace declarations of this element.
-        let mut decls = Vec::new();
+        let mut decls: Vec<(String, Rc<str>)> = Vec::new();
         for (attr, value) in &attrs {
-            if *attr == "xmlns" {
-                decls.push((String::new(), value.clone()));
+            let prefix = if *attr == "xmlns" {
+                ""
             } else if let Some(prefix) = attr.strip_prefix("xmlns:") {
                 if prefix.is_empty() || value.is_empty() {
                     return Err(err("bad namespace declaration"));
                 }
-                decls.push((prefix.to_string(), value.clone()));
+                prefix
+            } else {
+                continue;
+            };
+            if value.len() > MAX_NAMESPACE_LEN {
+                return Err(err("namespace name too long"));
             }
+            decls.push((prefix.to_string(), value.as_str().into()));
+        }
+        let in_scope: usize = self.scopes.iter().map(Vec::len).sum();
+        if in_scope + decls.len() > MAX_ATTRIBUTES {
+            return Err(err("too many namespace declarations"));
         }
         self.scopes.push(decls);
         let result = self.element_body(raw_name, &attrs, empty, depth);
@@ -216,8 +239,8 @@ impl<'a> Parser<'a> {
     ) -> Result<Element, String> {
         let (ns, local) = self.qname(raw_name)?;
         let name = match attrs.iter().find(|(a, _)| *a == "name") {
-            Some((_, value)) => Some(self.qname(value.trim())?),
-            None => None,
+            Some((_, value)) if &*ns == PSF => Some(self.qname(value.trim())?),
+            _ => None,
         };
         let mut element = Element {
             ns,
@@ -264,6 +287,9 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Longest reference between `&` and `;`. Leading zeros are allowed.
+const MAX_REFERENCE_LEN: usize = 32;
+
 /// Replace the five predefined entities and character references.
 fn unescape(text: &str) -> Result<String, String> {
     if !text.contains('&') {
@@ -276,7 +302,7 @@ fn unescape(text: &str) -> Result<String, String> {
         let after = &rest[at + 1..];
         let semi = after
             .find(';')
-            .filter(|&n| n <= 10)
+            .filter(|&n| n <= MAX_REFERENCE_LEN)
             .ok_or_else(|| err("bad entity"))?;
         let entity = &after[..semi];
         let c = match entity {
@@ -286,13 +312,16 @@ fn unescape(text: &str) -> Result<String, String> {
             "quot" => '"',
             "apos" => '\'',
             _ => {
-                let code = if let Some(hex) = entity.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
-                } else if let Some(dec) = entity.strip_prefix('#') {
-                    dec.parse().ok()
-                } else {
-                    None
+                let (digits, radix) = match entity.strip_prefix("#x") {
+                    Some(hex) => (hex, 16),
+                    None => (entity.strip_prefix('#').unwrap_or_default(), 10),
                 };
+                // from_str_radix also takes a sign.
+                let code = digits
+                    .bytes()
+                    .all(|b| char::from(b).is_digit(radix))
+                    .then(|| u32::from_str_radix(digits, radix).ok())
+                    .flatten();
                 code.filter(|&c| c != 0)
                     .and_then(char::from_u32)
                     .ok_or_else(|| err(format!("unknown entity &{entity};")))?
@@ -365,7 +394,7 @@ fn clean_label(text: &str) -> String {
 fn display_name(element: &Element) -> Option<String> {
     element
         .children_named(PSF, "Property")
-        .find(|p| p.name.as_ref().is_some_and(|(ns, l)| ns == PSK && l == "DisplayName"))
+        .find(|p| p.name.as_ref().is_some_and(|(ns, l)| &**ns == PSK && l == "DisplayName"))
         .and_then(|p| p.children_named(PSF, "Value").next())
         .map(|v| clean_label(&v.text))
         .filter(|l| !l.is_empty())
@@ -444,11 +473,14 @@ pub fn parse_capabilities(xml: &str) -> Result<Vec<QueueFeature>, String> {
             if !is_safe_name(oname) {
                 return Err(err(format!("unsafe option name {oname} in {id}")));
             }
-            if options.iter().any(|o: &QueueOption| o.name == *oname && o.ns == *ons) {
+            if options.iter().any(|o: &QueueOption| o.name == *oname && *o.ns == **ons) {
                 return Err(err(format!("option {oname} of {id} appears twice")));
             }
+            if options.len() >= MAX_OPTIONS {
+                return Err(err(format!("too many options in {id}")));
+            }
             options.push(QueueOption {
-                ns: ons.clone(),
+                ns: ons.to_string(),
                 name: oname.clone(),
                 label: display_name(option).unwrap_or_else(|| oname.clone()),
             });
@@ -459,7 +491,7 @@ pub fn parse_capabilities(xml: &str) -> Result<Vec<QueueFeature>, String> {
         out.push(QueueFeature {
             id,
             label: display_name(feature).unwrap_or_else(|| name.clone()),
-            ns,
+            ns: ns.to_string(),
             name,
             options,
         });
@@ -628,6 +660,80 @@ pub struct WriteReport {
 #[cfg(windows)]
 pub use win::{read, read_scope, write};
 
+/// Error text for a failed spooler call. `every_user` says that the call
+/// asked for the right to change the queue itself.
+#[cfg(any(windows, test))]
+fn call_error(what: &str, code: u32, every_user: bool) -> String {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    let error = io::Error::from_raw_os_error(code as i32);
+    let hint = if every_user && code == ERROR_ACCESS_DENIED {
+        ". Changing the settings for every user needs the Manage Printers right: run this as \
+         administrator"
+    } else {
+        ""
+    };
+    format!("{what}: {error}{hint}")
+}
+
+/// The change was made, but whether it is in effect is not known.
+#[cfg(any(windows, test))]
+pub(crate) fn read_back_error(done: &str, cause: &str) -> String {
+    format!(
+        "{done}, but reading the settings back to check them failed: {cause}. The queue may \
+         already have the new settings, so read them again before you repeat the change \
+         (`wrongta-tool queue-settings`)."
+    )
+}
+
+/// Why a queue has no usable devmode at one level.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LevelError {
+    /// This user cannot read the level, or it holds no valid devmode.
+    Unusable(String),
+    /// Windows has data at this level, but reading it failed.
+    NotRead(String),
+}
+
+/// The devmode that applies for `scope`: level 9 then 8 then 2 for the
+/// current user, 8 then 2 for every user. For every user a failed level 8
+/// read is an error: level 2 is only used when the queue has no level 8
+/// devmode, so another scope's devmode is never shown as the default for
+/// every user.
+///
+/// For the current user a level that cannot be used is skipped, so that
+/// somebody with a damaged devmode can still save. With `to_write` the
+/// exception is a level 9 devmode that exists and could not be read: the
+/// change would then start from the queue's default, and saving it would
+/// reset every other choice of this user.
+#[cfg(any(windows, test))]
+fn effective_devmode(
+    scope: Scope,
+    to_write: bool,
+    mut read: impl FnMut(u32) -> Result<Option<Vec<u8>>, LevelError>,
+) -> Result<(u32, Vec<u8>), String> {
+    let levels: &[u32] = match scope {
+        Scope::CurrentUser => &[9, 8, 2],
+        Scope::AllUsers => &[8, 2],
+    };
+    let mut last_error = None;
+    for &level in levels {
+        match read(level) {
+            Ok(Some(devmode)) => return Ok((level, devmode)),
+            Ok(None) => {}
+            Err(LevelError::Unusable(e) | LevelError::NotRead(e)) if scope == Scope::AllUsers => {
+                return Err(e)
+            }
+            Err(LevelError::NotRead(e)) if to_write && level == 9 => {
+                return Err(format!("your own settings of this queue could not be read: {e}"))
+            }
+            // A level this user may not read: try the next one.
+            Err(LevelError::Unusable(e) | LevelError::NotRead(e)) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "the queue has no devmode".into()))
+}
+
 /// Queue settings need Windows.
 #[cfg(not(windows))]
 pub fn read(_queue: &str) -> Result<QueueSettings, String> {
@@ -671,7 +777,7 @@ mod win {
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Graphics::Printing::{
         ClosePrinter, GetPrinterW, OpenPrinterW, SetPrinterW, PRINTER_ACCESS_ADMINISTER,
         PRINTER_ACCESS_USE, PRINTER_DEFAULTSW, PRINTER_HANDLE, PRINTER_INFO_2W, PRINTER_INFO_8W,
@@ -682,9 +788,10 @@ mod win {
     };
 
     use super::{
-        changed_besides, delta_ticket, not_taken, parse_capabilities, parse_ticket, plan_changes,
-        QueueSettings, Scope, WriteReport, MAX_XML_BYTES,
+        call_error, changed_besides, delta_ticket, not_taken, parse_capabilities, parse_ticket,
+        plan_changes, read_back_error, LevelError, QueueSettings, Scope, WriteReport, MAX_XML_BYTES,
     };
+    use crate::spooler::{read_sized, SizedError, SizedRead};
 
     type Hresult = i32;
     type Bstr = *mut u16;
@@ -1080,33 +1187,46 @@ mod win {
             if unsafe { OpenPrinterW(name_w.as_ptr(), &mut handle, &defaults) } == 0 {
                 // SAFETY: no preconditions.
                 let code = unsafe { GetLastError() };
-                return Err(format!("cannot open queue {name} (error {code})"));
+                return Err(call_error(
+                    &format!("cannot open queue {name}"),
+                    code,
+                    access & PRINTER_ACCESS_ADMINISTER != 0,
+                ));
             }
             Ok(Queue(handle))
         }
 
         /// The devmode of `level` (2, 8 or 9) as owned bytes, `None` when
         /// that level has none.
-        fn devmode(&self, level: u32) -> Result<Option<Vec<u8>>, String> {
-            let mut needed = 0u32;
-            // SAFETY: size query with a null buffer.
-            let ok = unsafe { GetPrinterW(self.0, level, null_mut(), 0, &mut needed) };
-            if ok == 0 {
-                // SAFETY: no preconditions.
-                let code = unsafe { GetLastError() };
-                if code != ERROR_INSUFFICIENT_BUFFER {
-                    return Err(format!("GetPrinter level {level} failed (error {code})"));
+        fn devmode(&self, level: u32) -> Result<Option<Vec<u8>>, LevelError> {
+            const MAX_BYTES: u32 = 4 * MAX_DEVMODE as u32 + 64 * 1024;
+            let failed = |code| call_error(&format!("GetPrinter level {level} failed"), code, false);
+            let read = read_sized(MAX_BYTES, |data, size, needed| {
+                // SAFETY: `data` is writable for `size` bytes and 8-byte
+                // aligned, or null with size 0 for the size query.
+                if unsafe { GetPrinterW(self.0, level, data, size, needed) } == 0 {
+                    // SAFETY: no preconditions.
+                    Err(unsafe { GetLastError() })
+                } else {
+                    Ok(())
                 }
+            });
+            let unusable_size = || {
+                LevelError::Unusable(format!("GetPrinter level {level} returned an unusable size"))
+            };
+            match read {
+                Ok(SizedRead { size: 0, .. }) | Err(SizedError::TooLarge) => Err(unusable_size()),
+                Ok(SizedRead { buf, size, .. }) => {
+                    Self::devmode_in(level, &buf, size).map_err(LevelError::Unusable)
+                }
+                Err(SizedError::Query(code)) => Err(LevelError::Unusable(failed(code))),
+                Err(SizedError::Read(code)) => Err(LevelError::NotRead(failed(code))),
             }
-            if needed == 0 || needed as usize > 4 * MAX_DEVMODE + 64 * 1024 {
-                return Err(format!("GetPrinter level {level} returned an unusable size"));
-            }
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-            let size = needed;
-            // SAFETY: `buf` writable for `size` bytes, 8-byte aligned.
-            if unsafe { GetPrinterW(self.0, level, buf.as_mut_ptr().cast(), size, &mut needed) } == 0 {
-                return Err(format!("GetPrinter level {level} failed"));
-            }
+        }
+
+        /// The devmode in the first `size` bytes of `buf`, which GetPrinter
+        /// filled for `level`.
+        fn devmode_in(level: u32, buf: &[u64], size: u32) -> Result<Option<Vec<u8>>, String> {
             let bytes = size as usize;
             // SAFETY: the buffer starts with the level's structure, which
             // fits (checked against its size).
@@ -1139,27 +1259,9 @@ mod win {
             Ok(Some(all[at..at + total].to_vec()))
         }
 
-        /// The devmode that applies for `scope`: level 9 then 8 then 2 for
-        /// the current user, 8 then 2 for every user. For every user a
-        /// failed level 8 read is an error: level 2 is only used when the
-        /// queue has no level 8 devmode, so another scope's devmode is never
-        /// shown as the default for every user.
-        fn effective_devmode(&self, scope: Scope) -> Result<(u32, Vec<u8>), String> {
-            let levels: &[u32] = match scope {
-                Scope::CurrentUser => &[9, 8, 2],
-                Scope::AllUsers => &[8, 2],
-            };
-            let mut last_error = None;
-            for &level in levels {
-                match self.devmode(level) {
-                    Ok(Some(devmode)) => return Ok((level, devmode)),
-                    Ok(None) => {}
-                    Err(e) if scope == Scope::AllUsers => return Err(e),
-                    // A level this user may not read: try the next one.
-                    Err(e) => last_error = Some(e),
-                }
-            }
-            Err(last_error.unwrap_or_else(|| "the queue has no devmode".into()))
+        /// See [`super::effective_devmode`].
+        fn effective_devmode(&self, scope: Scope, to_write: bool) -> Result<(u32, Vec<u8>), String> {
+            super::effective_devmode(scope, to_write, |level| self.devmode(level))
         }
     }
 
@@ -1174,9 +1276,10 @@ mod win {
         provider: &ProviderHandle<'_>,
         queue: &Queue,
         scope: Scope,
+        to_write: bool,
     ) -> Result<QueueSettings, String> {
         let features = parse_capabilities(&provider.capabilities()?)?;
-        let (level, devmode) = queue.effective_devmode(scope)?;
+        let (level, devmode) = queue.effective_devmode(scope, to_write)?;
         let selected = parse_ticket(&provider.ticket_of(&devmode)?)?;
         Ok(QueueSettings {
             features,
@@ -1199,7 +1302,7 @@ mod win {
         let _com = Com::init(api)?;
         let provider = ProviderHandle::open(api, queue)?;
         let handle = Queue::open(queue, PRINTER_ACCESS_USE)?;
-        read_with(&provider, &handle, scope)
+        read_with(&provider, &handle, scope, false)
     }
 
     /// Select `wanted` (setting id, option name) in the queue's settings
@@ -1220,10 +1323,10 @@ mod win {
             ),
         };
         let handle = Queue::open(queue, access)?;
-        let before = read_with(&provider, &handle, scope)?;
+        let before = read_with(&provider, &handle, scope, true)?;
         let changes = plan_changes(&before.features, wanted)?;
         let delta = delta_ticket(&changes)?;
-        let (_, devmode) = handle.effective_devmode(scope)?;
+        let (_, devmode) = handle.effective_devmode(scope, true)?;
         let base = provider.ticket_of(&devmode)?;
         let merged = provider.merge(&base, &delta)?;
         let new_devmode = provider.devmode_of(&merged, base_type)?;
@@ -1244,10 +1347,15 @@ mod win {
         if ok == 0 {
             // SAFETY: no preconditions.
             let code = unsafe { GetLastError() };
-            return Err(format!("SetPrinter level {level} for {queue} failed (error {code})"));
+            return Err(call_error(
+                &format!("SetPrinter level {level} for {queue} failed"),
+                code,
+                scope == Scope::AllUsers,
+            ));
         }
         drop(new_devmode);
-        let after = read_with(&provider, &handle, scope)?;
+        let after = read_with(&provider, &handle, scope, true)
+            .map_err(|e| read_back_error("Windows accepted the change", &e))?;
         Ok(WriteReport {
             not_taken: not_taken(wanted, &after.selected),
             also_changed: changed_besides(&before.selected, &after.selected, wanted),
@@ -1387,6 +1495,11 @@ mod tests {
         assert!(unescape("&#0;").is_err());
         assert!(unescape("&#xD800;").is_err());
         assert!(unescape("&nbsp;").is_err());
+        assert_eq!(unescape("&#x0000000041;&#0000000066;").unwrap(), "AB");
+        for bad in ["&#+65;", "&#x+41;", "&#;", "&#x;", "&#-1;", "&;", "&#x110000;"] {
+            assert!(unescape(bad).is_err(), "{bad}");
+        }
+        assert!(unescape(&format!("&#{}65;", "0".repeat(40))).is_err());
         let xml = format!(
             "<psf:PrintCapabilities xmlns:psf=\"{PSF}\" xmlns:psk=\"{PSK}\" xmlns:a=\"urn:a\">\
              <psf:Feature name=\"a:JobBuzzer\"><psf:Property name=\"psk:DisplayName\">\
@@ -1394,6 +1507,96 @@ mod tests {
              <psf:Option name=\"a:V0\"/></psf:Feature></psf:PrintCapabilities>"
         );
         assert_eq!(parse_capabilities(&xml).unwrap()[0].label, "Beep <now>");
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_qname_matters_only_in_the_framework_namespace() {
+        for name in ["some:free text", "", "a:b:c"] {
+            let other = format!("<other name=\"{name}\"/></psf:PrintTicket>");
+            let xml = TICKET.replace("</psf:PrintTicket>", &other);
+            assert_eq!(parse_ticket(&xml), parse_ticket(TICKET), "{name}");
+            let feature = format!("<psf:Feature name=\"{name}\"/></psf:PrintTicket>");
+            assert!(parse_ticket(&TICKET.replace("</psf:PrintTicket>", &feature)).is_err());
+        }
+    }
+
+    #[test]
+    fn attributes_and_namespaces_are_limited() {
+        let attributes = |count: usize| {
+            let list: String = (0..count).map(|i| format!(" a{i}=\"\"")).collect();
+            parse(&format!("<x{list}/>"))
+        };
+        assert!(attributes(MAX_ATTRIBUTES).is_ok());
+        assert!(attributes(MAX_ATTRIBUTES + 1).is_err());
+
+        let namespace = |len: usize| parse(&format!("<x xmlns=\"{}\"/>", "u".repeat(len)));
+        assert!(namespace(MAX_NAMESPACE_LEN).is_ok());
+        assert!(namespace(MAX_NAMESPACE_LEN + 1).is_err());
+
+        // Declarations add up over nested elements and end with them.
+        let element = |level: usize| {
+            let list: String = (0..100).map(|i| format!(" xmlns:p{level}x{i}=\"u\"")).collect();
+            format!("<x{list}>")
+        };
+        let nested = |levels: usize| {
+            let open: String = (0..levels).map(element).collect();
+            open + &"</x>".repeat(levels)
+        };
+        assert!(parse(&nested(2)).is_ok());
+        assert!(parse(&nested(3)).is_err());
+        assert!(parse(&format!("<r>{}</r>", nested(1).repeat(5))).is_ok());
+
+        let options: String = (0..=MAX_OPTIONS)
+            .map(|i| format!("<psf:Option name=\"ns0000:V{i}\"/>"))
+            .collect();
+        let caps = CAPS.replace("<psf:Option name=\"ns0000:V0\"/><psf:Option name=\"ns0000:V16\"/>", &options);
+        assert!(parse_capabilities(&caps).unwrap_err().contains("too many options"));
+    }
+
+    #[test]
+    fn a_user_devmode_that_exists_but_was_not_read_stops_a_write() {
+        type Answer = Result<Option<Vec<u8>>, LevelError>;
+        let unusable = || Err(LevelError::Unusable("no access".into()));
+        let not_read = || Err(LevelError::NotRead("busy".into()));
+        let own = || Ok(Some(vec![9]));
+        let default = || Ok(Some(vec![8]));
+        let choose = |scope, to_write, nine: Answer, eight: Answer| {
+            let mut levels = [(9, Some(nine)), (8, Some(eight)), (2, Some(Ok(Some(vec![2]))))];
+            effective_devmode(scope, to_write, |level| {
+                let answer = levels.iter_mut().find(|(l, _)| *l == level).unwrap();
+                answer.1.take().unwrap()
+            })
+        };
+        let user = Scope::CurrentUser;
+        for to_write in [false, true] {
+            assert_eq!(choose(user, to_write, own(), default()), Ok((9, vec![9])));
+            // A user without own settings, or with a damaged devmode.
+            assert_eq!(choose(user, to_write, Ok(None), default()), Ok((8, vec![8])));
+            assert_eq!(choose(user, to_write, unusable(), default()), Ok((8, vec![8])));
+            assert_eq!(choose(user, to_write, Ok(None), not_read()), Ok((2, vec![2])));
+            // The default for every user never comes from another level.
+            let all = Scope::AllUsers;
+            assert_eq!(choose(all, to_write, own(), default()), Ok((8, vec![8])));
+            assert_eq!(choose(all, to_write, own(), Ok(None)), Ok((2, vec![2])));
+            assert_eq!(choose(all, to_write, own(), unusable()), Err("no access".into()));
+            assert_eq!(choose(all, to_write, own(), not_read()), Err("busy".into()));
+        }
+        assert_eq!(choose(user, false, not_read(), default()), Ok((8, vec![8])));
+        let error = choose(user, true, not_read(), default()).unwrap_err();
+        assert!(error.contains("could not be read: busy"), "{error}");
+    }
+
+    #[test]
+    fn call_errors_name_the_missing_right() {
+        let error = call_error("cannot open queue Q", 5, true);
+        assert!(error.starts_with("cannot open queue Q: "), "{error}");
+        assert!(error.contains("os error 5"), "{error}");
+        assert!(error.contains("Manage Printers"), "{error}");
+        assert!(!call_error("x", 5, false).contains("Manage Printers"));
+        assert!(!call_error("x", 1801, true).contains("Manage Printers"));
+        let text = read_back_error("Windows accepted the change", "no answer");
+        assert!(text.starts_with("Windows accepted the change, but"), "{text}");
+        assert!(text.contains("no answer") && text.contains("queue-settings"), "{text}");
     }
 
     #[test]
