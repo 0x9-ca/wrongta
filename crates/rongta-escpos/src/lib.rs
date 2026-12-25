@@ -12,6 +12,7 @@ mod font;
 mod fuzz;
 pub mod guard;
 pub mod qr;
+pub mod qr_content;
 pub mod render;
 pub mod rp332;
 mod status;
