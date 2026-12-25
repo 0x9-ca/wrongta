@@ -8,6 +8,7 @@
 // Until the window shows a page, its public items have no caller.
 #![allow(dead_code)]
 
+pub(crate) mod image;
 pub(crate) mod preview;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
