@@ -20,3 +20,14 @@ rustflags = [
     # libcmt.lib ships without matching PDBs; silence the harmless LNK4099.
     "-C", "link-arg=/IGNORE:4099",
 ]
+
+# `cargo lint` is the lint policy of CI (Linux and Windows): compiler warnings
+# and Clippy's correctness and suspicious lints are errors. Style, complexity
+# and performance lints are left out, because the existing code has some and
+# none of them is a defect; run plain `cargo clippy` to see them. For the
+# Windows-only code on another system:
+#   cargo xwin clippy --workspace --all-targets --target x86_64-pc-windows-msvc
+# One string, not a list: Cargo joins lists with those of a parent folder's
+# config, for example in a worktree inside the main checkout.
+[alias]
+lint = "clippy --workspace --all-targets --locked -- -D warnings -A clippy::style -A clippy::complexity -A clippy::perf"

@@ -20,6 +20,8 @@ on:
 #   shell through `env:` only.
 # - Do not set RUSTFLAGS here: it would replace the hardening flags in
 #   .cargo/config.toml (static CRT, Control Flow Guard, System32-only imports).
+# - `cargo lint` is the lint policy in .cargo/config.toml. It cannot fail
+#   because of a new Rust version, since the toolchain is pinned.
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,9 +45,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test the Python tools
+        run: python3 -m unittest discover -s tools
+
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
           rustup default "$RUST_TOOLCHAIN"
 
       # Never restore a cache into a tag (release) build; only main saves.
@@ -56,12 +61,46 @@ jobs:
 
       - run: cargo test --workspace --locked
 
+      - run: cargo lint
+
+  # The same tests and lints on Windows, where the code for Windows is
+  # compiled and run instead of its stand-ins for other systems.
+  windows-test:
+    name: Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo test --workspace --locked
+
+      - run: cargo lint
+
   # The real registry cleanup of an installation (rongta-monreg
   # tests/registry_ci.rs) against the registry of an elevated Windows
   # runner: the removal of HKLM\SOFTWARE\wrongta\Ports and of old Wi-Fi keys
   # below the old port monitor's key. The tests create and delete these keys
   # there. They fail (never skip) when WRONGTA_REGISTRY_IT is set but they are
-  # not elevated, and do nothing without the variable.
+  # not elevated, and do nothing without the variable. The other two steps run
+  # tests of the same kind: an elevated program that saves settings files with
+  # the user's ordinary rights, and the file and lock code of the driver
+  # installation, which changes files only below the temporary folder.
+  #
+  # tools/expect_tests.sh fails a step whose tests were renamed or did nothing.
+  # Raise its count when a test is added. A release waits for this job.
   registry-test:
     name: Registry test (Windows, elevated)
     runs-on: windows-latest
@@ -81,13 +120,26 @@ jobs:
         shell: bash
         env:
           WRONGTA_REGISTRY_IT: "1"
-        run: cargo test -p rongta-monreg --test registry_ci --locked -- --nocapture
+        run: >-
+          bash tools/expect_tests.sh 2 "registry_ci: real removal, root kept"
+          cargo test -p rongta-monreg --test registry_ci --locked -- --nocapture
 
       - name: User rights for settings files
         shell: bash
         env:
           WRONGTA_USER_RIGHTS_IT: "1"
-        run: cargo test -p rongta-app --lib user_files --locked -- --nocapture --test-threads=1
+        run: >-
+          bash tools/expect_tests.sh 1 "Windows created the protected folder"
+          cargo test -p rongta-app --lib --locked --
+          --exact user_files::win::tests::elevated_file_operations --nocapture
+
+      - name: File and lock code of the installer
+        shell: bash
+        env:
+          WRONGTA_INSTALLER_IT: "1"
+        run: >-
+          bash tools/expect_tests.sh 11 ""
+          cargo test -p rongta-driver --lib --locked on_windows -- --nocapture --test-threads=1
 
   build:
     name: Build ${{ matrix.arch }} (${{ matrix.target }})
