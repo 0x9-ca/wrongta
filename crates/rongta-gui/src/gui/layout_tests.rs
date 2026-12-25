@@ -27,6 +27,8 @@ const STEP: f32 = 60.0;
 /// One control as it was drawn.
 struct Control {
     id: egui::Id,
+    /// On a dialog, which blocks everything below it.
+    on_dialog: bool,
     /// Its name, or else what it contains.
     name: String,
     /// Whether a screen reader says what it is for.
@@ -53,8 +55,8 @@ fn controls(ctx: &egui::Context, update: egui::accesskit::TreeUpdate) -> Vec<Con
             .prev_pass
             .widgets
             .layers()
-            .flat_map(|(_, widgets)| widgets)
-            .filter_map(|w| {
+            .flat_map(|(layer, widgets)| widgets.iter().map(move |w| (layer, w)))
+            .filter_map(|(layer, w)| {
                 let node = nodes.get(&w.id.accesskit_id())?;
                 let labels: Vec<String> = node
                     .labelled_by()
@@ -71,6 +73,7 @@ fn controls(ctx: &egui::Context, update: egui::accesskit::TreeUpdate) -> Vec<Con
                 };
                 Some(Control {
                     id: w.id,
+                    on_dialog: layer.order == egui::Order::Foreground,
                     name,
                     named,
                     role: node.role(),
@@ -148,7 +151,11 @@ fn unreachable(gui: &mut RongtaGui, size: egui::Vec2, labels: bool) -> Vec<Strin
         let mut last = Vec::new();
         for _ in 0..100 {
             let wheel = if last.is_empty() { 0.0 } else { STEP };
-            let shown = draw(gui, &ctx, size, pointer, wheel);
+            let mut shown = draw(gui, &ctx, size, pointer, wheel);
+            if gui.confirm.is_some() {
+                shown.retain(|c| c.on_dialog);
+                assert!(!shown.is_empty());
+            }
             let places: Vec<egui::Rect> = shown.iter().map(|c| c.rect).collect();
             for c in shown {
                 let is_text = c.role == Role::Label;
@@ -280,6 +287,15 @@ fn every_control_of_a_listed_page_can_be_reached() {
 }
 
 #[test]
+fn every_control_of_the_pages_in_the_list_can_be_reached() {
+    for index in 0..super::page_host::pages().len() {
+        check(&format!("page {index}"), false, |gui| {
+            gui.open_listed_page(index);
+        });
+    }
+}
+
+#[test]
 fn every_button_of_a_dialog_can_be_reached() {
     let path: std::path::PathBuf = "C:/Users/somebody/Documents/rongta-settings.ini".into();
     for confirm in [
@@ -328,6 +344,11 @@ fn every_control_has_a_name() {
         gui.queue_panel.every_user = true;
         look("queue settings", &mut gui, size);
         gui.settings_queue_tab = false;
+        for index in 0..gui.pages.len() {
+            gui.open_listed_page(index);
+            look(&format!("page {index}"), &mut gui, size);
+        }
+        gui.chosen_pages.clear();
     }
     assert!(nameless.is_empty(), "{nameless:#?}");
 }

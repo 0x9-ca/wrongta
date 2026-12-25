@@ -244,15 +244,11 @@ impl RongtaGui {
         }
     }
 
-    /// Draw every listed page once, for `--self-check`.
-    pub(super) fn draw_every_listed_page(&mut self, mut draw: impl FnMut(&mut Self)) {
-        for index in 0..self.pages.len() {
-            let Entry { tab, name, .. } = self.pages[index];
-            self.tab = tab;
-            self.chosen_pages.insert(tab, name);
-            draw(self);
-        }
-        self.chosen_pages.clear();
+    /// Show the listed page `index`.
+    pub(super) fn open_listed_page(&mut self, index: usize) {
+        let Entry { tab, name, .. } = self.pages[index];
+        self.tab = tab;
+        self.chosen_pages.insert(tab, name);
     }
 
     /// Tell the page whose print has ended how it went.
@@ -425,7 +421,7 @@ pub(super) mod tests {
         gui.tab = Tab::Status;
         assert_eq!(gui.listed_page(), None);
         gui.tab = Tab::Tools;
-        assert_eq!(gui.listed_page(), Some(0));
+        assert_eq!(gui.listed_page(), Some(gui.pages.len() - 1));
     }
 
     #[test]

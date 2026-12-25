@@ -122,7 +122,10 @@ pub fn self_check(demo: bool) -> Result<(), String> {
         draw_frame(&mut gui);
         gui.settings_queue_tab = false;
     }
-    gui.draw_every_listed_page(draw_frame);
+    for index in 0..gui.pages.len() {
+        gui.open_listed_page(index);
+        draw_frame(&mut gui);
+    }
     // The dialogs. The question about another printer goes away by itself
     // when nothing is unsaved.
     gui.app.dirty = true;
