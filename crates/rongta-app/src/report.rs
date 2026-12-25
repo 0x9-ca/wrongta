@@ -237,8 +237,9 @@ impl Redaction {
 
     /// Shorten the serial number of `printer`, however it was reported.
     pub fn add_printer(&mut self, printer: &UsbPrinter) {
-        // Its instance is its address, which a report shows.
-        if crate::net::is_network_printer(printer) {
+        // Its instance is its address or the name of its queue, which a
+        // report shows.
+        if !crate::is_usb_printer(printer) {
             return;
         }
         self.serials.extend(printer.serial.clone());
@@ -636,7 +637,7 @@ fn printer_lines(w: &mut Writer, number: usize, printer: &UsbPrinter) {
     let maker = printer.manufacturer.as_deref().unwrap_or("unknown maker");
     w.line(&format!("{number}. {name} ({maker})"));
     w.line(&format!("   Port name: {}", printer.port_name));
-    if crate::net::is_network_printer(printer) {
+    if !crate::is_usb_printer(printer) {
         return;
     }
     w.line(&format!(
@@ -1085,15 +1086,19 @@ mod tests {
     }
 
     #[test]
-    fn a_network_printer_keeps_its_address() {
-        for address in ["192.168.1.50", "kitchen.local", "[fe80::1]:9101"] {
-            let printer = address.parse::<crate::net::NetAddress>().unwrap().printer();
+    fn a_network_printer_and_a_queue_keep_their_names() {
+        use crate::Backend;
+        let addresses = ["192.168.1.50", "kitchen.local", "[fe80::1]:9101"];
+        let network = addresses.map(|a| a.parse::<crate::net::NetAddress>().unwrap().printer());
+        let mut queue = crate::raw_queue::QueueBackend::new("Kitchen (Copy 1)".into());
+        for printer in network.into_iter().chain(queue.printers().unwrap()) {
             let text = build(&Inputs {
                 printers: vec![printer.clone()],
                 ..Inputs::default()
             });
             let line = format!("Port name: {}\n", printer.port_name);
             assert!(text.contains(&line), "{text}");
+            assert!(!text.contains("USB ID"), "{text}");
         }
     }
 

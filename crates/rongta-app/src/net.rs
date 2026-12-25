@@ -20,9 +20,11 @@
 //!   printer may still lose it, for example when it is switched off.
 //! * There is no identity to check. Whatever answers at the address gets
 //!   the data.
-//! * Sending the Ethernet settings over the network can cut off the
-//!   connection they arrive on. Front ends should offer the configuration
-//!   groups only for USB printers (see [`is_network_printer`]).
+//! * Changing the settings or logos stored in a printer was never tried over
+//!   a network, and new Ethernet settings can cut off the connection they
+//!   arrive on. [`App`](crate::App) refuses both for a network printer, so
+//!   front ends should offer them only for USB printers (see
+//!   [`is_network_printer`]).
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -557,7 +559,9 @@ mod tests {
     use super::*;
     use crate::emulator::{Emulator, EmulatorEvent, EmulatorOptions};
     use crate::sim::{SimBackend, SimState};
-    use crate::{settings_file_name, App};
+    use crate::{settings_file_name, App, StoredLogoError};
+    use rongta_escpos::{nv_logo_define, NvLogo};
+    use rongta_settings::ConfigGroup;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -752,6 +756,47 @@ mod tests {
         let image = [0x10, 0x04, 0x01].repeat(50_000);
         app.write(&mut backend, &image).unwrap();
         wait_for(&received, &image);
+    }
+
+    #[test]
+    fn nothing_stored_in_the_printer_is_changed_over_the_network() {
+        let (emulator, received) = emulated(SimState::Ok);
+        let (mut app, mut backend) = app(emulator.local_addr(), LONG);
+        let mut refused = Vec::new();
+        let logo = NvLogo::from_raster(1, &[0x80]).unwrap();
+        for group in ConfigGroup::ALL {
+            refused.push(app.apply_group(&mut backend, group).unwrap_err());
+        }
+        let mut stored = vec![
+            b"\x1D(E\x03\0\x01IN".to_vec(),
+            [b"Hello\n", &nv_logo_define(std::slice::from_ref(&logo)).unwrap()[..]].concat(),
+        ];
+        let frames = app.settings.group_frames(ConfigGroup::PaperSave).unwrap();
+        stored.push(frames.concat());
+        for data in &stored {
+            refused.push(app.write(&mut backend, data).unwrap_err());
+            refused.push(app.query_raw(&mut backend, data, LONG).unwrap_err());
+        }
+        for result in [
+            app.define_stored_logos(&mut backend, &[logo]),
+            app.clear_stored_logos(&mut backend),
+        ] {
+            let Err(StoredLogoError::NotSent(err)) = result else {
+                panic!("{result:?}");
+            };
+            refused.push(err);
+        }
+        for err in refused {
+            assert!(err.contains("only be changed over USB"), "{err}");
+        }
+        // Printing and the modes of the profile still work, and they are all
+        // that arrived.
+        app.apply_settings(&mut backend).unwrap();
+        app.print_test(&mut backend).unwrap();
+        let mut expected = app.settings.to_escpos();
+        expected.extend(app.test_page.encode());
+        wait_for(&received, &expected);
+        assert_eq!(*received.lock().unwrap(), expected);
     }
 
     #[test]

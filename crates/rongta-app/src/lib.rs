@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rongta_escpos::codepage::{self, TextEncoder};
+use rongta_escpos::guard;
 use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
     OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
@@ -28,6 +29,7 @@ pub mod monitor;
 pub mod net;
 pub mod printer_props;
 pub mod queue;
+pub mod raw_queue;
 pub mod report;
 pub mod sim;
 pub mod spooler;
@@ -1180,11 +1182,42 @@ impl App {
         self.log.extend(conn.notice().map(LogEntry::error));
     }
 
+    /// Refuse to change what is stored in a printer that is not connected by
+    /// USB: a network printer or a Windows queue.
+    fn refuse_stored_changes(&self) -> Result<(), String> {
+        let printer = self.require_printer()?;
+        let reason = if net::is_network_printer(printer) {
+            "this was never tried over a network"
+        } else if raw_queue::is_queue_printer(printer) {
+            "a print queue does not say which printer it belongs to"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "Settings and logos stored in a printer can only be changed over USB, because {reason}. \
+             Nothing was sent. Connect the printer to this computer by USB."
+        ))
+    }
+
+    /// [`App::refuse_stored_changes`] when `data` would make such a change.
+    fn check_stored_changes(&self, data: &[u8]) -> Result<(), String> {
+        let Err(refusal) = self.refuse_stored_changes() else {
+            return Ok(());
+        };
+        let report = guard::inspect(data);
+        if report.has(guard::Class::Configuration) || report.has(guard::Class::NvWrite) {
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
     /// Send `data` to the selected printer in one write.
     ///
     /// Refused before the printer is opened: no data at all, and data that
     /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
-    /// searched for further on, where it can be part of an image.
+    /// searched for further on, where it can be part of an image. Data that
+    /// changes stored settings or logos is refused unless the printer is
+    /// connected by USB.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
         self.write_logged_as(backend, data, format_hex(data))
     }
@@ -1203,6 +1236,8 @@ impl App {
         entry: String,
     ) -> Result<(), String> {
         check_data(data)?;
+        self.check_stored_changes(data)?;
+        let queue = raw_queue::is_queue_printer(self.require_printer()?);
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
         // is full a tall image is accepted only as fast as it prints. Data
@@ -1212,7 +1247,8 @@ impl App {
             conn.set_timeout(self.timeout.saturating_add(extra));
         }
         conn.write_all(data).map_err(|e| {
-            if extra.is_zero() {
+            // A queue cancels what it did not take, and says so itself.
+            if extra.is_zero() || queue {
                 format!("write failed: {e}")
             } else {
                 format!(
@@ -1241,6 +1277,7 @@ impl App {
         const MOST: usize = 4096;
         const PAUSE: Duration = Duration::from_millis(200);
         check_data(data)?;
+        self.check_stored_changes(data)?;
         let mut conn = self.open(backend)?;
         conn.drain_input()?;
         let mut answer = conn
@@ -1294,7 +1331,7 @@ impl App {
         self.write(backend, &data)
     }
 
-    /// Replace all stored logos on the selected printer.
+    /// Replace all stored logos on the selected printer. Only over USB.
     pub fn define_stored_logos(
         &mut self,
         backend: &mut dyn Backend,
@@ -1310,7 +1347,8 @@ impl App {
         )
     }
 
-    /// Clear the stored logos by replacing them with one blank image.
+    /// Clear the stored logos by replacing them with one blank image. Only
+    /// over USB.
     pub fn clear_stored_logos(&mut self, backend: &mut dyn Backend) -> Result<(), StoredLogoError> {
         self.send_stored_logos(
             backend,
@@ -1333,6 +1371,8 @@ impl App {
             .require_printer()
             .map_err(StoredLogoError::NotSent)?
             .clone();
+        self.refuse_stored_changes()
+            .map_err(StoredLogoError::NotSent)?;
         let mut conn = self.open(backend).map_err(StoredLogoError::NotSent)?;
         const NOT_READY: &str = "The printer is not ready, so nothing was sent.";
         let status = logo_readiness(conn.as_mut(), self.timeout, pause)
@@ -1431,12 +1471,14 @@ impl App {
     /// Send one Rongta configuration group ([`ConfigGroup`]) from the
     /// current settings: every frame is built and checked before the first
     /// one is written, then each frame is one write, 100 ms apart (Rongta's
-    /// tool waits 100 ms after each write). Only on an explicit user action.
+    /// tool waits 100 ms after each write). Only on an explicit user action,
+    /// and only over USB.
     pub fn apply_group(
         &mut self,
         backend: &mut dyn Backend,
         group: rongta_settings::ConfigGroup,
     ) -> Result<(), String> {
+        self.refuse_stored_changes()?;
         let frames = self.settings.group_frames(group)?;
         for f in &frames {
             rongta_escpos::rp332::check_frame(f).map_err(|e| e.to_string())?;
@@ -1919,6 +1961,11 @@ pub enum ProfileState {
     /// The file exists but nothing could be read. Every setting has its
     /// default, and a save is refused while this lasts.
     Unreadable,
+}
+
+/// False for a network printer and for a Windows queue.
+pub(crate) fn is_usb_printer(printer: &UsbPrinter) -> bool {
+    !net::is_network_printer(printer) && !raw_queue::is_queue_printer(printer)
 }
 
 /// Whether two records describe the same USB connection.
