@@ -81,7 +81,7 @@
 //! manuals. Styles, sizes, barcodes, QR codes, `@beep` and code page selection
 //! have not been tested on the RP332.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::bitmap::Bitmap;
@@ -190,7 +190,7 @@ pub struct Receipt {
 }
 
 /// A name used in a template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Field<'a> {
     pub name: &'a str,
     /// The list whose rows can provide the value; a plain value works too.
@@ -362,25 +362,19 @@ impl Template {
     /// form, or to check a file with values. Lists are not in it, see
     /// [`Template::lists`].
     pub fn fields(&self) -> Vec<Field<'_>> {
-        fn add<'a>(out: &mut Vec<Field<'a>>, name: &'a str, list: Option<&'a str>) {
-            let field = Field { name, list };
-            if !out.contains(&field) {
-                out.push(field);
-            }
-        }
         fn walk<'a>(nodes: &'a [Node], list: Option<&'a str>, out: &mut Vec<Field<'a>>) {
             for node in nodes {
                 match &node.kind {
                     NodeKind::Print(_, content) => {
                         for part in content.patterns().into_iter().flatten() {
                             if let Part::Value(name) = part {
-                                add(out, name, list);
+                                out.push(Field { name, list });
                             }
                         }
                     }
                     NodeKind::Each(name, body) => walk(body, Some(name), out),
                     NodeKind::If(name, body) => {
-                        add(out, name, list);
+                        out.push(Field { name, list });
                         walk(body, list, out);
                     }
                 }
@@ -389,8 +383,9 @@ impl Template {
         let mut out = Vec::new();
         walk(&self.nodes, None, &mut out);
         // `@if items` around `@each items` asks about the list.
-        let lists = self.lists();
-        out.retain(|f| !lists.contains(&f.name));
+        let lists: HashSet<_> = self.lists().into_iter().collect();
+        let mut seen = HashSet::new();
+        out.retain(|f| !lists.contains(&f.name) && seen.insert(*f));
         out
     }
 
@@ -399,7 +394,7 @@ impl Template {
         fn walk<'a>(nodes: &'a [Node], out: &mut Vec<&'a str>) {
             for node in nodes {
                 match &node.kind {
-                    NodeKind::Each(name, _) if !out.contains(&name.as_str()) => out.push(name),
+                    NodeKind::Each(name, _) => out.push(name),
                     NodeKind::If(_, body) => walk(body, out),
                     _ => {}
                 }
@@ -407,6 +402,8 @@ impl Template {
         }
         let mut out = Vec::new();
         walk(&self.nodes, &mut out);
+        let mut seen = HashSet::new();
+        out.retain(|name| seen.insert(*name));
         out
     }
 
@@ -1685,6 +1682,8 @@ mod tests {
         assert_eq!(text(template, &shop()), "B1007\n3.20\n5.90\n");
         let template = Template::parse(template).unwrap();
         assert_eq!(template.lists(), ["items"]);
+        let twice = Template::parse("@each a\nx\n@end\n@each a\ny\n@end").unwrap();
+        assert_eq!(twice.lists(), ["a"]);
         let fields: Vec<_> = template.fields().iter().map(|f| (f.name, f.list)).collect();
         assert_eq!(
             fields,

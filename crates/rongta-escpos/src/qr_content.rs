@@ -310,7 +310,7 @@ pub fn contact(contact: &Contact<'_>) -> Result<String, ContentError> {
     }
     if !contact.email.trim().is_empty() {
         check_email(contact.email.trim())?;
-        field("EMAIL", contact.email.trim());
+        field("EMAIL", &trimmed(contact.email, "e-mail address")?);
     }
     if !contact.url.trim().is_empty() {
         field("URL", &url(contact.url)?);
@@ -442,6 +442,14 @@ mod tests {
             ..Contact::default()
         };
         assert!(contact(&shop).unwrap().contains("\r\nFN:Shop\r\n"));
+        // Odd, but allowed before the @ when quoted.
+        let quoted = Contact {
+            email: "\"a;b\"@example.com",
+            ..shop
+        };
+        assert!(contact(&quoted)
+            .unwrap()
+            .contains("EMAIL:\"a\\;b\"@example.com\r\n"));
         assert!(contact(&Contact::default()).is_err());
         // A line break must not start a new property.
         let bad = Contact {
