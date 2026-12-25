@@ -1,4 +1,13 @@
 //! The command line: every command, option and help text.
+//!
+//! A subcommand's argument must not have the name of a global option. clap
+//! would store both under one id (there is a test for that).
+
+mod queues;
+mod settings;
+
+pub(crate) use queues::*;
+pub(crate) use settings::*;
 
 use std::time::Duration;
 
@@ -6,12 +15,9 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgMatches, Args, Parser, Subcommand};
 use rongta_app::net::NetAddress;
 use rongta_app::sim::SimState;
-use rongta_driver::queues::QueueInfo;
 use rongta_escpos::CutMode;
-use rongta_settings::ConfigGroup;
 
-use crate::error::{Outcome, EXIT_STATUS_HELP};
-use crate::queues::{find_queue, find_queue_on};
+use crate::error::EXIT_STATUS_HELP;
 use crate::target::Accepts;
 
 /// Largest accepted `--timeout` (one hour), in milliseconds.
@@ -381,118 +387,6 @@ fn parse_count(text: &str) -> Result<usize, String> {
     }
 }
 
-#[derive(Args)]
-pub(crate) struct QueueSettingsArgs {
-    #[command(flatten)]
-    pub(crate) choice: QueueChoice,
-    /// SETTING=OPTION to select, e.g. buzzer=V1, cut_mode=NoCut or
-    /// drawer_kick=V0 (run without --set to list the options the queue
-    /// offers). Repeatable.
-    #[arg(long = "set", value_name = "SETTING=OPTION")]
-    pub(crate) set: Vec<String>,
-    /// Save the settings of one queue to a file (overwritten), or to stdout
-    /// for `-`.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["set", "import"])]
-    pub(crate) export: Option<String>,
-    /// Take the queue settings from a file that --export or `backup` made.
-    /// Only differences are written, and a queue that lacks one of the
-    /// options is not changed.
-    #[arg(long, value_name = "FILE", conflicts_with = "set")]
-    pub(crate) import: Option<String>,
-    /// The queue's default for every user instead of your own settings.
-    /// Showing and exporting it needs no elevation, changing it does.
-    #[arg(long)]
-    pub(crate) all_users: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct BackupArgs {
-    /// File to write (overwritten), or `-` for stdout.
-    pub(crate) file: String,
-    /// Also write the Wi-Fi key, in plain text. Everybody who can read the
-    /// file can then use the network.
-    #[arg(long)]
-    pub(crate) with_secrets: bool,
-    #[command(flatten)]
-    pub(crate) queue: PrinterQueue,
-    /// The queue's default for every user instead of your own settings.
-    #[arg(long)]
-    pub(crate) all_users: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct RestoreArgs {
-    /// A file that `backup` or `queue-settings --export` made.
-    pub(crate) file: String,
-    /// Show what would change, and change nothing.
-    #[arg(long)]
-    pub(crate) dry_run: bool,
-    /// Restore without asking first.
-    #[arg(long)]
-    pub(crate) yes: bool,
-    /// Also take the network addresses (IP, mask, gateway, MAC) from the
-    /// backup of another printer. Right when this printer replaces that one,
-    /// because two printers with the same address disturb each other.
-    #[arg(long)]
-    pub(crate) with_addresses: bool,
-    #[command(flatten)]
-    pub(crate) queue: PrinterQueue,
-    /// Change the queue's default for every user instead of your own
-    /// settings (run elevated). The cash drawer and the panel buttons can
-    /// only be restored this way.
-    #[arg(long)]
-    pub(crate) all_users: bool,
-}
-
-/// The print queue that belongs to the chosen printer.
-#[derive(Args)]
-#[group(multiple = false)]
-pub(crate) struct PrinterQueue {
-    /// Name of the print queue. Only needed when the port of the printer has
-    /// several Rongta queues, or for a network printer.
-    #[arg(long, value_name = "QUEUE")]
-    pub(crate) print_queue: Option<String>,
-    /// Leave the settings of the print queue out.
-    #[arg(long)]
-    pub(crate) no_queue: bool,
-}
-
-/// Which print queues a command works on.
-#[derive(Args)]
-#[group(required = true, multiple = false)]
-pub(crate) struct QueueChoice {
-    /// Name of the print queue, as `queues` lists it. Letter case only
-    /// matters when two names differ in nothing else.
-    queue: Option<String>,
-    /// The Rongta queue on this Windows port instead of a name.
-    #[arg(long, value_name = "USB001")]
-    usb_port: Option<String>,
-    /// Every Rongta queue of this PC, one after the other.
-    #[arg(long)]
-    all_queues: bool,
-}
-
-impl QueueChoice {
-    pub(crate) fn is_all(&self) -> bool {
-        self.all_queues
-    }
-
-    /// The names of the chosen queues as Windows writes them.
-    pub(crate) fn names(&self, queues: &[QueueInfo]) -> Outcome<Vec<String>> {
-        if let Some(name) = &self.queue {
-            return Ok(vec![find_queue(queues, name)?.name.clone()]);
-        }
-        if let Some(port) = &self.usb_port {
-            return Ok(vec![find_queue_on(queues, port)?.name.clone()]);
-        }
-        let all: Vec<String> = queues.iter().filter(|q| q.rongta).map(|q| q.name.clone()).collect();
-        if all.is_empty() {
-            return Err("no Rongta print queues installed".into());
-        }
-        Ok(all)
-    }
-}
-
 impl Command {
     /// Which options for the choice of a printer this command can use. The
     /// match has no default, so that a new command has to decide.
@@ -568,59 +462,6 @@ pub(crate) enum CheckFormat {
 }
 
 #[derive(Subcommand)]
-pub(crate) enum JobsAction {
-    /// List the documents of one queue, or of all Rongta queues.
-    List(OneQueue),
-    /// Remove a document from its queue. One that is being printed can stop
-    /// in the middle of a receipt.
-    Cancel(JobChoice),
-    /// Keep a document from printing. The documents behind it go on.
-    Pause(JobChoice),
-    /// Let a paused document print.
-    Resume(JobChoice),
-    /// Print a document again from its beginning. What was already printed
-    /// comes out a second time.
-    Restart(JobChoice),
-}
-
-#[derive(Args)]
-pub(crate) struct JobChoice {
-    /// Number of the document, as `jobs` lists it.
-    #[arg(value_name = "NUMBER")]
-    pub(crate) document: u32,
-    #[command(flatten)]
-    pub(crate) queue: OneQueue,
-}
-
-/// One print queue, by its name or its port.
-#[derive(Args, Default)]
-#[group(multiple = false)]
-pub(crate) struct OneQueue {
-    /// Name of the print queue, as `queues` lists it.
-    queue: Option<String>,
-    /// The Rongta queue on this Windows port instead of a name.
-    #[arg(long, value_name = "USB001")]
-    usb_port: Option<String>,
-}
-
-impl OneQueue {
-    pub(crate) fn is_given(&self) -> bool {
-        self.queue.is_some() || self.usb_port.is_some()
-    }
-
-    /// The name of the chosen queue as Windows writes it, `None` without a
-    /// choice.
-    pub(crate) fn name(&self, queues: &[QueueInfo]) -> Outcome<Option<String>> {
-        let queue = match (&self.queue, &self.usb_port) {
-            (Some(name), _) => find_queue(queues, name)?,
-            (None, Some(port)) => find_queue_on(queues, port)?,
-            (None, None) => return Ok(None),
-        };
-        Ok(Some(queue.name.clone()))
-    }
-}
-
-#[derive(Subcommand)]
 pub(crate) enum DriverAction {
     /// List the installed Rongta Receipt drivers, how each compares with this
     /// version, and the queues that use it (Windows; read-only).
@@ -639,166 +480,6 @@ pub(crate) enum DriverAction {
     },
     /// List the known printer models and driver variants.
     Models,
-}
-
-#[derive(Args)]
-pub(crate) struct SettingsArgs {
-    /// Use the default profile, also when a printer is connected.
-    #[arg(long = "default", id = "default_profile", global = true)]
-    pub(crate) default_profile: bool,
-    #[command(subcommand)]
-    pub(crate) action: SettingsAction,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum SettingsAction {
-    /// Show every setting and its current value, and the file they are in.
-    List,
-    /// Print the value of one setting in the form that `set` takes.
-    Get {
-        /// Setting name, e.g. "paper_width" (see `settings describe`).
-        #[arg(value_name = "ID")]
-        setting: String,
-        /// Allow a secret setting (the Wi-Fi key).
-        #[arg(long)]
-        with_secrets: bool,
-    },
-    /// Explain a setting: what it does, which values it accepts, and what
-    /// sends it to the printer. Without a name, all of them.
-    Describe {
-        /// Setting name, e.g. "paper_width".
-        #[arg(value_name = "ID")]
-        setting: Option<String>,
-    },
-    /// Save settings, or send a mode that the queue keeps once (--apply).
-    ///
-    /// Several settings are saved together: when one value is wrong, nothing
-    /// is changed.
-    Set {
-        /// Setting names, each followed by its new value: a whole number
-        /// without a unit ("12"), on/off/true/false/yes/no/1/0 for switches,
-        /// or the number or name of a choice. `settings describe ID` lists
-        /// what a setting accepts.
-        #[arg(
-            value_names = ["ID", "VALUE"],
-            num_args = 2..,
-            required = true,
-            allow_negative_numbers = true
-        )]
-        pairs: Vec<String>,
-        /// Also send the profile's mode settings to the printer. A mode that
-        /// belongs to the queue is sent too, without saving it. Only modes
-        /// with an ESC/POS command support this option.
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Send the profile's mode settings to the printer. They last until the
-    /// next job or until the printer is switched off.
-    Apply,
-    /// Send one group of values into the printer's own configuration.
-    ///
-    /// Shows the values, the exact bytes and a warning first, and then asks
-    /// for the name of the group. The printer keeps the values and cannot
-    /// report them back. Not available for network printers.
-    SendGroup {
-        /// black-mark, paper-save, print-width-mode, ethernet-address,
-        /// ethernet-mac-address or sound-and-light-alarm.
-        #[arg(value_parser = parse_group)]
-        group: ConfigGroup,
-        /// Confirm without a question, for scripts: repeat the name of the
-        /// group.
-        #[arg(long, value_name = "GROUP", value_parser = parse_group)]
-        confirm: Option<ConfigGroup>,
-    },
-    /// Show what differs from the built-in defaults, from a file, or from
-    /// the settings of another printer.
-    Diff {
-        /// Settings file or backup to compare with. Settings it does not
-        /// have are not compared.
-        #[arg(long, conflicts_with = "printer")]
-        file: Option<String>,
-        /// Identity of the other printer, as `list` shows it. It has to be
-        /// connected or to have saved settings.
-        #[arg(long, value_name = "IDENTITY")]
-        printer: Option<String>,
-    },
-    /// Check a settings file or a backup without using it. The exit status
-    /// is 1 when a line cannot be used.
-    Validate {
-        /// File to check.
-        file: String,
-    },
-    /// Take the values of a settings file into the profile.
-    ///
-    /// Settings that the file does not have keep their value. A file with a
-    /// line that cannot be used changes nothing. Settings that Windows keeps
-    /// in the print queue are skipped and reported.
-    Import {
-        /// File to read (as written by `settings export`).
-        #[arg(long)]
-        file: String,
-    },
-    /// Write the settings to a file, without the Wi-Fi key unless
-    /// --with-secrets is given.
-    Export {
-        /// File to write (overwritten), or "-" for stdout.
-        #[arg(long)]
-        file: String,
-        /// Include the Wi-Fi key in plain text.
-        #[arg(long)]
-        with_secrets: bool,
-    },
-    /// Copy the settings to another printer's file on this PC. That printer
-    /// keeps its own network addresses, and nothing is sent to it.
-    Copy {
-        /// Identity of the other printer, as `list` shows it. It has to be
-        /// connected or to have saved settings.
-        #[arg(long, value_name = "IDENTITY")]
-        to: String,
-    },
-    /// Store the settings for the selected printer (or the default profile),
-    /// so that it has a file of its own.
-    Save,
-    /// Like `list`, but only for a connected printer.
-    Load,
-    /// Restore and store the defaults for the selected printer (or the
-    /// default profile).
-    Reset,
-}
-
-impl SettingsAction {
-    fn accepts(&self) -> Accepts {
-        match self {
-            // They only read a table or a file.
-            SettingsAction::Describe { .. } | SettingsAction::Validate { .. } => Accepts::NONE,
-            // The printer's own configuration is never written over the
-            // network, where a wrong address could not be repaired.
-            SettingsAction::SendGroup { .. } => Accepts::PRINTER,
-            SettingsAction::List
-            | SettingsAction::Get { .. }
-            | SettingsAction::Set { .. }
-            | SettingsAction::Apply
-            | SettingsAction::Diff { .. }
-            | SettingsAction::Import { .. }
-            | SettingsAction::Export { .. }
-            | SettingsAction::Copy { .. }
-            | SettingsAction::Save
-            | SettingsAction::Load
-            | SettingsAction::Reset => Accepts::ANSWERS,
-        }
-    }
-}
-
-/// The name of a configuration group on the command line, e.g. `black-mark`.
-pub(crate) fn group_name(group: ConfigGroup) -> String {
-    group.label().to_lowercase().replace(' ', "-")
-}
-
-fn parse_group(name: &str) -> Result<ConfigGroup, String> {
-    ConfigGroup::ALL
-        .into_iter()
-        .find(|group| group_name(*group) == name)
-        .ok_or_else(|| format!("choose one of {}", ConfigGroup::ALL.map(group_name).join(", ")))
 }
 
 #[derive(Subcommand)]
@@ -1027,83 +708,6 @@ mod tests {
         assert!(parse(&["send", "--hex", "1b", "--text", "x"]).is_err());
         assert!(parse(&["send", "--text", "x"]).is_ok());
         assert!(parse(&["send", "--hex", "1b 40"]).is_ok());
-    }
-
-    #[test]
-    fn queue_settings_parses_queue_names_after_separator() {
-        for name in ["--all-users", "Kitchen Receipt Printer"] {
-            let cli = Cli::try_parse_from([
-                "wrongta-tool",
-                "queue-settings",
-                "--set",
-                "buzzer=V1",
-                "--set",
-                "cut_mode=NoCut",
-                "--all-users",
-                "--",
-                name,
-            ])
-            .unwrap();
-            let Command::QueueSettings(args) = cli.command else {
-                panic!("expected queue-settings");
-            };
-            assert_eq!(args.choice.queue.as_deref(), Some(name));
-            assert_eq!(args.set, ["buzzer=V1", "cut_mode=NoCut"]);
-            assert!(args.all_users);
-        }
-    }
-
-    #[test]
-    fn queue_settings_need_exactly_one_choice_of_queues() {
-        let queues = ["Till", "Kitchen", "Office"].map(|name| QueueInfo {
-            name: name.into(),
-            ports: format!("USB00{}", name.len()),
-            rongta: name != "Office",
-        });
-        let names = |args: &[&str]| match parse(&[&["queue-settings"], args].concat()) {
-            Ok(cli) => match cli.command {
-                Command::QueueSettings(args) => args.choice.names(&queues).unwrap(),
-                _ => panic!("expected queue-settings"),
-            },
-            Err(_) => Vec::new(),
-        };
-        assert_eq!(names(&["till"]), ["Till"]);
-        assert_eq!(names(&["--usb-port", "usb007"]), ["Kitchen"]);
-        assert_eq!(names(&["--all-queues"]), ["Till", "Kitchen"]);
-        // clap refuses these.
-        assert!(names(&[]).is_empty());
-        assert!(names(&["Till", "--all-queues"]).is_empty());
-        assert!(names(&["Till", "--usb-port", "USB007"]).is_empty());
-    }
-
-    #[test]
-    fn a_group_is_sent_and_confirmed_by_name() {
-        let group = |args: &[&str]| match parse(&[&["settings", "send-group"], args].concat()) {
-            Ok(Cli {
-                command:
-                    Command::Settings(SettingsArgs {
-                        action: SettingsAction::SendGroup { group, confirm },
-                        ..
-                    }),
-                ..
-            }) => Some((group, confirm)),
-            _ => None,
-        };
-        let help = <Cli as clap::CommandFactory>::command()
-            .find_subcommand_mut("settings")
-            .and_then(|c| c.find_subcommand_mut("send-group"))
-            .map(|c| c.render_long_help().to_string())
-            .unwrap();
-        for wanted in ConfigGroup::ALL {
-            let name = group_name(wanted);
-            assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "{name}");
-            assert!(help.contains(&name), "{name}");
-            assert_eq!(group(&[&name]), Some((wanted, None)));
-            assert_eq!(group(&[&name, "--confirm", &name]), Some((wanted, Some(wanted))));
-        }
-        assert_eq!(group(&["black mark"]), None);
-        assert_eq!(group(&["black-mark", "--confirm", "yes"]), None);
-        assert_eq!(group(&["black-mark", "--confirm", ""]), None);
     }
 
     #[test]

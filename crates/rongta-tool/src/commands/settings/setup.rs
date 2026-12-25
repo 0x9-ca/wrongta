@@ -11,7 +11,7 @@ use super::{changes_json, print_changes, Profile, Whose};
 use crate::ask::consent;
 use crate::cli::{group_name, BackupArgs, Cli, PrinterQueue, RestoreArgs};
 use crate::commands::queue_settings::{
-    apply_plan, plan_json, print_plan, read_plan, scope, OneQueue,
+    apply_plan, plan_json, print_plan, read_plan, scope, QueueResult,
 };
 use crate::error::{admin_hint, Failure, Outcome};
 use crate::files;
@@ -252,7 +252,7 @@ pub(crate) fn restore(cli: &Cli, target: &Target, args: &RestoreArgs) -> Outcome
 }
 
 fn apply_queue(name: &str, plan: &QueuePlan) -> Outcome {
-    apply_plan(name, plan, &mut OneQueue::default()).map_err(|e| {
+    apply_plan(name, plan, &mut QueueResult::default()).map_err(|e| {
         let failure = format!("the print queue {name:?} was not restored completely: {e}").into();
         if plan.scope == Scope::AllUsers {
             admin_hint(failure)

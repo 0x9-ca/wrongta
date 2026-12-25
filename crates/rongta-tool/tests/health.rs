@@ -116,6 +116,24 @@ fn doctor_explains_what_to_do() {
     let finding = &document.get("printers").list()[0].get("findings").list()[0];
     assert_eq!(finding.get("code").str(), "cover-open");
     assert_eq!(finding.get("severity").str(), "problem");
+    // The commands it names choose the same printer.
+    let chosen = tool.ok(&[
+        "doctor",
+        "--simulate",
+        "paper-out",
+        "--id",
+        "serial:DEMO0001",
+    ]);
+    let command = "wrongta-tool status --port \"RongtaUSB PORT:SN-DEMO0001\"";
+    assert!(chosen.contains(command), "{chosen}");
+    let gone = tool.ok(&["doctor", "--simulate", "ok", "--port", "nope"]);
+    assert!(
+        gone.contains("problem: Windows does not see the printer"),
+        "{gone}"
+    );
+    // Nothing of this PC is mixed in.
+    assert_eq!(gone.matches("problem:").count(), 1, "{gone}");
+    assert!(!gone.contains("Spooler"), "{gone}");
 }
 
 /// Not on Windows, where it would ask a connected printer for its status.

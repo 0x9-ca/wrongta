@@ -8,6 +8,7 @@ use rongta_app::diagnose::{
     self, Advice, Facts, Fix, Limits, Presence, QueueFacts, Severity, Spooler, StatusFact,
 };
 use rongta_app::monitor::{self, Health, Verdict};
+use rongta_app::sim::demo_printers;
 use rongta_app::{default_settings_dir, jobs, report, App};
 use rongta_usb::UsbPrinter;
 
@@ -17,7 +18,7 @@ use crate::error::{Failure, Kind, Outcome};
 use crate::files;
 use crate::json::{object, Json};
 use crate::output::{self, detail, note, out, warning};
-use crate::select::Selector;
+use crate::select::{self, Selector};
 use crate::target::Target;
 
 // ---------------------------------------------------------------------------
@@ -31,31 +32,23 @@ fn read_facts(cli: &Cli, target: &Target, ask: bool) -> Outcome<Vec<Facts>> {
     let mut backend = target.backend()?;
     let printers = match backend.printers() {
         Ok(printers) => printers,
-        Err(reason) => {
-            let mut facts = diagnose::gather_missing(&wanted_name(target));
-            facts.presence = Presence::Unknown(reason);
-            return Ok(vec![facts]);
-        }
+        Err(reason) => return Ok(vec![missing_facts(target, Presence::Unknown(reason))]),
     };
     let chosen = if target.selector().is_explicit() {
         match target.choose(&printers) {
             Ok(index) => vec![index],
-            Err(failure) => {
+            Err(failure) if select::is_missing(&printers, target.selector()) => {
                 detail!("{failure}");
                 Vec::new()
             }
+            // Which printer the question is about has to be cleared first.
+            Err(failure) => return Err(failure),
         }
     } else {
         (0..printers.len()).collect()
     };
     if chosen.is_empty() {
-        let mut facts = diagnose::gather_missing(&wanted_name(target));
-        facts.blocked_usb_ids = target
-            .not_allowed()
-            .iter()
-            .map(|p| (p.vid, p.pid))
-            .collect();
-        return Ok(vec![facts]);
+        return Ok(vec![missing_facts(target, Presence::Missing)]);
     }
     let mut app = App::new(default_settings_dir());
     app.timeout = cli.timeout();
@@ -80,11 +73,25 @@ fn read_facts(cli: &Cli, target: &Target, ask: bool) -> Outcome<Vec<Facts>> {
         .collect())
 }
 
-/// What to call a printer that was not found.
-fn wanted_name(target: &Target) -> String {
-    match target.selector() {
-        Selector::Any => "Rongta printer".into(),
-        Selector::Port(name) | Selector::Id(name) => name.into(),
+/// The facts when the printer of `target`, or any printer, was not found.
+fn missing_facts(target: &Target, presence: Presence) -> Facts {
+    let name = match target.selector() {
+        Selector::Any => "Rongta printer",
+        Selector::Port(name) | Selector::Id(name) => name,
+    };
+    if target.is_simulated() {
+        return Facts {
+            printer: name.into(),
+            presence,
+            queues: Ok(Vec::new()),
+            ..simulated_facts(&demo_printers()[0], StatusFact::NotAsked)
+        };
+    }
+    let blocked = target.not_allowed();
+    Facts {
+        presence,
+        blocked_usb_ids: blocked.iter().map(|p| (p.vid, p.pid)).collect(),
+        ..diagnose::gather_missing(name)
     }
 }
 
@@ -248,15 +255,17 @@ pub(crate) fn doctor(cli: &Cli, target: &Target) -> Outcome {
         warning!("{notice}");
     }
     let mut list = Vec::new();
-    for facts in read_facts(cli, target, true)? {
+    let all = read_facts(cli, target, true)?;
+    for facts in &all {
+        let which = choice(target, facts, all.len() > 1);
         out!("{}", facts.printer);
-        let findings = diagnose::diagnose(&facts);
+        let findings = diagnose::diagnose(facts);
         for advice in &findings {
-            print_advice(advice);
+            print_advice(advice, &which);
         }
         list.push(object! {
             "printer" => &facts.printer,
-            "findings" => findings.iter().map(advice_json).collect::<Vec<_>>(),
+            "findings" => findings.iter().map(|advice| advice_json(advice, &which)).collect::<Vec<_>>(),
         });
     }
     output::document(object! { "printers" => list });
@@ -271,39 +280,52 @@ fn severity(advice: &Advice) -> &'static str {
     }
 }
 
-fn print_advice(advice: &Advice) {
+fn print_advice(advice: &Advice, which: &str) {
     out!("  {}: {}", severity(advice), advice.title);
     for text in [&advice.explanation, &advice.action] {
         if !text.is_empty() {
             out!("    {text}");
         }
     }
-    if let Some(command) = advice.fix.as_ref().and_then(fix_command) {
+    if let Some(command) = advice.fix.as_ref().and_then(|fix| fix_command(fix, which)) {
         out!("    Command: {command}");
     }
 }
 
-fn advice_json(advice: &Advice) -> Json {
+fn advice_json(advice: &Advice, which: &str) -> Json {
     object! {
         "severity" => severity(advice),
         "code" => advice.code,
         "title" => &advice.title,
         "explanation" => &advice.explanation,
         "action" => &advice.action,
-        "command" => advice.fix.as_ref().and_then(fix_command),
+        "command" => advice.fix.as_ref().and_then(|fix| fix_command(fix, which)),
         "needs_administrator" => advice.fix.as_ref().is_some_and(Fix::needs_admin),
     }
 }
 
-/// The command that does what a button of the GUI offers.
-fn fix_command(fix: &Fix) -> Option<String> {
+/// The option that chooses the printer of `facts` again, with a space in
+/// front. Empty when a command finds the printer without it.
+fn choice(target: &Target, facts: &Facts, several: bool) -> String {
+    match target {
+        Target::Host(address) => format!(" --host {address}"),
+        _ if several || target.selector().is_explicit() => {
+            format!(" --port \"{}\"", facts.printer)
+        }
+        _ => String::new(),
+    }
+}
+
+/// The command that does what a button of the GUI offers. `which` chooses
+/// the printer.
+fn fix_command(fix: &Fix, which: &str) -> Option<String> {
     let job = |action: &str, queue: &str, id: u32| {
         Some(format!("wrongta-tool jobs {action} {id} \"{queue}\""))
     };
     match fix {
         // Running the same command again is no news.
         Fix::Refresh => None,
-        Fix::QueryStatus => Some("wrongta-tool status".into()),
+        Fix::QueryStatus => Some(format!("wrongta-tool status{which}")),
         Fix::AllowUsbId(vid, pid) => Some(format!(
             "wrongta-tool usb-ids add {}",
             rongta_usb::usb_ids::format_usb_id((*vid, *pid))
@@ -311,7 +333,7 @@ fn fix_command(fix: &Fix) -> Option<String> {
         Fix::AddQueue => Some("wrongta-tool install".into()),
         Fix::CancelJob { queue, id } => job("cancel", queue, *id),
         Fix::ResumeJob { queue, id } => job("resume", queue, *id),
-        Fix::PrintTestPage => Some("wrongta-tool test".into()),
+        Fix::PrintTestPage => Some(format!("wrongta-tool test{which}")),
     }
 }
 
@@ -400,7 +422,7 @@ mod tests {
             Fix::ResumeJob { queue, id: 7 },
             Fix::PrintTestPage,
         ] {
-            let Some(command) = fix_command(&fix) else {
+            let Some(command) = fix_command(&fix, " --port \"RongtaUSB PORT:SN-1\"") else {
                 continue;
             };
             let words: Vec<&str> = command
@@ -418,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_healthy_simulated_printer_gives_no_alarm() {
-        let printer = &rongta_app::sim::demo_printers()[0];
+        let printer = &demo_printers()[0];
         let facts = simulated_facts(printer, StatusFact::NotAsked);
         let verdict = monitor::evaluate(&facts, &Limits::default());
         assert_eq!(verdict.health, Health::Ok, "{verdict:?}");

@@ -47,7 +47,7 @@ pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
         if names.len() > 1 {
             out!("queue {name:?}:");
         }
-        let mut result = OneQueue::default();
+        let mut result = QueueResult::default();
         let outcome = one_queue(name, &task, scope, &mut result);
         list.push(result.json(name, outcome.as_ref().err()));
         if let Err(e) = outcome {
@@ -174,7 +174,7 @@ pub(super) fn plan_json(name: &str, plan: &QueuePlan) -> Json {
 }
 
 /// Write a plan. An error also says what was left out.
-pub(super) fn apply_plan(name: &str, plan: &QueuePlan, result: &mut OneQueue) -> Result<(), String> {
+pub(super) fn apply_plan(name: &str, plan: &QueuePlan, result: &mut QueueResult) -> Result<(), String> {
     if !plan.is_empty() {
         let done = backup::restore_queue(name, plan)?;
         if let Some(report) = done.properties {
@@ -199,7 +199,7 @@ pub(super) fn apply_plan(name: &str, plan: &QueuePlan, result: &mut OneQueue) ->
 
 /// What is known about one queue after a command, as far as it came.
 #[derive(Default)]
-pub(super) struct OneQueue {
+pub(super) struct QueueResult {
     ticket: Option<QueueSettings>,
     props: Option<PrinterProps>,
     /// (id, before, after) of settings that Windows changed on its own.
@@ -214,7 +214,7 @@ fn one_queue(
     name: &str,
     task: &Task<'_>,
     scope: Scope,
-    result: &mut OneQueue,
+    result: &mut QueueResult,
 ) -> Result<(), String> {
     let wanted = match task {
         Task::Set(wanted) => wanted,
@@ -263,7 +263,7 @@ fn one_queue(
     result.all_taken()
 }
 
-impl OneQueue {
+impl QueueResult {
     fn all_taken(&self) -> Result<(), String> {
         if self.not_taken.is_empty() {
             Ok(())
@@ -498,7 +498,7 @@ mod tests {
             properties: Vec::new(),
             for_all_users_only: vec![change],
         };
-        let mut result = OneQueue::default();
+        let mut result = QueueResult::default();
         let error = apply_plan("Till", &plan, &mut result).unwrap_err();
         assert!(error.contains("Cash drawer") && error.contains("--all-users"), "{error}");
         let json = plan_json("Till", &plan).to_string();

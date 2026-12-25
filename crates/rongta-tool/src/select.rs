@@ -71,23 +71,40 @@ fn id_matches(p: &UsbPrinter, wanted: &str, parsed: Option<&DeviceId>) -> bool {
     }
 }
 
+/// Why no printer was chosen.
+enum Refusal {
+    /// The printer is not connected.
+    Missing(String),
+    /// More than one printer can be meant.
+    Unclear(String),
+}
+
 /// Index of the printer `selector` addresses in `printers`. Every error has
 /// the kind [`Kind::NoPrinter`].
 pub fn select_index(printers: &[UsbPrinter], selector: Selector<'_>) -> Outcome<usize> {
-    find_index(printers, selector).map_err(|message| Failure::new(Kind::NoPrinter, message))
+    find_index(printers, selector).map_err(|refusal| {
+        let (Refusal::Missing(message) | Refusal::Unclear(message)) = refusal;
+        Failure::new(Kind::NoPrinter, message)
+    })
 }
 
-fn find_index(printers: &[UsbPrinter], selector: Selector<'_>) -> Result<usize, String> {
+/// Whether the printer that `selector` addresses is not connected. False
+/// when there is one, and also when several can be meant.
+pub fn is_missing(printers: &[UsbPrinter], selector: Selector<'_>) -> bool {
+    matches!(find_index(printers, selector), Err(Refusal::Missing(_)))
+}
+
+fn find_index(printers: &[UsbPrinter], selector: Selector<'_>) -> Result<usize, Refusal> {
     let all: Vec<&UsbPrinter> = printers.iter().collect();
     let matches: Vec<usize> = match selector {
         Selector::Any => {
             return match printers.len() {
-                0 => Err("no USB printer found".into()),
+                0 => Err(Refusal::Missing("no USB printer found".into())),
                 1 => Ok(0),
-                n => Err(format!(
+                n => Err(Refusal::Unclear(format!(
                     "{n} printers connected, select one with --port or --id:{}",
                     candidate_list(&all)
-                )),
+                ))),
             };
         }
         Selector::Port(port) => {
@@ -95,11 +112,11 @@ fn find_index(printers: &[UsbPrinter], selector: Selector<'_>) -> Result<usize, 
                 .filter(|&i| printers[i].port_name == port)
                 .collect();
             if matches.is_empty() {
-                return Err(format!(
+                return Err(Refusal::Missing(format!(
                     "no printer for port {port:?}{}{}",
                     port_hint(printers, port),
                     connected_suffix(&all)
-                ));
+                )));
             }
             matches
         }
@@ -126,33 +143,33 @@ fn find_index(printers: &[UsbPrinter], selector: Selector<'_>) -> Result<usize, 
                     })
                     .collect();
                 if !sharing.is_empty() {
-                    return Err(format!(
+                    return Err(Refusal::Unclear(format!(
                         "{} printers report the serial of {wanted:?} (letter case is ignored); \
                          select one by its USB instance instead:{}",
                         sharing.len(),
                         candidate_list(&sharing)
-                    ));
+                    )));
                 }
-                return Err(format!(
+                return Err(Refusal::Missing(format!(
                     "no printer with identity {wanted:?}{}",
                     connected_suffix(&all)
-                ));
+                )));
             }
             matches
         }
     };
     match matches.as_slice() {
         &[index] => match silent_twin(printers, index, selector) {
-            Some(message) => Err(message),
+            Some(message) => Err(Refusal::Unclear(message)),
             None => Ok(index),
         },
         _ => {
             let ambiguous: Vec<&UsbPrinter> = matches.iter().map(|&i| &printers[i]).collect();
-            Err(format!(
+            Err(Refusal::Unclear(format!(
                 "{} printers match; select one by its USB instance:{}",
                 ambiguous.len(),
                 candidate_list(&ambiguous)
-            ))
+            )))
         }
     }
 }
@@ -340,6 +357,12 @@ mod tests {
             select_index(&printers, Selector::Id("instance:5&1&0&2")),
             Ok(1)
         );
+        // Both are connected, so nobody is told to look for a cable.
+        let missing = |selector| is_missing(&printers, selector);
+        assert!(!missing(Selector::Id("serial:0000")) && !missing(Selector::Any));
+        assert!(!missing(Selector::Id("instance:5&1&0&2")));
+        assert!(missing(Selector::Id("serial:0001")) && missing(Selector::Port("USB001")));
+        assert!(is_missing(&[], Selector::Any));
     }
 
     #[test]
