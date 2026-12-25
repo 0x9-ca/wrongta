@@ -7,7 +7,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
@@ -51,6 +51,13 @@ pub trait Connection {
     fn drain_input_with_timeout(&mut self, _timeout: Duration) -> Result<usize, String> {
         self.drain_input()
     }
+
+    /// Check again that no print job uses the printer. Windows jobs do not
+    /// take the device lock, so one can start after the connection was
+    /// opened. The default does nothing.
+    fn check_idle(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Device access used by [`App`]. The real implementation is [`UsbBackend`];
@@ -89,8 +96,11 @@ pub trait Backend {
 /// Wrongta programs. Windows printing does not take this lock, so
 /// the backend blocks access during active jobs. While a job waits for
 /// the printer to recover, only real-time status requests can proceed.
-/// A job that starts after the check can still interleave with commands.
-/// The backend verifies the selected device's identity while the handle is open.
+/// The queue is checked before the device is opened, for a quick answer, and
+/// again as the last step, because verifying the identity in between can take
+/// seconds. A job that starts after the last check can still interleave with
+/// commands. The backend verifies the selected device's identity while the
+/// handle is open.
 pub struct UsbBackend;
 
 /// Number of reads [`UsbConnection::drain_input`] issues at most.
@@ -130,6 +140,9 @@ struct UsbConnection {
     // Field order matters: the handle is closed before the lock is released.
     conn: rongta_usb::Connection,
     _lock: DeviceLock,
+    /// The record of the device as it was when the handle was opened.
+    printer: UsbPrinter,
+    status_only: bool,
 }
 
 impl Connection for UsbConnection {
@@ -183,6 +196,10 @@ impl Connection for UsbConnection {
         }
         Ok(total)
     }
+
+    fn check_idle(&mut self) -> Result<(), String> {
+        spooler::check_idle(&self.printer, self.status_only)
+    }
 }
 
 impl Backend for UsbBackend {
@@ -221,25 +238,57 @@ impl UsbBackend {
         let lock = DeviceLock::for_printer(printer, timeout).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 format!(
-                    "{port} is busy because another Wrongta program is using it. Try again when it \
-                     has finished."
+                    "{port} is busy because another Wrongta program is using it, possibly in \
+                     another signed-in user's session. Try again when it has finished."
                 )
             } else {
                 format!("cannot lock {port}: {e}")
             }
         })?;
-        spooler::check_idle(printer, status_only)?;
-        let mut conn = rongta_usb::Connection::open_printer(printer)
-            .map_err(|e| format!("cannot open {port}: {e}"))?;
+        let (mut conn, printer) = open_in_order(
+            printer,
+            |printer| spooler::check_idle(printer, status_only),
+            || {
+                rongta_usb::Connection::open_printer(printer)
+                    .map_err(|e| format!("cannot open {port}: {e}"))
+            },
+            || {
+                rongta_usb::enumerate()
+                    .map_err(|e| format!("cannot verify the identity of {port}: {e}"))
+            },
+        )?;
         conn.set_timeout(timeout);
-        // Check after opening: the handle now pins the device, so a device
-        // that still answers with the expected identity at this path is the
-        // one the handle refers to.
-        let current = rongta_usb::enumerate()
-            .map_err(|e| format!("cannot verify the identity of {port}: {e}"))?;
-        check_identity(printer, &current)?;
-        Ok(Box::new(UsbConnection { conn, _lock: lock }))
+        Ok(Box::new(UsbConnection {
+            conn,
+            _lock: lock,
+            printer,
+            status_only,
+        }))
     }
+}
+
+/// The steps of [`UsbBackend::open_checked`] once the device lock is held.
+/// Returns the connection and the current record of the device.
+fn open_in_order<C>(
+    printer: &UsbPrinter,
+    check_idle: impl Fn(&UsbPrinter) -> Result<(), String>,
+    open: impl FnOnce() -> Result<C, String>,
+    enumerate: impl FnOnce() -> Result<Vec<UsbPrinter>, String>,
+) -> Result<(C, UsbPrinter), String> {
+    check_idle(printer)?;
+    let conn = open()?;
+    // Check after opening: the handle now pins the device, so a device
+    // that still answers with the expected identity at this path is the
+    // one the handle refers to.
+    let mut now = same_device(printer, &enumerate()?)?.clone();
+    // Windows can have given the printer another USB port, and with it
+    // another queue, since the last refresh. Reading the number can also
+    // fail for a moment, and then the cached one is the best there is.
+    if now.usb_port.is_none() {
+        now.usb_port.clone_from(&printer.usb_port);
+    }
+    check_idle(&now)?;
+    Ok((conn, now))
 }
 
 /// Check that the device enumerated at `expected.path` still has the
@@ -250,6 +299,14 @@ impl UsbBackend {
 /// same path. Writing to it would send settings meant for one printer to
 /// another.
 pub fn check_identity(expected: &UsbPrinter, current: &[UsbPrinter]) -> Result<(), String> {
+    same_device(expected, current).map(drop)
+}
+
+/// The record in `current` of the device that [`check_identity`] accepts.
+fn same_device<'a>(
+    expected: &UsbPrinter,
+    current: &'a [UsbPrinter],
+) -> Result<&'a UsbPrinter, String> {
     let key = rongta_usb::normalize_device_key(&expected.path);
     let found = current
         .iter()
@@ -266,15 +323,27 @@ pub fn check_identity(expected: &UsbPrinter, current: &[UsbPrinter]) -> Result<(
             found.port_name, expected.port_name
         ));
     }
-    Ok(())
+    Ok(found)
 }
 
 /// One line in the activity log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Two entries are equal when kind and message are; the time is not compared.
+#[derive(Debug, Clone)]
 pub struct LogEntry {
     pub kind: LogKind,
     pub message: String,
+    /// When the entry was made.
+    pub time: SystemTime,
 }
+
+impl PartialEq for LogEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
+}
+
+impl Eq for LogEntry {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogKind {
@@ -286,36 +355,82 @@ pub enum LogKind {
 }
 
 impl LogEntry {
-    pub fn info(message: impl Into<String>) -> Self {
+    fn new(kind: LogKind, message: String) -> Self {
         LogEntry {
-            kind: LogKind::Info,
-            message: message.into(),
+            kind,
+            message,
+            time: SystemTime::now(),
         }
+    }
+    pub fn info(message: impl Into<String>) -> Self {
+        Self::new(LogKind::Info, message.into())
     }
     pub fn success(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Success,
-            message: message.into(),
-        }
+        Self::new(LogKind::Success, message.into())
     }
     pub fn error(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Error,
-            message: message.into(),
-        }
+        Self::new(LogKind::Error, message.into())
     }
     pub fn sent(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Sent,
-            message: message.into(),
-        }
+        Self::new(LogKind::Sent, message.into())
     }
     pub fn received(message: impl Into<String>) -> Self {
-        LogEntry {
-            kind: LogKind::Received,
-            message: message.into(),
-        }
+        Self::new(LogKind::Received, message.into())
     }
+
+    /// The time of day as text, see [`time_text`].
+    pub fn time_text(&self) -> String {
+        time_text(self.time)
+    }
+}
+
+/// The time of day of `time` as `14:03:27`, in the user's time zone on
+/// Windows and as UTC (`14:03:27 UTC`) elsewhere.
+pub fn time_text(time: SystemTime) -> String {
+    #[cfg(windows)]
+    if let Some(text) = local_time_text(time) {
+        return text;
+    }
+    utc_time_text(time)
+}
+
+/// `time` in 100 ns units since 1601-01-01 UTC, the FILETIME of Windows.
+#[cfg(any(windows, test))]
+fn filetime_ticks(time: SystemTime) -> Option<u64> {
+    const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let secs = since.as_secs().checked_add(UNIX_EPOCH_SECS)?;
+    secs.checked_mul(10_000_000)?
+        .checked_add(u64::from(since.subsec_nanos() / 100))
+}
+
+#[cfg(windows)]
+fn local_time_text(time: SystemTime) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    let ticks = filetime_ticks(time)?;
+    let filetime = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: All pointers are to live structures of the declared types. A
+    // null time zone means the one Windows currently uses.
+    let ok = unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    ok.then(|| format!("{:02}:{:02}:{:02}", local.wHour, local.wMinute, local.wSecond))
+}
+
+fn utc_time_text(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (hours, minutes) = (secs / 3600 % 24, secs / 60 % 60);
+    format!("{hours:02}:{minutes:02}:{:02} UTC", secs % 60)
 }
 
 /// Formatting for a quick text/logo test page.
@@ -349,6 +464,26 @@ impl Default for TestPage {
 }
 
 impl TestPage {
+    /// Refuse text that would not print as written. [`TestPage::encode`]
+    /// sends the bytes of the text, and the printer reads everything but
+    /// ASCII in its own code page.
+    pub fn check(&self) -> Result<(), String> {
+        let text = [&self.title, &self.subtitle, &self.body];
+        let printable = |c: &char| matches!(c, ' '..='~' | '\t' | '\r' | '\n');
+        match text.iter().flat_map(|t| t.chars()).find(|c| !printable(c)) {
+            None => Ok(()),
+            Some(c) if c.is_control() => Err(format!(
+                "The test page cannot print the control character U+{:04X}. Remove it from the \
+                 text.",
+                u32::from(c)
+            )),
+            Some(c) => Err(format!(
+                "The test page can only print plain ASCII characters, so {c:?} would come out as \
+                 something else. Replace it in the text."
+            )),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut esc = EscPos::new();
         esc.init();
@@ -380,6 +515,8 @@ pub struct App {
     pub selected: Option<usize>,
     pub status: Option<StatusReport>,
     pub status_raw: Option<[Option<u8>; 4]>,
+    /// When [`App::status_raw`] was read.
+    pub status_at: Option<SystemTime>,
     pub settings: PrinterSettings,
     pub settings_dir: PathBuf,
     pub log: Vec<LogEntry>,
@@ -423,6 +560,7 @@ impl App {
             selected: None,
             status: None,
             status_raw: None,
+            status_at: None,
             settings: PrinterSettings::default(),
             settings_dir: settings_dir.into(),
             log: vec![LogEntry::info("Ready")],
@@ -572,6 +710,7 @@ impl App {
     fn clear_status(&mut self) {
         self.status = None;
         self.status_raw = None;
+        self.status_at = None;
     }
 
     /// Select a printer and load its stored settings.
@@ -873,12 +1012,40 @@ impl App {
         backend.open_with_timeout(&printer, self.timeout)
     }
 
+    /// Send `data` to the selected printer in one write.
+    ///
+    /// Refused before the printer is opened: no data at all, and data that
+    /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
+    /// searched for further on, where it can be part of an image.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
-        // 1F 77 is Wi-Fi on other models and "76 mm paper mode" on the RP332.
-        rongta_escpos::rp332::check_frame(data).map_err(|e| e.to_string())?;
+        if data.is_empty() {
+            return Err("There is nothing to send.".into());
+        }
+        let mut command = data;
+        while let Some(rest) = command.strip_prefix(b"\x1B@") {
+            command = rest;
+        }
+        // 1F 77 is the Wi-Fi command, or the 76 mm paper mode, of other models.
+        rongta_escpos::rp332::check_frame(command).map_err(|e| e.to_string())?;
         let mut conn = self.open(backend)?;
-        conn.write_all(data)
-            .map_err(|e| format!("write failed: {e}"))?;
+        // The timeout covers the whole write, and once the printer's buffer
+        // is full a tall image is accepted only as fast as it prints. Data
+        // below 16 KiB keeps exactly the configured timeout.
+        let extra = Duration::from_secs((data.len() / (16 * 1024)) as u64);
+        if !extra.is_zero() {
+            conn.set_timeout(self.timeout.saturating_add(extra));
+        }
+        conn.write_all(data).map_err(|e| {
+            if extra.is_zero() {
+                format!("write failed: {e}")
+            } else {
+                format!(
+                    "write failed: {}. The printer may still be waiting for image data. Switch it \
+                     off and on before anything else is printed.",
+                    e.trim_end_matches('.')
+                )
+            }
+        })?;
         self.log.push(LogEntry::sent(format_hex(data)));
         Ok(())
     }
@@ -930,6 +1097,10 @@ impl App {
                 "{NOT_READY} The printer is offline."
             )));
         }
+        // The answer can take seconds, in which a print job can start. Its
+        // data would end up in the images.
+        conn.check_idle()
+            .map_err(|cause| StoredLogoError::NotSent(format!("{NOT_READY} {cause}")))?;
 
         // Allow a longer write timeout because Rongta's RP80 command set says
         // the printer stays busy while storing images and may restart afterward.
@@ -976,6 +1147,7 @@ impl App {
     }
 
     pub fn print_test(&mut self, backend: &mut dyn Backend) -> Result<(), String> {
+        self.test_page.check()?;
         let data = self.test_page.encode();
         self.write(backend, &data)
     }
@@ -1029,8 +1201,16 @@ impl App {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            conn.write_all(f)
-                .map_err(|e| format!("write failed: {e}"))?;
+            conn.write_all(f).map_err(|e| match i {
+                0 => format!("write failed: {e}"),
+                _ => format!(
+                    "Frame {} of {} failed after {i} were sent: {}. The group is only partly \
+                     applied. Apply it again.",
+                    i + 1,
+                    frames.len(),
+                    e.trim_end_matches('.')
+                ),
+            })?;
             self.log.push(LogEntry::sent(format_hex(f)));
         }
         Ok(())
@@ -1055,8 +1235,9 @@ impl App {
         self.write(backend, esc.as_bytes())
     }
 
-    /// Ask for the cutter count and mileage (`1F 1B 1F 19 00 02`). The
-    /// reply layout was not traced, so the raw answer is logged as hex.
+    /// Ask for the cutter count and mileage (`1F 1B 1F 19 00 02`). Returns
+    /// the raw answer and logs it as hex, with its values when
+    /// [`parse_cutter_counter`] finds any.
     pub fn query_cutter_counter(&mut self, backend: &mut dyn Backend) -> Result<Vec<u8>, String> {
         let frame = rongta_escpos::rp332::cutter_counter_query();
         let mut conn = self.open(backend)?;
@@ -1065,7 +1246,16 @@ impl App {
             .query(&frame, self.timeout)
             .map_err(|e| format!("query failed: {e}"))?;
         self.log.push(LogEntry::sent(format_hex(&frame)));
-        self.log.push(LogEntry::received(format_hex(&reply)));
+        if reply.is_empty() {
+            return Err("The printer sent no cutter count.".into());
+        }
+        self.log.push(LogEntry::received(hex_text(&reply)));
+        if let Some((cuts, metres)) = parse_cutter_counter(&reply) {
+            self.log.push(LogEntry::info(format!(
+                "Cutter count: {cuts} cuts, {metres:.2} m of paper. The meaning of the answer is \
+                 not confirmed on the RP332, so compare it with the self-test page."
+            )));
+        }
         Ok(reply)
     }
 
@@ -1073,9 +1263,12 @@ impl App {
     ///
     /// Each request is sent after discarding pending input, and its answer
     /// must be exactly one byte with the fixed bit pattern of a `DLE EOT`
-    /// answer; anything else is retried once. The raw bytes that were
-    /// received are kept in [`App::status_raw`]. The decoded report is
-    /// stored and returned only when all four registers answered.
+    /// answer; anything else is retried once, and the next register is read
+    /// all the same. A timeout or another I/O error ends the query: all four
+    /// answers look alike, so a late one would be taken for the answer of
+    /// the next register. The raw bytes that were received are kept in
+    /// [`App::status_raw`]. The decoded report is stored and returned only
+    /// when all four registers answered.
     pub fn query_status(&mut self, backend: &mut dyn Backend) -> Result<StatusReport, String> {
         let mut conn = backend.open_for_status(self.require_printer()?, self.timeout)?;
         let mut report = StatusReport::default();
@@ -1094,14 +1287,18 @@ impl App {
                         _ => report.paper = PaperStatus::parse(byte).unwrap_or_default(),
                     }
                 }
-                Err(e) => {
-                    let msg = format!("status request {request} failed: {e}");
+                Err(failure) => {
+                    let msg = format!("status request {request} failed: {failure}");
                     self.log.push(LogEntry::error(msg.clone()));
                     failures.push(msg);
+                    if matches!(failure, StatusFailure::Io(_)) {
+                        break;
+                    }
                 }
             }
         }
         self.status_raw = Some(raw);
+        self.status_at = Some(SystemTime::now());
         if !failures.is_empty() {
             self.status = None;
             let msg = failures.join("; ");
@@ -1141,19 +1338,37 @@ impl App {
     }
 }
 
+/// Sent bytes as hex for the log, with the prefix `TX`.
 pub fn format_hex(data: &[u8]) -> String {
-    let mut out = String::from("TX ");
-    for (i, b) in data.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(&format!("{b:02X}"));
-        if out.len() > 160 {
-            out.push_str(" ...");
-            break;
-        }
+    format!("TX {}", hex_text(data))
+}
+
+/// Bytes as hex for the log, `1B 40 0A`. Longer data ends with ` ...` after
+/// the first 53 bytes.
+pub fn hex_text(data: &[u8]) -> String {
+    const MOST: usize = 53;
+    let mut out = data
+        .iter()
+        .take(MOST)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if data.len() > MOST {
+        out.push_str(" ...");
     }
     out
+}
+
+/// The number of cuts and the paper mileage in metres in an answer to the
+/// cutter counter query. `None` when the answer has no such values.
+///
+/// The layout (cuts in bytes 6 to 9, metres as a 32-bit float in bytes 10 to
+/// 13, both big-endian) was read from the code of Rongta's PrinterTool
+/// V2.59.0. It has not been compared with a real answer.
+pub fn parse_cutter_counter(reply: &[u8]) -> Option<(u32, f32)> {
+    let cuts = u32::from_be_bytes(*reply.get(6..)?.first_chunk()?);
+    let metres = f32::from_be_bytes(*reply.get(10..)?.first_chunk()?);
+    (metres.is_finite() && metres >= 0.0).then_some((cuts, metres))
 }
 
 /// How often one status register is requested before giving up on an
@@ -1256,26 +1471,44 @@ fn wait_for_logo_status(
     })
 }
 
+/// Why a status register was not read.
+enum StatusFailure {
+    /// Nothing arrived, so an answer can still come.
+    Io(String),
+    /// Something else than a status answer arrived.
+    Invalid(String),
+}
+
+impl std::fmt::Display for StatusFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(message) | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Send `DLE EOT request` and return the validated answer byte.
 fn query_status_register(
     conn: &mut dyn Connection,
     request: u8,
     timeout: Duration,
-) -> Result<u8, String> {
+) -> Result<u8, StatusFailure> {
     let mut esc = EscPos::new();
     esc.status_request(request);
     let mut last = String::new();
     for _ in 0..STATUS_ATTEMPTS {
         // A late answer to an earlier, timed-out request or an automatic
         // status packet would otherwise be read as this request's answer.
-        conn.drain_input()?;
-        let answer = conn.query(esc.as_bytes(), timeout)?;
+        conn.drain_input().map_err(StatusFailure::Io)?;
+        let answer = conn
+            .query(esc.as_bytes(), timeout)
+            .map_err(StatusFailure::Io)?;
         match validate_status_answer(&answer) {
             Ok(byte) => return Ok(byte),
             Err(e) => last = e,
         }
     }
-    Err(last)
+    Err(StatusFailure::Invalid(last))
 }
 
 /// A `DLE EOT` answer is exactly one byte with the fixed status bits.
@@ -1303,30 +1536,37 @@ fn hex_list(data: &[u8]) -> String {
 /// Parse whitespace/comma separated hex bytes, e.g. `"1b 40,0a"` or
 /// `"1B400A"`.
 ///
-/// Only ASCII hex digits are accepted (no signs, no `0x` prefixes); every
-/// byte is two digits.
+/// Only ASCII hex digits are accepted (no signs, no `0x` prefixes). Every
+/// byte is two digits, and a separator cannot stand inside a byte: `"1B 4 1"`
+/// is an error and not `1B 41`, which would be another command.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    let mut digits = Vec::with_capacity(s.len());
+    let separator = |c: char| c.is_whitespace() || c == ',';
     for (pos, c) in s.chars().enumerate() {
-        if c.is_whitespace() || c == ',' {
-            continue;
+        // Accepts only ASCII 0-9, a-f and A-F.
+        if !separator(c) && !c.is_ascii_hexdigit() {
+            return Err(format!("invalid hex digit {c:?} at position {}", pos + 1));
         }
-        // `to_digit(16)` accepts only ASCII 0-9, a-f and A-F.
-        let digit = c
-            .to_digit(16)
-            .ok_or_else(|| format!("invalid hex digit {c:?} at position {}", pos + 1))?;
-        // A hex digit is < 16, so it fits in a u8.
-        digits.push(digit as u8);
     }
-    if digits.len() % 2 != 0 {
-        return Err("hex input must have an even number of digits".into());
+    // A hex digit is < 16, so it fits in a u8.
+    let value = |digit: u8| char::from(digit).to_digit(16).unwrap_or(0) as u8;
+    let mut bytes = Vec::with_capacity(s.len() / 2);
+    let mut position = 1;
+    for group in s.split(separator) {
+        let (pairs, rest) = group.as_bytes().as_chunks::<2>();
+        if let [last] = rest {
+            let shown: String = group.chars().take(12).collect();
+            let more = if shown.len() < group.len() { "..." } else { "" };
+            return Err(format!(
+                "\"{shown}{more}\" at position {position} has an odd number of digits; write every \
+                 byte with two digits, such as 0{}",
+                char::from(*last)
+            ));
+        }
+        bytes.extend(pairs.iter().map(|[hi, lo]| (value(*hi) << 4) | value(*lo)));
+        // The group and the separator after it, both counted in characters.
+        position += group.len() + 1;
     }
-    Ok(digits
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[hi, lo]| (hi << 4) | lo)
-        .collect())
+    Ok(bytes)
 }
 
 /// Longest readable part of a settings file name.
@@ -1851,6 +2091,10 @@ struct MockDevice {
     pending: usize,
     drains: usize,
     timeouts: Vec<Duration>,
+    /// Successful writes before the next one fails.
+    writes_until_failure: Option<usize>,
+    /// A print job starts after the connection was opened.
+    late_job: bool,
 }
 
 /// Backend used by tests: a fixed printer list and an in-memory device.
@@ -1896,7 +2140,7 @@ impl Connection for MockConnection {
         if dev.busy_after_write {
             dev.busy = true;
         }
-        if dev.fail_write {
+        if dev.fail_write || dev.writes_until_failure.is_some_and(|n| dev.writes > n) {
             return Err("The device disconnected.".into());
         }
         dev.written.extend_from_slice(data);
@@ -1924,6 +2168,12 @@ impl Connection for MockConnection {
         let mut dev = self.device.borrow_mut();
         dev.drains += 1;
         Ok(std::mem::take(&mut dev.pending))
+    }
+    fn check_idle(&mut self) -> Result<(), String> {
+        if self.device.borrow().late_job {
+            return Err("The print queue is busy.".into());
+        }
+        Ok(())
     }
 }
 
@@ -3104,6 +3354,19 @@ mod tests {
     }
 
     #[test]
+    fn query_status_stops_at_a_timeout() {
+        let (mut app, mut backend) = app_with_one("status-timeout");
+        backend.answer(&[HEALTHY]);
+        let err = app.query_status(&mut backend).unwrap_err();
+        assert_eq!(err, "status request 2 failed: timed out reading from printer");
+        // Nothing else is asked, so a late answer cannot be misfiled.
+        assert_eq!(backend.written(), [16, 4, 1, 16, 4, 2]);
+        assert_eq!(app.status_raw, Some([Some(HEALTHY), None, None, None]));
+        assert_eq!(app.status, None);
+        assert!(app.status_at.is_some());
+    }
+
+    #[test]
     fn status_answer_validation() {
         assert_eq!(validate_status_answer(&[0x12]), Ok(0x12));
         assert!(validate_status_answer(&[]).is_err());
@@ -3117,8 +3380,97 @@ mod tests {
         assert_eq!(parse_hex("1b 40,0a").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert_eq!(parse_hex("1B400A").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert_eq!(parse_hex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(parse_hex(" 1B40  0A\n").unwrap(), vec![0x1B, 0x40, 0x0A]);
         assert!(parse_hex("1b4").is_err());
         assert!(parse_hex("zz").is_err());
+        // Digits are never joined across a separator.
+        for text in ["1B 4 1", "1 2 3 4", "0,1,2,3", "1B400 A", "1b 4 0"] {
+            assert!(parse_hex(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            parse_hex("1B, 4 1").unwrap_err(),
+            "\"4\" at position 5 has an odd number of digits; write every byte with two digits, \
+             such as 04"
+        );
+        let long = parse_hex(&"a".repeat(10_001)).unwrap_err();
+        assert!(long.contains("\"aaaaaaaaaaaa...\" at position 1"), "{long}");
+    }
+
+    #[test]
+    fn hex_text_marks_only_what_it_cuts() {
+        assert_eq!(hex_text(&[]), "");
+        assert_eq!(format_hex(&[0x1B, 0x40]), "TX 1B 40");
+        assert_eq!(hex_text(&[0xAB; 53]), ["AB"; 53].join(" "));
+        assert_eq!(hex_text(&[0xAB; 54]), ["AB"; 53].join(" ") + " ...");
+    }
+
+    #[test]
+    fn nothing_to_send_is_an_error() {
+        let (mut app, mut backend) = app_with_one("empty-send");
+        for hex in ["", " , "] {
+            assert!(app.send_hex(&mut backend, hex).is_err());
+        }
+        assert!(app.send_text(&mut backend, "").is_err());
+        assert_eq!(backend.opened, 0);
+    }
+
+    #[test]
+    fn the_test_page_refuses_text_it_would_garble() {
+        let (mut app, mut backend) = app_with_one("test-page");
+        for (text, named) in [("Caf\u{e9}", "'\u{e9}'"), ("5 \u{20ac}", "'\u{20ac}'"), ("\x1F\x77", "U+001F")] {
+            app.test_page.body = text.into();
+            let err = app.print_test(&mut backend).unwrap_err();
+            assert!(err.contains(named), "{err}");
+        }
+        assert_eq!(backend.opened, 0);
+        app.test_page = TestPage::default();
+        app.print_test(&mut backend).unwrap();
+        assert_eq!(backend.written(), TestPage::default().encode());
+    }
+
+    #[test]
+    fn cutter_answers_are_decoded_and_logged() {
+        let mut reply = vec![0u8; 14];
+        reply[6..10].copy_from_slice(&1234u32.to_be_bytes());
+        reply[10..].copy_from_slice(&56.78f32.to_be_bytes());
+        assert_eq!(parse_cutter_counter(&reply), Some((1234, 56.78)));
+        assert_eq!(parse_cutter_counter(&reply[..13]), None);
+        let mut odd = reply.clone();
+        for metres in [f32::NAN, f32::INFINITY, -1.0] {
+            odd[10..].copy_from_slice(&metres.to_be_bytes());
+            assert_eq!(parse_cutter_counter(&odd), None);
+        }
+
+        let (mut app, mut backend) = app_with_one("cutter");
+        backend.answer(&reply);
+        assert_eq!(app.query_cutter_counter(&mut backend).unwrap(), reply);
+        let last: Vec<&str> = app.log.iter().rev().take(3).map(|e| &*e.message).collect();
+        assert!(last[0].starts_with("Cutter count: 1234 cuts, 56.78 m"), "{last:?}");
+        assert_eq!(last[1], hex_text(&reply));
+        assert_eq!(last[2], "TX 1F 1B 1F 19 00 02");
+        // An empty answer is not a success.
+        backend.answer(&[]);
+        assert!(app.query_cutter_counter(&mut backend).is_err());
+        assert_eq!(app.log.last().unwrap().message, "TX 1F 1B 1F 19 00 02");
+    }
+
+    #[test]
+    fn log_entries_carry_their_time() {
+        let before = SystemTime::now();
+        let entry = LogEntry::sent("x");
+        assert!(entry.time >= before && entry.time <= SystemTime::now());
+        let later = LogEntry {
+            time: before + Duration::from_secs(60),
+            ..entry.clone()
+        };
+        assert_eq!(entry, later);
+        assert_ne!(entry, LogEntry::received("x"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 3_600 * 14 + 187);
+        assert_eq!(utc_time_text(time), "14:03:07 UTC");
+        assert_eq!(filetime_ticks(SystemTime::UNIX_EPOCH), Some(116_444_736_000_000_000));
+        let text = entry.time_text();
+        assert_eq!(text.split(':').count(), 3, "{text}");
+        assert_eq!(text.ends_with(" UTC"), !cfg!(windows), "{text}");
     }
 
     #[test]
@@ -3161,6 +3513,28 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_sent_group_says_so() {
+        let (mut app, mut backend) = app_with_one("partial-group");
+        let group = rongta_settings::ConfigGroup::ALL
+            .into_iter()
+            .find(|g| app.settings.group_frames(*g).is_ok_and(|f| f.len() > 1))
+            .unwrap();
+        let frames = app.settings.group_frames(group).unwrap();
+        backend.device.borrow_mut().writes_until_failure = Some(1);
+        let err = app.apply_group(&mut backend, group).unwrap_err();
+        let start = format!(
+            "Frame 2 of {} failed after 1 were sent: The device disconnected. The",
+            frames.len()
+        );
+        assert!(err.starts_with(&start), "{err}");
+        assert_eq!(backend.written(), frames[0]);
+
+        backend.device.borrow_mut().writes_until_failure = Some(0);
+        let err = app.apply_group(&mut backend, group).unwrap_err();
+        assert_eq!(err, "write failed: The device disconnected.");
+    }
+
+    #[test]
     fn print_stored_logo_sends_fs_p() {
         let (mut app, mut backend) = app_with_one("logo");
         assert!(app.print_stored_logo(&mut backend, 0).is_err());
@@ -3176,7 +3550,12 @@ mod tests {
         let (mut app, mut backend) = app_with_one("guard");
         assert!(app.send_hex(&mut backend, "1F 77 00").is_err());
         assert!(app.write(&mut backend, &[0x1F, 0x77, 0x01]).is_err());
+        assert!(app.send_hex(&mut backend, "1B 40 1F 77 01").is_err());
+        assert!(app.send_hex(&mut backend, "1B 40 1B 40 1F 77").is_err());
         assert!(backend.written().is_empty());
+        // Further on the pair can be image data.
+        app.send_hex(&mut backend, "1B 40 1D 76 30 00 02 00 01 00 1F 77")
+            .unwrap();
     }
 
     #[test]
@@ -3206,6 +3585,99 @@ mod tests {
         app.timeout = Duration::from_secs(20);
         app.initialize(&mut backend).unwrap();
         assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(20)]);
+    }
+
+    #[test]
+    fn a_large_write_gets_more_time_and_stays_one_write() {
+        let (mut app, mut backend) = app_with_one("large-write");
+        app.timeout = Duration::from_secs(3);
+        app.write(&mut backend, &vec![0; 16 * 1024 - 1]).unwrap();
+        assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(3)]);
+        backend.device.borrow_mut().timeouts.clear();
+        // An image of 8000 rows of 72 bytes.
+        app.write(&mut backend, &vec![0; 8000 * 72]).unwrap();
+        assert_eq!(
+            backend.device.borrow().timeouts,
+            [3, 3 + 35].map(Duration::from_secs)
+        );
+        assert_eq!(backend.device.borrow().writes, 2);
+
+        backend.device.borrow_mut().fail_write = true;
+        let err = app.write(&mut backend, &vec![0; 8000 * 72]).unwrap_err();
+        assert!(err.starts_with("write failed: The device disconnected. The printer may"), "{err}");
+        assert!(err.contains("off and on"), "{err}");
+        let err = app.initialize(&mut backend).unwrap_err();
+        assert_eq!(err, "write failed: The device disconnected.");
+    }
+
+    #[test]
+    fn the_queue_is_checked_again_with_the_current_usb_port() {
+        let cached = printer_at(Some("A"), "5&1&0&2");
+        let on = |usb_port: Option<&str>| UsbPrinter {
+            usb_port: usb_port.map(Into::into),
+            ..cached.clone()
+        };
+        // (cached port, enumerated port) and the ports checked in order.
+        for (before, after, checked) in [
+            (Some("USB001"), Some("USB001"), ["USB001", "USB001"]),
+            (Some("USB001"), Some("USB002"), ["USB001", "USB002"]),
+            (None, Some("USB002"), ["-", "USB002"]),
+            (Some("USB001"), None, ["USB001", "USB001"]),
+        ] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let port = |p: &UsbPrinter| p.usb_port.clone().unwrap_or_else(|| "-".into());
+            let ((), now) = open_in_order(
+                &on(before),
+                |p| {
+                    steps.borrow_mut().push(port(p));
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("open".into());
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("enumerate".into());
+                    Ok(vec![on(after)])
+                },
+            )
+            .unwrap();
+            assert_eq!(steps.into_inner(), [checked[0], "open", "enumerate", checked[1]]);
+            assert_eq!(port(&now), checked[1]);
+        }
+        // A job that started meanwhile, and another printer at the port.
+        let checks = std::cell::Cell::new(0);
+        let second_fails = |_: &UsbPrinter| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 { Err("busy".to_string()) } else { Ok(()) }
+        };
+        let list = || Ok(vec![on(None)]);
+        assert_eq!(open_in_order(&cached, second_fails, || Ok(()), list).unwrap_err(), "busy");
+        let other = || Ok(vec![printer_at(Some("B"), "5&1&0&2")]);
+        assert!(open_in_order(&cached, |_| Ok(()), || Ok(()), other).is_err());
+        // A refusal by the first check does not open the device.
+        let open = || -> Result<(), String> { panic!("The device was opened.") };
+        assert!(open_in_order(&cached, |_| Err("busy".into()), open, list).is_err());
+    }
+
+    #[test]
+    fn a_job_that_starts_before_the_logo_upload_stops_it() {
+        let (mut app, mut backend) = app_with_one("late-job");
+        backend.answer(&[HEALTHY]);
+        backend.device.borrow_mut().late_job = true;
+        let result = app.send_stored_logos(
+            &mut backend,
+            &nv_logo_clear(),
+            0,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert!(
+            matches!(&result, Err(StoredLogoError::NotSent(m)) if m.contains("queue is busy")),
+            "{result:?}"
+        );
+        // Only the status request was sent.
+        assert_eq!(backend.written(), [0x10, 0x04, 1]);
     }
 
     #[test]
