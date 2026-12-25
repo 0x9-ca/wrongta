@@ -569,6 +569,26 @@ impl RongtaGui {
         }
     }
 
+    /// Where the other settings of this section are: Windows stores them with
+    /// the print queue, so another tab shows them.
+    fn queue_settings_hint(&mut self, ui: &mut egui::Ui) {
+        let names: Vec<&str> = defs_in(self.settings_section)
+            .filter(|def| def.in_queue() && self.settings_part.shows(def.id))
+            .map(|def| def.label)
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("In the {QUEUE_TAB}: {}.", names.join(", ")));
+            if ui.button("Open the queue settings").clicked() {
+                self.settings_queue_tab = true;
+                self.pending_group = None;
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     /// The settings of the section shown, in the scrolling area.
     fn settings_fields(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width().min(CONTENT_MAX);
@@ -594,9 +614,8 @@ impl RongtaGui {
                 self.stored_logos_ui(ui);
             });
         }
-        // The Windows queue settings tab shows the settings stored only in
-        // the Windows queue.
         let part = self.settings_part;
+        self.queue_settings_hint(ui);
         // For printers known to support Wi-Fi, the Network tab has a switch
         // that changes only which settings appear, Ethernet or Wi-Fi. On
         // printers without Wi-Fi, such as the RP332, the tab shows only
@@ -1388,6 +1407,36 @@ mod tests {
                     // smallest window.
                     assert!(queue_tab && w < 1000.0, "{what}: not in its row {b:?}");
                 }
+            }
+        }
+    }
+
+    /// Every tab names the settings that belong to it. The Print tab has none
+    /// of its own and was empty.
+    #[test]
+    fn a_tab_names_its_settings_that_the_queue_keeps() {
+        let mut gui = demo_gui("queue_hint");
+        let user = crate::pages::testing::User::new(1180.0, 2400.0);
+        for (section, part) in settings_tabs() {
+            gui.open_own_page(Tab::Settings);
+            gui.settings_queue_tab = false;
+            (gui.settings_section, gui.settings_part) = (section, part);
+            let mut page = |ui: &mut egui::Ui| {
+                gui.draw(ui);
+                Vec::new()
+            };
+            let shown = user.look(&mut page);
+            for def in defs_in(section).filter(|def| part.shows(def.id) || def.in_queue()) {
+                assert!(
+                    shown.iter().any(|widget| widget.name.contains(def.label)),
+                    "{} is not on {}",
+                    def.label,
+                    tab_label(section, part)
+                );
+            }
+            if defs_in(section).any(|def| def.in_queue()) {
+                user.click("Open the queue settings", &mut page);
+                assert!(gui.settings_queue_tab);
             }
         }
     }
