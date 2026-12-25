@@ -839,7 +839,7 @@ pub fn gather_missing(name: &str) -> Facts {
     }
 }
 
-fn queue_facts(wanted: impl Fn(&Queue) -> bool) -> Result<Vec<QueueFacts>, String> {
+pub(crate) fn queue_facts(wanted: impl Fn(&Queue) -> bool) -> Result<Vec<QueueFacts>, String> {
     Ok(jobs::queues()?
         .into_iter()
         .filter(wanted)

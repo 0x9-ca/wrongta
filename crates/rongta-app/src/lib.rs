@@ -27,6 +27,7 @@ pub mod monitor;
 pub mod net;
 pub mod printer_props;
 pub mod queue;
+pub mod report;
 pub mod sim;
 pub mod spooler;
 pub mod user_files;
