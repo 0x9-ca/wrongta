@@ -377,6 +377,7 @@ fn encode_code128(data: &[u8]) -> Result<Vec<u8>, EscPosError> {
                     out.extend_from_slice(b"{{");
                     has_data = true;
                 }
+                Some(b'{') if set == b'A' => return Err(wrong_character(set)),
                 Some(b'S') if set != b'C' => {
                     out.extend_from_slice(b"{S");
                     let other = if set == b'A' { b'B' } else { b'A' };
@@ -841,11 +842,13 @@ fn check_qr_data(data: &[u8], ec: QrErrorCorrection) -> Result<(), EscPosError> 
         b'A'..=b'Z' | b' ' | b'$' | b'%' | b'*' | b'+' | b'-' | b'.' | b'/' | b':' => ALPHANUMERIC,
         _ => BYTE,
     };
-    let needed: usize = data.iter().map(|b| class(b).0).sum();
     // The most demanding character decides the header and the limit reported.
     let (cost, header) = data.iter().map(class).max().unwrap_or(BYTE);
     let available = (QR_MAX_BITS[ec.index()] - header) * 6;
-    if needed > available {
+    // The length comes first: the sum over any amount of data could overflow
+    // on x86.
+    let needed = || data.iter().map(|b| class(b).0).sum::<usize>();
+    if data.len() > QR_MAX_DATA || needed() > available {
         return Err(EscPosError::TooLong {
             what: "QR data at this error correction level",
             len: data.len(),
@@ -927,6 +930,8 @@ impl Default for Pdf417 {
 impl Pdf417 {
     /// Most codewords (data and error correction) one code holds.
     const MAX_CODEWORDS: usize = 928;
+    /// Most bytes one code holds, reached only by digits at level 0.
+    const MAX_DATA: usize = 2710;
 
     fn check(&self, data: &[u8]) -> Result<(), EscPosError> {
         let range = |what, value: u8, min, max| check_range(what, usize::from(value), min, max);
@@ -939,6 +944,13 @@ impl Pdf417 {
         range("PDF417 error correction level", self.ec_level, 0, 8)?;
         if data.is_empty() {
             return Err(EscPosError::Empty { what: "PDF417 data" });
+        }
+        if data.len() > Self::MAX_DATA {
+            return Err(EscPosError::TooLong {
+                what: "PDF417 data",
+                len: data.len(),
+                max: Self::MAX_DATA,
+            });
         }
         let size = |value: u8, automatic: usize| match value {
             0 => automatic,
@@ -1205,14 +1217,15 @@ impl EscPos {
         self
     }
 
-    /// `ESC B n t` - beep `times` times, each for `duration` units of about
-    /// 50 ms. Both must be 1 to 9; on error nothing is appended.
+    /// `ESC B n t` - beep `times` times, each for `duration` units. Both must
+    /// be 1 to 9; on error nothing is appended.
     ///
-    /// Source: the command set of Rongta's RP325 and, for the unit, a
-    /// POS-80XX programmer manual. Not tested on the RP332.
+    /// Source: Rongta's command set. The sources disagree on the unit: a
+    /// POS-80XX programmer manual says 50 ms, the buzzer dialog of Rongta's
+    /// PrinterTool 100 ms. Not tested on the RP332.
     pub fn beep(&mut self, times: u8, duration: u8) -> Result<&mut Self, EscPosError> {
         check_range("number of beeps", usize::from(times), 1, 9)?;
-        check_range("beep duration (50 ms units)", usize::from(duration), 1, 9)?;
+        check_range("beep duration", usize::from(duration), 1, 9)?;
         Ok(self.buzzer(times, duration))
     }
 
@@ -1266,7 +1279,8 @@ impl EscPos {
     /// Fails with nothing appended when `data` is empty or when no QR code
     /// can hold it at level `ec` (at most [`QR_MAX_DATA`] bytes, often much
     /// less). `module_size` is limited to 1..=16. Check [`qr_width`] before
-    /// sending: a code wider than the print area does not print.
+    /// sending: what the printer does with a code wider than the print area is
+    /// not documented by Rongta and not tested.
     pub fn qr(
         &mut self,
         data: &[u8],
@@ -1307,12 +1321,14 @@ impl EscPos {
     ///
     /// `layout` and the size of `data` are checked first; on error nothing is
     /// appended. Data that cannot fit any packing is refused, but the printer
-    /// may pack less tightly and then prints nothing, as it does for a code
-    /// wider than the print area ([`Pdf417::width`]).
+    /// may pack less tightly. What it prints then, or for a code wider than
+    /// the print area ([`Pdf417::width`]), is not known.
     ///
     /// Source: functions 65 to 70, 80 and 81 of the ESC/POS specification, as
     /// listed in a POS-80XX programmer manual. Rongta documents no PDF417 for
-    /// the RP332, and it has not been tested there.
+    /// the RP332, and it has not been tested there. The command table of
+    /// Rongta's PrinterTool also has `GS Z` and `ESC Z`, an older pair for 2D
+    /// codes, which some firmware may expect instead.
     pub fn pdf417(&mut self, data: &[u8], layout: &Pdf417) -> Result<&mut Self, EscPosError> {
         layout.check(data)?;
         for (function, value) in [
@@ -1622,9 +1638,11 @@ mod tests {
         assert!(p.raster(0, 1, &[]).is_err());
         assert!(p.raster(129, 1, &[0; 129]).is_err());
         assert!(p.raster(1, 0, &[]).is_err());
-        let tall = vec![0; usize::from(RASTER_MAX_ROWS) + 1];
-        assert!(p.raster(1, RASTER_MAX_ROWS + 1, &tall).is_err());
+        // 2303 rows is the last height with a `yH` of 8.
+        assert!(p.raster(1, 2304, &[0; 2304]).is_err());
         assert!(p.is_empty());
+        p.raster(1, 2303, &[0; 2303]).unwrap();
+        assert_eq!(p.as_bytes()[6..8], [0xFF, 0x08]);
     }
 
     #[test]
@@ -1891,7 +1909,10 @@ mod tests {
         ] {
             assert!(barcode_data(BarcodeKind::Code128, bad).is_err(), "{bad:?}");
         }
-        // Digit pairs count once: 500 digits still fit the length byte.
+        // `{{` is allowed in set B only, so the reason has to be the set.
+        let reason = |data: &[u8]| barcode_data(BarcodeKind::Code128, data).unwrap_err().to_string();
+        assert!(reason(b"{A{{").contains("code set A has no"), "{}", reason(b"{A{{"));
+        // Digit pairs count once: 506 digits still fit the length byte.
         let mut long = b"{C".to_vec();
         long.extend([b'1'; 506]);
         assert_eq!(barcode_data(BarcodeKind::Code128, &long).unwrap().len(), 255);
@@ -1982,8 +2003,14 @@ mod tests {
         assert_eq!(dots(BarcodeKind::Code39, "1234567890", 4), 692);
         // Start 4 thin, digits 3 thin + 2 thick, stop 1 thick + 2 thin.
         assert_eq!(dots(BarcodeKind::Itf, "1234", 2), 8 + 4 * 16 + 9);
+        // The thin and thick elements of each `GS w` value.
+        for (width, thin, thick) in [(2, 2, 5), (3, 3, 8), (4, 4, 10), (5, 5, 13), (6, 6, 16)] {
+            assert_eq!(dots(BarcodeKind::Itf, "12", width), 12 * thin + 5 * thick, "{width}");
+        }
         // A and B: 4 thin + 3 thick; 1: 5 thin + 2 thick; two gaps.
         assert_eq!(dots(BarcodeKind::Codabar, "A1B", 2), 2 * 23 + 20 + 4);
+        // `-` and `$` have two thick elements like a digit, `:/.+` three.
+        assert_eq!(dots(BarcodeKind::Codabar, "A-$:/.+B", 2), 6 * 23 + 2 * 20 + 7 * 2);
         assert_eq!(dots(BarcodeKind::Code93, "AB", 2), (37 + 18) * 2);
         assert_eq!(dots(BarcodeKind::Code93, "Ab", 2), (37 + 27) * 2);
         // The width is that of the module width actually sent.
@@ -2057,9 +2084,10 @@ mod tests {
         assert_eq!(digits.dots(), 177);
         assert!(qr_width(&[b'a'; 2954], 1, QrErrorCorrection::Low).is_err());
         assert!(qr_width(b"", 1, QrErrorCorrection::Low).is_err());
-        for pair in QR_BYTE_CAPACITY.windows(2) {
-            assert!((0..4).all(|ec| pair[0][ec] < pair[1][ec]), "{pair:?}");
-        }
+        // The sums of the table as computed from the block sizes of the
+        // standard, to catch an accidental edit.
+        let sum = |ec: usize| QR_BYTE_CAPACITY.iter().map(|row| u32::from(row[ec])).sum::<u32>();
+        assert_eq!([sum(0), sum(1), sum(2), sum(3)], [43_949, 34_403, 24_604, 18_900]);
     }
 
     #[test]

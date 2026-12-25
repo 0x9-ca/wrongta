@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(summary([0x1A, 0x52, 0x1A, 0x12]), "offline, cutter error");
         assert_eq!(summary([0x1A, 0x52, 0x12, 0x12]), "offline, error");
         // The feed button is reported in either answer.
-        assert_eq!(summary([0x5A, 0x1A, 0x12, 0x12]), "offline, feed button pressed");
+        assert_eq!(summary([0x5A, 0x12, 0x12, 0x12]), "offline, feed button pressed");
         assert_eq!(summary([0x1A, 0x1A, 0x12, 0x12]), "offline, feed button pressed");
     }
 }

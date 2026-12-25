@@ -2148,7 +2148,7 @@ pub fn escpos_command(id: &str, value: u32, current: &PrinterSettings) -> Option
         "cut_mode" => out.extend_from_slice(&[0x1D, 0x56, u8::from(value != 0)]),
         "buzzer" => {
             // 0 = off: no command at all rather than "beep 0 times".
-            // Rongta documents a duration of 1 to 9 (units of about 50 ms), so
+            // Rongta documents a duration of 1 to 9 (units of 50 or 100 ms), so
             // 50 and 120 are out of range. They stay because the installed
             // driver file holds the same bytes (see SETTING_DEFS). Programs
             // that beep directly use `rongta_escpos::EscPos::beep`.
