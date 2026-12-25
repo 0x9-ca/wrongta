@@ -8,15 +8,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui;
-use egui::RichText;
 use rongta_escpos::{Align, CutMode, EscPos};
 use rongta_image::logo::{self, SUPPORTED_FORMATS};
 use rongta_image::{Dither, DynamicImage, Fit, ImageOptions, RasterWarning, Rotation};
 
+use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
+use super::text::align_choice;
 use super::{
-    check_print, choice, dpi, dropped_files, labelled, main_button, paper_remark, send_button,
-    split, typed_path, PageAction, PageEnv, Worker,
+    check_print, choice, dpi, fail, hint, labelled, main_button, print_head, send, send_button,
+    split, untested, warn, PageAction, PageEnv, Worker,
 };
 
 /// The size of the picture on paper.
@@ -44,12 +45,6 @@ const ROTATIONS: [(Rotation, &str); 4] = [
     (Rotation::Quarter, "Quarter turn right"),
     (Rotation::Half, "Upside down"),
     (Rotation::ThreeQuarters, "Quarter turn left"),
-];
-
-const PLACES: [(Align, &str); 3] = [
-    (Align::Left, "Left"),
-    (Align::Center, "Center"),
-    (Align::Right, "Right"),
 ];
 
 /// How grey is printed. The first one uses the threshold.
@@ -131,7 +126,7 @@ struct Ready {
     remark: Option<String>,
 }
 
-/// The page "Picture".
+/// The page "Pictures".
 #[derive(Default)]
 pub(crate) struct ImagePage {
     /// The path field.
@@ -155,23 +150,16 @@ impl ImagePage {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
         let mut actions = Vec::new();
         self.follow_workers(ui.ctx(), env);
-        let dropped = dropped_files(ui);
-        if let Some(file) = dropped.first() {
+        if let Some(file) = dropped_file(ui.ctx(), &mut actions) {
             self.path = file.display().to_string();
-            self.open(ui.ctx(), env, file);
-            if dropped.len() > 1 {
-                actions.push(PageAction::Toast {
-                    message: "Only the first of the dropped files is used.".into(),
-                    ok: false,
-                });
-            }
+            self.open(ui.ctx(), env, &file);
         }
         split(
             ui,
             "picture",
             self,
             |ui, page| {
-                ui.heading("Print a picture");
+                print_head(ui, env, "Pictures");
                 page.file_ui(ui, env);
                 if page.picture.is_some() {
                     ui.add_space(8.0);
@@ -245,35 +233,25 @@ impl ImagePage {
 
     /// The path field and what is open.
     fn file_ui(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) {
-        ui.horizontal_wrapped(|ui| {
-            let field = labelled(ui, "Picture file", |ui| {
-                let width = ui.available_width().min(320.0);
-                ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(width))
-            });
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let path = typed_path(&self.path).to_string();
-            let open = ui.add_enabled(!path.is_empty(), egui::Button::new("Open"));
-            if open.clicked() || enter && !path.is_empty() {
-                self.open(ui.ctx(), env, Path::new(&path));
+        let busy = self.loader.is_running();
+        if file_field(ui, "Picture file", &mut self.path, "Open picture", busy) {
+            match full_path(&self.path, env.files_dir) {
+                Ok(path) => self.open(ui.ctx(), env, &path),
+                Err(e) => self.error = Some(e),
             }
-        });
-        ui.label(
-            RichText::new(format!(
-                "Enter the path of a {SUPPORTED_FORMATS} file, or drop the file on this window."
-            ))
-            .weak(),
+        }
+        hint(
+            ui,
+            format!(
+                "Type or paste the path of a {SUPPORTED_FORMATS} file, or drop the file on this \
+                 window."
+            ),
         );
-        if self.loader.is_running() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(format!("Reading {}", self.loading));
-            });
+        if busy {
+            ui.label(format!("Reading {}", self.loading));
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
-        }
-        if let Some(remark) = paper_remark(env) {
-            ui.label(RichText::new(remark).color(ui.visuals().warn_fg_color));
+            fail(ui, error);
         }
         let mut remove = false;
         if let Some(Picture { name, image }) = &self.picture {
@@ -314,7 +292,7 @@ impl ImagePage {
                 });
             }
             choice(ui, "Turn", &mut choices.rotate, &ROTATIONS);
-            choice(ui, "Position", &mut choices.place, &PLACES);
+            align_choice(ui, &mut choices.place);
         });
         ui.horizontal_wrapped(|ui| {
             choice(ui, "Dithering", &mut choices.dither, &dithers).on_hover_text(
@@ -361,7 +339,7 @@ impl ImagePage {
         match &self.converted {
             Some((_, Err(e))) => {
                 let text = format!("This picture cannot be printed: {e}.");
-                ui.label(RichText::new(text).color(ui.visuals().error_fg_color));
+                fail(ui, text);
             }
             Some((done, Ok(ready))) => {
                 let mm = |dots: u32| (f64::from(dots) * 25.4 / f64::from(dpi(env.printer))).round();
@@ -375,10 +353,10 @@ impl ImagePage {
                 ));
                 if let Some(warning) = &ready.warning {
                     let text = warning.to_string();
-                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+                    warn(ui, text);
                 }
                 if let Some(remark) = &ready.remark {
-                    ui.label(RichText::new(remark).weak());
+                    hint(ui, remark);
                 }
                 // Nothing would show on the paper, which looks like a fault
                 // of the printer.
@@ -399,12 +377,9 @@ impl ImagePage {
                 ui.spinner();
             }
         });
+        untested(ui, "Pictures");
         let data = data.filter(|_| clicked)?.clone();
-        Some(PageAction::Send {
-            label: "Print picture".into(),
-            data,
-            private: false,
-        })
+        Some(send("Print picture", data))
     }
 }
 
@@ -560,12 +535,12 @@ mod tests {
                 .fill("Picture file", text, &mut |ui| page.show(ui, &env));
         };
         fill(&mut desk, &format!(" \"{}\" ", path.display()));
-        desk.click("Open");
+        desk.click("Open picture");
         assert_eq!(rasters(&desk.print()), [(2, 8, [0xFF, 0].repeat(8))]);
         // A wrong path says so and keeps the picture.
         let missing = desk.dir.path().join("none.png");
         fill(&mut desk, &missing.display().to_string());
-        desk.click("Open");
+        desk.click("Open picture");
         let text = desk.text();
         assert!(
             text.contains(&format!("cannot open {}", missing.display())),
@@ -644,7 +619,7 @@ mod tests {
         desk.drop_files(&[&path]);
         let plain = desk.print();
         assert!(!decode(&plain).any(|command| matches!(command.kind, Kind::Cut { .. })));
-        desk.choose("Position", "Right");
+        desk.choose("Alignment", "Right");
         desk.click("Cut the paper afterwards");
         let data = desk.print();
         assert!(decode(&data).any(|command| command.kind == Kind::Align(2)));

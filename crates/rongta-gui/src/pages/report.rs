@@ -4,198 +4,13 @@
 //! The page cannot see the printers, the status and the log. It returns
 //! [`PageAction::CreateReport`], and the window then calls
 //! [`Report::create`] with its `App`.
-//!
-//! [`NewFile`] saves a text under a name that is not taken. The page for
-//! copying a setup uses it too.
-
-use std::io;
-use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use egui::RichText;
 use rongta_app::report::{self, Inputs};
-use rongta_app::user_files::{self, WriteMode};
 use rongta_app::{diagnose, App};
 
-use super::{PageAction, PageEnv, Worker};
-
-// ---------------------------------------------------------------------------
-// Files the user names
-// ---------------------------------------------------------------------------
-
-/// The file the user typed or pasted. "Copy as path" in Windows puts quotes
-/// around it. A name without a folder belongs to `folder`. Without one it is
-/// refused, because it would mean the folder the program was started in.
-pub(crate) fn typed_path(text: &str, folder: Option<&Path>) -> Result<PathBuf, String> {
-    let text = text.trim();
-    let text = text
-        .strip_prefix('"')
-        .and_then(|text| text.strip_suffix('"'))
-        .unwrap_or(text)
-        .trim();
-    if text.is_empty() {
-        return Err("Type the name of a file first.".into());
-    }
-    let path = match folder {
-        Some(folder) => folder.join(text),
-        None => PathBuf::from(text),
-    };
-    if !path.is_absolute() {
-        return Err(format!(
-            "{text} does not say which folder it is in. Type or paste the whole path of the file."
-        ));
-    }
-    Ok(path)
-}
-
-/// The folder where people look for their files: Documents, or their own
-/// folder when there is none.
-fn user_folder() -> PathBuf {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let home = home.map(PathBuf::from).filter(|home| home.is_absolute());
-    match home {
-        Some(home) => {
-            let documents = home.join("Documents");
-            if documents.is_dir() {
-                documents
-            } else {
-                home
-            }
-        }
-        None => std::env::temp_dir(),
-    }
-}
-
-/// `<stem>.txt` in `folder`, or the first `<stem>-<number>.txt` that is not
-/// taken.
-fn free_name(folder: &Path, stem: &str) -> PathBuf {
-    let names = (2..1000).map(|number| format!("{stem}-{number}.txt"));
-    std::iter::once(format!("{stem}.txt"))
-        .chain(names)
-        .map(|name| folder.join(name))
-        .find(|path| !path.exists())
-        .unwrap_or_else(|| folder.join(format!("{stem}.txt")))
-}
-
-/// Save `text` as `path`, which must not exist yet.
-fn save_new(path: PathBuf, text: &str) -> Result<PathBuf, String> {
-    // The write would create a missing folder, also one that is only a
-    // typing error.
-    let folder = path.parent().filter(|folder| folder.is_dir());
-    let folder = folder.ok_or_else(|| {
-        format!(
-            "{} was not saved, because this folder does not exist.",
-            path.display()
-        )
-    })?;
-    match user_files::write(folder, &path, text, WriteMode::New) {
-        Ok(()) => Ok(path),
-        Err(e) if e.source.kind() == io::ErrorKind::AlreadyExists => Err(format!(
-            "{} exists already and was not changed. Choose another name.",
-            path.display()
-        )),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// The path field and the button that save a text to a new file.
-pub(crate) struct NewFile {
-    /// Start of the name that is suggested.
-    stem: &'static str,
-    path: String,
-    /// The folder of the suggested name.
-    folder: Option<PathBuf>,
-    /// A name was asked for.
-    suggested: bool,
-    suggestion: Worker<PathBuf>,
-    saving: Worker<PathBuf>,
-    saved: Option<PathBuf>,
-}
-
-impl NewFile {
-    pub(crate) fn new(stem: &'static str) -> Self {
-        NewFile {
-            stem,
-            path: String::new(),
-            folder: None,
-            suggested: false,
-            suggestion: Worker::default(),
-            saving: Worker::default(),
-            saved: None,
-        }
-    }
-
-    /// The folder where files are saved unless the user names another one.
-    pub(crate) fn folder(&self) -> Option<&Path> {
-        self.folder.as_deref()
-    }
-
-    /// Fill in the field as a user would.
-    #[cfg(test)]
-    pub(crate) fn set_path(&mut self, path: &Path) {
-        self.path = path.display().to_string();
-    }
-
-    /// `enabled` says whether there is a text to save.
-    pub(crate) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        env: &PageEnv,
-        button: &str,
-        enabled: bool,
-        text: impl FnOnce() -> String,
-        actions: &mut Vec<PageAction>,
-    ) {
-        if !std::mem::replace(&mut self.suggested, true) {
-            let stem = self.stem;
-            self.suggestion.start(ui.ctx(), env.synchronous, move || {
-                Ok(free_name(&user_folder(), stem))
-            });
-        }
-        if let Some(Ok(path)) = self.suggestion.poll() {
-            self.folder = Some(path.parent().unwrap_or(&path).to_path_buf());
-            if self.path.is_empty() {
-                self.path = path.display().to_string();
-            }
-        }
-        let label = ui.label("File");
-        ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(600.0))
-            .labelled_by(label.id);
-        ui.horizontal_wrapped(|ui| {
-            let ready = enabled && !self.saving.is_running();
-            if ui.add_enabled(ready, egui::Button::new(button)).clicked() {
-                self.saved = None;
-                match typed_path(&self.path, self.folder()) {
-                    Ok(path) => {
-                        let text = text();
-                        self.saving
-                            .start(ui.ctx(), env.synchronous, move || save_new(path, &text));
-                    }
-                    Err(e) => actions.push(PageAction::Error(e)),
-                }
-            }
-            if self.saving.is_running() {
-                ui.spinner();
-            }
-        });
-        match self.saving.poll() {
-            Some(Ok(path)) => self.saved = Some(path),
-            Some(Err(e)) => actions.push(PageAction::Error(e)),
-            None => {}
-        }
-        if let Some(path) = &self.saved {
-            let path = path.display().to_string();
-            ui.label(format!("Saved as {path}"));
-            if ui.button("Copy the path").clicked() {
-                ui.ctx().copy_text(path);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The page
-// ---------------------------------------------------------------------------
+use super::files::NewFile;
+use super::{column, main_button, PageAction, PageEnv, Worker};
 
 /// What a report leaves out, and why.
 const LEFT_OUT: [&str; 5] = [
@@ -264,45 +79,41 @@ impl Report {
             }
             None => {}
         }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.heading("Support report");
-                ui.label(
-                    "One text with what a support person needs to know: versions, printers, \
+        column(ui, "report", |ui| {
+            ui.heading("Support report");
+            ui.label(
+                "One text with what a support person needs to know: versions, printers, \
                      queues, findings and the Activity log. Wrongta sends it to nobody. You \
                      decide who gets it.",
-                );
-                egui::CollapsingHeader::new("What is left out, and why")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for line in LEFT_OUT {
-                            ui.label(format!("- {line}"));
-                        }
-                        ui.label(STAYS_IN);
-                    });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let label = match self.text {
-                        None => "Create report",
-                        Some(_) => "Create it again",
-                    };
-                    let collecting = self.collecting.is_running();
-                    if ui
-                        .add_enabled(!collecting, egui::Button::new(label))
-                        .clicked()
-                    {
-                        actions.push(PageAction::CreateReport);
+            );
+            egui::CollapsingHeader::new("What is left out, and why")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for line in LEFT_OUT {
+                        ui.label(format!("- {line}"));
                     }
-                    if collecting {
-                        ui.spinner();
-                        ui.label("Collecting the facts. This can take a few seconds.");
-                    }
+                    ui.label(STAYS_IN);
                 });
-                if self.text.is_some() {
-                    self.text_ui(ui, env, &mut actions);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let label = match self.text {
+                    None => "Create report",
+                    Some(_) => "Create it again",
+                };
+                let collecting = self.collecting.is_running();
+                let button = main_button(ui, label);
+                if ui.add_enabled(!collecting, button).clicked() {
+                    actions.push(PageAction::CreateReport);
+                }
+                if collecting {
+                    ui.spinner();
+                    ui.label("Collecting the facts. This can take a few seconds.");
                 }
             });
+            if self.text.is_some() {
+                self.text_ui(ui, env, &mut actions);
+            }
+        });
         actions
     }
 
@@ -312,7 +123,8 @@ impl Report {
             return;
         };
         ui.separator();
-        let label = ui.label(RichText::new("The report. You can still change it here.").strong());
+        let label =
+            ui.label(egui::RichText::new("The report. You can still change it here.").strong());
         egui::ScrollArea::vertical()
             .id_salt("report text")
             .max_height(360.0)
@@ -372,37 +184,14 @@ fn collect(app: &App) -> Inputs {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::pages::documents::tests::{printer, NARROW, PAGE};
-    use crate::pages::testing::{click, env, show, Shown};
+    use crate::pages::testing::{click, env, show, Shown, TestDir};
     use rongta_app::diagnose::QueueFacts;
     use rongta_app::jobs::{Job, Queue};
     use rongta_app::LogEntry;
     use rongta_settings::PrinterSettings;
-
-    /// A folder that is removed at the end of the test.
-    pub(crate) struct Folder(pub(crate) PathBuf);
-
-    impl Folder {
-        pub(crate) fn new(name: &str) -> Self {
-            let name = format!("wrongta-gui-{name}-{}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir(&path).unwrap();
-            Folder(path)
-        }
-
-        pub(crate) fn files(&self) -> usize {
-            std::fs::read_dir(&self.0).unwrap().count()
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// The facts of a computer with a private document in its queue.
     fn facts(app: &App) -> Inputs {
@@ -495,8 +284,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_report_is_copied_and_saved_as_the_user_left_it() {
-        let folder = Folder::new("report");
-        let path = folder.0.join("report.txt");
+        let folder = TestDir::new("report");
+        let path = folder.path().join("report.txt");
         let mut bench = Bench::new();
         bench.create();
         bench.page.text = Some("shortened by the user".into());
@@ -508,7 +297,7 @@ pub(crate) mod tests {
         ));
 
         // With the quotes of "Copy as path".
-        bench.page.file.path = format!("\"{}\"", path.display());
+        bench.page.file.set_path(&format!("\"{}\"", path.display()));
         let shown = bench.click("Save report");
         assert!(shown.actions.is_empty(), "{:?}", shown.actions);
         assert_eq!(
@@ -535,34 +324,6 @@ pub(crate) mod tests {
         );
         assert!(!bench.draw(PAGE).has("Saved as"));
         assert_eq!(folder.files(), 1);
-    }
-
-    #[test]
-    fn typed_paths_are_understood() {
-        let folder = Folder::new("paths");
-        let file = folder.0.join("a b.txt");
-        let quoted = format!(" \"{}\" ", file.display());
-        assert_eq!(typed_path(&quoted, None).unwrap(), file);
-        assert_eq!(typed_path("a b.txt", Some(&folder.0)).unwrap(), file);
-        let error = typed_path("a b.txt", None).unwrap_err();
-        assert!(error.contains("whole path"), "{error}");
-        assert!(typed_path(" \"\" ", Some(&folder.0)).is_err());
-    }
-
-    #[test]
-    fn a_new_file_gets_a_free_name_in_a_folder_that_exists() {
-        let folder = Folder::new("names");
-        let first = free_name(&folder.0, "report");
-        assert_eq!(first, folder.0.join("report.txt"));
-        save_new(first, "1").unwrap();
-        assert_eq!(
-            free_name(&folder.0, "report"),
-            folder.0.join("report-2.txt")
-        );
-        let error = save_new(folder.0.join("typo").join("report.txt"), "2").unwrap_err();
-        assert!(error.contains("folder does not exist"), "{error}");
-        assert_eq!(folder.files(), 1);
-        assert!(user_folder().is_absolute());
     }
 
     #[test]
@@ -601,7 +362,7 @@ pub(crate) mod tests {
         for size in [PAGE, NARROW] {
             let mut bench = Bench::new();
             bench.create();
-            bench.page.file.path = "/tmp/r.txt".into();
+            bench.page.file.set_path("/tmp/r.txt");
             bench.draw(size);
             let shown = bench.draw(size);
             assert_eq!(shown.too_wide(size.x), Vec::<&str>::new());

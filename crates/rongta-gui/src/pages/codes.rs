@@ -5,7 +5,6 @@
 //! here, the check digit, the characters and the size on the paper.
 
 use eframe::egui;
-use egui::RichText;
 use rongta_escpos::qr_content::{self, Contact, ContentError, WifiSecurity};
 use rongta_escpos::{
     barcode_width, code128_auto, largest_barcode_width, largest_qr_module, qr_width, Align,
@@ -14,8 +13,11 @@ use rongta_escpos::{
 };
 
 use super::preview::Preview;
-use super::text::{align_choice, begin, problem_ui, push_text, Ending};
-use super::{choice, labelled, main_button, send_button, split, PageAction, PageEnv};
+use super::text::{align_choice, begin, push_text, Ending};
+use super::{
+    choice, hint, labelled, main_button, print_head, send_button, split, untested, warn,
+    PageAction, PageEnv,
+};
 
 /// Phones have trouble with a QR code whose modules are smaller than this.
 const SMALLEST_EASY_MODULE: u8 = 3;
@@ -77,7 +79,7 @@ impl CodesPage {
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
         let paper = env.width_dots;
-        ui.heading("Print a code");
+        print_head(ui, env, "Codes");
         ui.horizontal_wrapped(|ui| {
             for (symbol, name) in [
                 (Symbol::Barcode, "Barcode"),
@@ -121,7 +123,7 @@ impl CodesPage {
         let bytes = self.bytes(paper);
         let problem = bytes.as_ref().err().map(String::as_str);
         if let Some(problem) = problem {
-            problem_ui(ui, problem);
+            warn(ui, problem);
             if self.symbol == Symbol::Barcode {
                 self.barcode.fix_ui(ui);
             }
@@ -136,19 +138,13 @@ impl CodesPage {
                 });
             }
         }
-        ui.label(
-            RichText::new(match self.symbol {
-                Symbol::Pdf417 => {
-                    "Rongta does not say that the RP332 can print PDF417, and it has not been \
-                     tested. Print one and scan it before you rely on it."
-                }
-                _ => {
-                    "Codes have not been tested on the RP332. Print one and scan it before you \
-                     rely on it."
-                }
-            })
-            .weak(),
-        );
+        match self.symbol {
+            Symbol::Pdf417 => {
+                hint(ui, "Rongta does not say that the RP332 can print PDF417.");
+                untested(ui, "PDF417 codes");
+            }
+            _ => untested(ui, "Codes"),
+        }
     }
 
     /// The print holds a password, so its bytes stay out of the log.
@@ -368,7 +364,7 @@ impl BarcodeForm {
             self.data = info.example.into();
         }
         line_field(ui, "Data", &mut self.data);
-        ui.label(RichText::new(info.help).weak());
+        hint(ui, info.help);
         if self.kind == BarcodeKind::Code128 {
             ui.checkbox(&mut self.code_sets, "The data names its code sets")
                 .on_hover_text(
@@ -645,7 +641,6 @@ impl QrForm {
     }
 
     fn content_ui(&mut self, ui: &mut egui::Ui) {
-        let hint = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).weak());
         match self.content {
             QrContent::Web => {
                 line_field(ui, "Web address", &mut self.web);
@@ -655,7 +650,7 @@ impl QrForm {
                         self.web = format!("https://{typed}");
                     }
                 } else if let Some(written) = self.data().ok().filter(|d| *d != typed) {
-                    hint(ui, &format!("Written as {written}"));
+                    hint(ui, format!("Written as {written}"));
                 }
             }
             QrContent::Text => {
@@ -690,7 +685,7 @@ impl QrForm {
                     hint(
                         ui,
                         "Everybody who can scan the code can read the password. It is not \
-                         written to the activity log.",
+                         written to the Activity log.",
                     );
                 }
             }
@@ -825,7 +820,7 @@ impl Pdf417Form {
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(name);
-        ui.label(RichText::new("Letters, digits and signs without accents scan best.").weak());
+        hint(ui, "Letters, digits and signs without accents scan best.");
         ui.horizontal_wrapped(|ui| {
             labelled(ui, "Columns", |ui| {
                 ui.add(

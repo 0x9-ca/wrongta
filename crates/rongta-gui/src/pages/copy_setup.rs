@@ -2,7 +2,7 @@
 //!
 //! A setup ([`Bundle`]) holds the settings profile and the settings of the
 //! printer's Windows queue. The page only takes and compares setups. What it
-//! loads goes into the Settings tab as unsaved changes
+//! loads goes into the Settings page as unsaved changes
 //! ([`PageAction::LoadSettings`], [`PageAction::LoadQueueSettings`]), where
 //! the user saves it and sends it to the printer as usual.
 //!
@@ -22,8 +22,8 @@ use rongta_driver::DRIVER_VARIANTS;
 use rongta_settings::ConfigGroup;
 use rongta_usb::UsbPrinter;
 
-use super::report::{typed_path, NewFile};
-use super::{PageAction, PageEnv, Visits, Worker};
+use super::files::{dropped_file, file_field, full_path, NewFile};
+use super::{column, hint, main_button, warn, PageAction, PageEnv, Visits, Worker};
 
 /// The Windows queue of a printer with its settings.
 #[derive(Clone)]
@@ -62,7 +62,7 @@ struct Setup {
     copied_from: Option<String>,
 }
 
-fn open(path: &Path) -> Result<Setup, String> {
+fn open_setup(path: &Path) -> Result<Setup, String> {
     let text =
         user_files::read_text(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let bundle =
@@ -136,23 +136,21 @@ impl CopySetup {
             Some(Err(e)) => actions.push(PageAction::Error(e)),
             None => {}
         }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.heading("Copy a setup");
-                ui.label(
-                    "Give a printer the same setup as another one, or keep the setup of a \
+        column(ui, "copy setup", |ui| {
+            ui.heading("Copy a setup");
+            ui.label(
+                "Give a printer the same setup as another one, or keep the setup of a \
                      printer in a file. Logos stored in the printer and the paper size of the \
                      Windows queue are not part of it.",
-                );
-                if self.setup.is_some() {
-                    self.compare(ui, env, &mut actions);
-                }
-                ui.separator();
-                self.source(ui, env, &mut actions);
-                ui.separator();
-                self.file_to_open(ui, env, &mut actions);
-            });
+            );
+            if self.setup.is_some() {
+                self.compare(ui, env, &mut actions);
+            }
+            ui.separator();
+            self.source(ui, env, &mut actions);
+            ui.separator();
+            self.file_to_open(ui, env, &mut actions);
+        });
         actions
     }
 
@@ -216,13 +214,12 @@ impl CopySetup {
     /// What to take from the selected printer, and where to.
     fn source(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
         let Some(printer) = env.printer else {
-            ui.label(RichText::new("Take the setup of a printer").strong());
-            ui.label("Select a printer in the list on the left.");
+            ui.strong("Take the setup of a printer");
+            ui.label("Select a printer in the list of printers.");
             return;
         };
-        ui.label(RichText::new(format!("Take the setup of {}", env.printer_name)).strong());
-        ui.label("This takes the values on the Settings tab, also those that are not saved yet.");
-        let warn = ui.visuals().warn_fg_color;
+        ui.strong(format!("Take the setup of {}", env.printer_name));
+        ui.label("This takes the values on the Settings page, also those that are not saved yet.");
         // Without its queue settings the setup would be incomplete unseen.
         let mut complete = true;
         match &self.queue {
@@ -250,8 +247,8 @@ impl CopySetup {
                 );
             }
             Some(Err(e)) => {
-                ui.colored_label(
-                    warn,
+                warn(
+                    ui,
                     "The settings of its Windows queue could not be read and are left out.",
                 );
                 ui.label(e);
@@ -261,12 +258,12 @@ impl CopySetup {
         if bundle.has_secrets() {
             ui.checkbox(&mut self.with_secrets, "Also the Wi-Fi key");
             if self.with_secrets {
-                ui.colored_label(
-                    warn,
+                warn(
+                    ui,
                     "Everybody who gets the file can read the key and use your network.",
                 );
             } else {
-                ui.label(RichText::new("The Wi-Fi key is left out.").weak());
+                hint(ui, "The Wi-Fi key is left out.");
             }
         }
         let with_secrets = self.with_secrets;
@@ -291,26 +288,22 @@ impl CopySetup {
     }
 
     fn file_to_open(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
-        let label = ui.label(RichText::new("Use a setup from a file").strong());
-        let field = egui::TextEdit::singleline(&mut self.path)
-            .hint_text("Paste the path or drop the file here")
-            .desired_width(600.0);
-        ui.add(field).labelled_by(label.id);
-        let dropped = ui
-            .ctx()
-            .input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        if let Some(file) = dropped.first() {
-            self.path = file.path().display().to_string();
+        ui.strong("Use a setup from a file");
+        let dropped = dropped_file(ui.ctx(), actions);
+        if let Some(file) = &dropped {
+            self.path = file.display().to_string();
         }
-        let ready = !self.opener.is_running();
-        let clicked = ui
-            .add_enabled(ready, egui::Button::new("Open setup"))
-            .clicked();
-        if clicked || (ready && !dropped.is_empty()) {
-            match typed_path(&self.path, self.file.folder()) {
+        let busy = self.opener.is_running();
+        let open = file_field(ui, "Setup file", &mut self.path, "Open setup", busy);
+        hint(
+            ui,
+            "Type or paste the path of a file, or drop the file on this window.",
+        );
+        if open || dropped.is_some() {
+            match full_path(&self.path, env.files_dir) {
                 Ok(path) => self
                     .opener
-                    .start(ui.ctx(), env.synchronous, move || open(&path)),
+                    .start(ui.ctx(), env.synchronous, move || open_setup(&path)),
                 Err(e) => actions.push(PageAction::Error(e)),
             }
         }
@@ -325,7 +318,7 @@ impl CopySetup {
             return;
         };
         ui.separator();
-        ui.label(RichText::new(format!("Setup {}", setup.source)).strong());
+        ui.strong(format!("Setup {}", setup.source));
         self.compare_with_printer(ui, env, &setup, actions);
         if !ui.button("Put this setup away").clicked() {
             self.setup = Some(setup);
@@ -340,13 +333,13 @@ impl CopySetup {
         actions: &mut Vec<PageAction>,
     ) {
         let Some(printer) = env.printer else {
-            ui.label("Now select the printer that should get it in the list on the left.");
+            ui.label("Now select the printer that should get it in the list of printers.");
             return;
         };
         if setup.copied_from.as_ref() == Some(&printer.port_name) {
             ui.label(format!(
-                "This is the setup of {}. Now select the printer that should get it in the list \
-                 on the left.",
+                "This is the setup of {}. Now select the printer that should get it in the list of \
+                 printers.",
                 env.printer_name
             ));
             return;
@@ -355,12 +348,11 @@ impl CopySetup {
             next_steps(ui, env, loaded);
             return;
         }
-        let warn = ui.visuals().warn_fg_color;
         let model = printer.model.as_deref().unwrap_or_default();
         let other = &setup.bundle.model;
         if !model.is_empty() && !other.is_empty() && !model.eq_ignore_ascii_case(other) {
-            ui.colored_label(
-                warn,
+            warn(
+                ui,
                 format!(
                     "The setup is from the model {other} and this printer is the model {model}. \
                      Check the paper width before you save."
@@ -372,18 +364,16 @@ impl CopySetup {
         if keep != take {
             ui.checkbox(&mut self.with_addresses, "Also the network addresses");
             if self.with_addresses {
-                ui.colored_label(
-                    warn,
+                warn(
+                    ui,
                     "Two printers with the same address disturb each other. Take the addresses \
                      only when this printer replaces the other one.",
                 );
             } else {
-                ui.label(
-                    RichText::new(
-                        "This printer keeps its own network addresses, because two printers must \
+                hint(
+                    ui,
+                    "This printer keeps its own network addresses, because two printers must \
                          not have the same.",
-                    )
-                    .weak(),
                 );
             }
         }
@@ -412,18 +402,15 @@ impl CopySetup {
         }
         let queue_changed = queue_changes().next().is_some();
         if changes.is_empty() && !queue_changed {
-            ui.label("Nothing. The Settings tab shows these values already.");
+            ui.label("Nothing. The Settings page shows these values already.");
             return;
         }
-        ui.label(
-            RichText::new(
-                "Loading fills in the Settings tab. Nothing is saved or sent to the printer \
-                 until you do that there.",
-            )
-            .strong(),
+        ui.strong(
+            "Loading fills in the Settings page. Nothing is saved or sent to the printer until \
+             you do that there.",
         );
         // Not while the window sends or saves the settings that are shown.
-        let button = egui::Button::new("Load into the Settings tab");
+        let button = main_button(ui, "Load into the Settings page");
         if ui.add_enabled(env.ready, button).clicked() {
             self.loaded = Some(Loaded {
                 settings: !changes.is_empty(),
@@ -460,8 +447,8 @@ impl CopySetup {
                 }
             }
         };
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
+        warn(
+            ui,
             format!("The Windows queue settings of this setup are left out. {reason}"),
         );
         None
@@ -473,8 +460,8 @@ fn change_ui(ui: &mut egui::Ui, label: &str, before: &str, after: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{label}:"));
         ui.label(before);
-        ui.label(RichText::new("becomes").weak());
-        ui.label(RichText::new(after).strong());
+        hint(ui, "becomes");
+        ui.strong(after);
     });
 }
 
@@ -498,7 +485,7 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
     );
     let mut steps = Vec::new();
     if loaded.settings {
-        steps.push("Open the Settings tab, look at the values and press Save.".to_string());
+        steps.push("Open the Settings page, look at the values and press Save.".to_string());
     }
     if !loaded.groups.is_empty() {
         let groups = loaded.groups.join(", ");
@@ -510,7 +497,7 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
         } else {
             format!(
                 "The printer itself keeps these settings: {groups}. Send each of them with its \
-                 own button on the Settings tab."
+                 own button on the Settings page."
             )
         });
     }
@@ -533,8 +520,7 @@ fn next_steps(ui: &mut egui::Ui, env: &PageEnv, loaded: &Loaded) {
 mod tests {
     use super::*;
     use crate::pages::documents::tests::{printer, NARROW, PAGE};
-    use crate::pages::report::tests::Folder;
-    use crate::pages::testing::{click, env, show, Shown};
+    use crate::pages::testing::{click, dropped, env, show, Shown, TestDir};
     use rongta_app::queue::{QueueFeature, QueueOption};
     use rongta_settings::PrinterSettings;
 
@@ -665,7 +651,7 @@ mod tests {
         let shown = bench.draw(PAGE);
         assert!(shown.has("Setup copied from Kitchen"));
         assert!(shown.has("Now select the printer that should get it"));
-        assert!(!shown.has("Load into the Settings tab"));
+        assert!(!shown.has("Load into the Settings page"));
 
         bench.select_other();
         let shown = bench.draw(PAGE);
@@ -680,7 +666,7 @@ mod tests {
             assert!(shown.has(text), "{text} in {:?}", shown.texts);
         }
         assert!(!shown.has("10.0.0.7") && !shown.has("s3cret"));
-        let shown = bench.click("Load into the Settings tab");
+        let shown = bench.click("Load into the Settings page");
         let (settings, queue) = loaded(&shown);
         assert!(settings.get_bool("paper_save_top"));
         assert_ne!(settings.get_str("network_ip"), "10.0.0.7");
@@ -701,7 +687,7 @@ mod tests {
         assert!(shown.has(ConfigGroup::PaperSave.label()));
         assert!(shown.has("Open the Windows queue settings"));
         assert!(shown.has("need an administrator"));
-        assert!(!shown.has("Load into the Settings tab"));
+        assert!(!shown.has("Load into the Settings page"));
         bench.click("Put this setup away");
         assert!(!bench.draw(PAGE).has("Setup copied from"));
     }
@@ -721,7 +707,7 @@ mod tests {
         let shown = bench.draw(PAGE);
         assert!(shown.has("Two printers with the same address disturb each other"));
         assert!(shown.has("10.0.0.7") && !shown.has("s3cret"));
-        let (settings, queue) = loaded(&bench.click("Load into the Settings tab"));
+        let (settings, queue) = loaded(&bench.click("Load into the Settings page"));
         assert_eq!(settings.get_str("network_ip"), "10.0.0.7");
         assert_eq!(settings.get_str("wifi_key"), "s3cret-pass");
         assert!(queue.is_empty());
@@ -735,11 +721,11 @@ mod tests {
 
     #[test]
     fn a_setup_is_kept_in_a_file() {
-        let folder = Folder::new("setup");
-        let path = folder.0.join("till.txt");
+        let folder = TestDir::new("setup");
+        let path = folder.path().join("till.txt");
         let mut bench = Bench::new(queue_of);
         bench.draw(PAGE);
-        bench.page.file.set_path(&path);
+        bench.page.file.set_path(&path.display().to_string());
         let shown = bench.click("Save setup");
         assert!(shown.actions.is_empty(), "{:?}", shown.actions);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -752,30 +738,19 @@ mod tests {
         bench.click("Open setup");
         let shown = bench.draw(PAGE);
         assert!(shown.has(&format!("Setup from {}", path.display())));
-        let (settings, queue) = loaded(&bench.click("Load into the Settings tab"));
+        let (settings, queue) = loaded(&bench.click("Load into the Settings page"));
         assert!(settings.get_bool("paper_save_top"));
         assert_eq!(queue.len(), 2);
 
         // A setup from a file can also go back to its own printer.
         bench.printer = Some(printer());
-        assert!(bench.draw(PAGE).has("Load into the Settings tab"));
+        assert!(bench.draw(PAGE).has("Load into the Settings page"));
     }
 
     #[test]
     fn a_dropped_file_is_opened_and_a_wrong_one_is_refused() {
-        #[derive(Debug)]
-        struct Dropped(std::path::PathBuf);
-        impl egui::DroppedFile for Dropped {
-            fn path(&self) -> &Path {
-                &self.0
-            }
-
-            fn bytes(&self) -> Result<Vec<u8>, String> {
-                Err("the page reads the file itself".into())
-            }
-        }
-        let folder = Folder::new("drop");
-        let path = folder.0.join("letter.txt");
+        let folder = TestDir::new("drop");
+        let path = folder.path().join("letter.txt");
         std::fs::write(&path, "Dear customer").unwrap();
         let mut bench = Bench::new(no_queue);
         bench.draw(PAGE);
@@ -783,12 +758,12 @@ mod tests {
             let env = env(bench.printer.as_ref(), &bench.settings);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, PAGE)),
-                dropped_files: vec![std::sync::Arc::new(Dropped(path.clone()))],
-                ..Default::default()
+                ..dropped(&[&path])
             };
-            let _ = bench.ctx.run_ui(input, |ui| {
+            let mut output = bench.ctx.run_ui(input, |ui| {
                 bench.page.show(ui, &env);
             });
+            output.textures_delta.clear();
         };
         drop_file(&mut bench);
         let shown = bench.draw(PAGE);
@@ -826,7 +801,7 @@ mod tests {
             assert!(shown.has("The Windows queue settings of this setup are left out."));
             assert!(shown.has(reason), "{reason} in {:?}", shown.texts);
             // The rest can still be loaded.
-            assert!(shown.has("Load into the Settings tab"));
+            assert!(shown.has("Load into the Settings page"));
         }
         // An option that this queue does not have.
         bench.page.read_queue = |printer| {
@@ -844,10 +819,13 @@ mod tests {
         bench.click("Copy for another printer");
         bench.select_other();
         bench.ready = false;
-        assert!(bench.click("Load into the Settings tab").actions.is_empty());
+        assert!(bench
+            .click("Load into the Settings page")
+            .actions
+            .is_empty());
         bench.ready = true;
         bench.settings = {
-            let (settings, _) = loaded(&bench.click("Load into the Settings tab"));
+            let (settings, _) = loaded(&bench.click("Load into the Settings page"));
             settings
         };
         // The same setup again, for a printer that has it.
@@ -855,8 +833,8 @@ mod tests {
         bench.page.read_queue = |_| queue_of(&printer());
         show(&bench.ctx, PAGE, Vec::new(), |_| Vec::new());
         let shown = bench.draw(PAGE);
-        assert!(shown.has("The Settings tab shows these values already."));
-        assert!(!shown.has("Load into the Settings tab"));
+        assert!(shown.has("The Settings page shows these values already."));
+        assert!(!shown.has("Load into the Settings page"));
     }
 
     #[test]
@@ -886,7 +864,7 @@ mod tests {
         bench.page.setup = None;
         assert!(bench
             .draw(PAGE)
-            .has("Select a printer in the list on the left."));
+            .has("Select a printer in the list of printers."));
     }
 
     #[test]
@@ -905,7 +883,7 @@ mod tests {
             assert_eq!(shown.too_wide(size.x), Vec::<&str>::new());
             for label in [
                 "Also the network addresses",
-                "Load into the Settings tab",
+                "Load into the Settings page",
                 "Put this setup away",
                 "Copy for another printer",
                 "Save setup",

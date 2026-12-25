@@ -15,9 +15,9 @@ use rongta_usb::UsbPrinter;
 use super::demo::FIRST_STATE;
 use super::frame::in_row;
 use super::jobs::{BackendKind, DeviceOp, JobKey, JobOutput};
-use super::profile::typed_path;
 use super::style::ERROR;
 use super::{RongtaGui, Tab};
+use crate::pages::files::{dropped_files, full_path, typed_path};
 
 const DROP_LIMIT: usize = 16;
 
@@ -118,21 +118,11 @@ enum RowAction {
     Print(u32),
 }
 
+/// Why stored logos are off (see [`user_files_blocked`]). An upload without
+/// its copies would leave an outdated list.
+///
+/// [`user_files_blocked`]: crate::pages::files::user_files_blocked
 const LOGOS_BLOCKED: &str = "Wrongta is running as administrator, so it cannot upload or clear logos. The copies are kept in a folder that other programs of this user can change. Close Wrongta and start it normally to manage stored logos.";
-
-/// The logo copies are created, renamed and deleted in the user's profile.
-/// With administrator rights, a program that runs without them could redirect
-/// that folder and have other files changed. An upload without its copies
-/// would leave an outdated list, so all of it is off in that case.
-#[cfg(windows)]
-pub(super) fn logos_unsafe() -> bool {
-    rongta_app::elevate::shares_profile_with_unelevated().unwrap_or(true)
-}
-
-#[cfg(not(windows))]
-pub(super) fn logos_unsafe() -> bool {
-    false
-}
 
 impl RongtaGui {
     pub(super) fn prepare_logo_check(&mut self) -> Result<LogoConfirmation, String> {
@@ -446,9 +436,7 @@ impl RongtaGui {
                 .get(&port)
                 .is_some_and(|draft| draft.writing.is_some());
         let ready = idle && !reading;
-        let mut paths = ui
-            .ctx()
-            .input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        let mut paths = dropped_files(ui.ctx());
         if paths.len() > DROP_LIMIT {
             paths.truncate(DROP_LIMIT);
             self.toast(
@@ -456,10 +444,6 @@ impl RongtaGui {
                 false,
             );
         }
-        let mut paths: Vec<PathBuf> = paths
-            .into_iter()
-            .map(|file| file.path().to_path_buf())
-            .collect();
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Image file");
             in_row(ui, 280.0, |ui, width| {
@@ -472,12 +456,15 @@ impl RongtaGui {
             });
             if ui
                 .add_enabled(
-                    ready && typed_path(&self.logo_path).is_some(),
+                    ready && !typed_path(&self.logo_path).is_empty(),
                     egui::Button::new("Add image"),
                 )
                 .clicked()
             {
-                paths.extend(typed_path(&self.logo_path));
+                match full_path(&self.logo_path, self.files_dir.as_deref()) {
+                    Ok(path) => paths.push(path),
+                    Err(e) => self.report_error(e),
+                }
             }
         });
         ui.label(format!(
@@ -626,6 +613,7 @@ mod tests {
     use super::super::jobs::run_device_op;
     use super::super::testing::{draw_once, logo_gui, sim, sized};
     use super::*;
+    use crate::pages::testing::dropped;
     use egui::Color32;
     use rongta_settings::SettingValue;
 
@@ -1220,22 +1208,11 @@ mod tests {
 
     #[test]
     fn logo_drop_is_scoped_to_the_tab_and_checks_the_total_size() {
-        #[derive(Debug)]
-        struct Dropped(PathBuf);
-        impl egui::DroppedFile for Dropped {
-            fn path(&self) -> &std::path::Path {
-                &self.0
-            }
-            fn bytes(&self) -> Result<Vec<u8>, String> {
-                panic!("The GUI should use the file path.")
-            }
-        }
         let (mut gui, port, path) = logo_gui("logo_drop");
         image::GrayImage::new(384, 1024).save(&path).unwrap();
         let input = || {
             let mut input = sized(900., 560.);
-            let file = std::sync::Arc::new(Dropped(path.clone()));
-            input.dropped_files = vec![file.clone(), file];
+            input.dropped_files = dropped(&[&path, &path]).dropped_files;
             input
         };
         let ctx = egui::Context::default();

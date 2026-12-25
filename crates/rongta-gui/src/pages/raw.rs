@@ -18,9 +18,11 @@ use rongta_escpos::guard::{self, Class, Policy, Report};
 use rongta_escpos::EscPos;
 
 use super::codes::holds_wifi_password;
+use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
-use super::text::{problem_ui, push_text};
-use super::{main_button, send_button, split, typed_path, PageAction, PageEnv, Worker};
+use super::text::push_text;
+use super::{fail, hint, main_button, print_head, send_button, split, warn};
+use super::{PageAction, PageEnv, Worker};
 
 /// Largest file that can be sent.
 const MAX_FILE: u64 = 16 * 1024 * 1024;
@@ -108,7 +110,14 @@ struct Question {
 
 impl RawPage {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv) -> Vec<PageAction> {
-        self.take_dropped_file(ui.ctx(), env);
+        let mut actions = Vec::new();
+        // A dropped file is meant for this page even while it shows hex or
+        // text.
+        if let Some(path) = dropped_file(ui.ctx(), &mut actions) {
+            self.source = Source::File;
+            self.path = path.display().to_string();
+            self.load(ui.ctx(), env, path);
+        }
         if let Some(result) = self.loading.poll() {
             match result {
                 Ok(file) => {
@@ -122,7 +131,6 @@ impl RawPage {
                 }
             }
         }
-        let mut actions = Vec::new();
         split(
             ui,
             "raw",
@@ -134,13 +142,11 @@ impl RawPage {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
-        ui.heading("Send raw data");
-        ui.label(
-            RichText::new(
-                "For printer commands from a manual or from another program. The data is sent \
+        print_head(ui, env, "Raw data");
+        hint(
+            ui,
+            "For printer commands from a manual or from another program. The data is sent \
                  as it stands, without a reset before or after it.",
-            )
-            .weak(),
         );
         ui.horizontal_wrapped(|ui| {
             for (source, name) in [
@@ -185,7 +191,12 @@ impl RawPage {
             (Ok(_), None) => Some("The data is still being checked.".into()),
         };
         if let Some(problem) = &problem {
-            problem_ui(ui, problem);
+            // A file that could not be read, or something still to do.
+            if self.source == Source::File && self.file_problem.is_some() {
+                fail(ui, problem);
+            } else {
+                warn(ui, problem);
+            }
         }
         let findings = findings.flatten();
         if let Some(findings) = findings {
@@ -244,8 +255,9 @@ impl RawPage {
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(name);
-        ui.label(
-            RichText::new("Two digits for each byte, with or without spaces: 1B 40 0A").weak(),
+        hint(
+            ui,
+            "Two digits for each byte, with or without spaces: 1B 40 0A",
         );
     }
 
@@ -266,35 +278,24 @@ impl RawPage {
                  stays selected until its next reset.",
             );
         }
-        ui.label(RichText::new(note).weak());
+        hint(ui, note);
     }
 
     fn file_ui(&mut self, ui: &mut egui::Ui, env: &PageEnv) {
-        let name = ui.label("File").id;
-        let path = ui
-            .add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY))
-            .labelled_by(name);
-        let enter = path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.horizontal_wrapped(|ui| {
-            let typed = !typed_path(&self.path).is_empty();
-            let load = ui
-                .add_enabled(typed, egui::Button::new("Load file"))
-                .on_disabled_hover_text("Type or paste the path of a file first.");
-            if load.clicked() || (enter && typed) {
-                let path = PathBuf::from(typed_path(&self.path));
-                self.load(ui.ctx(), env, path);
+        let busy = self.loading.is_running();
+        if file_field(ui, "File", &mut self.path, "Load file", busy) {
+            match full_path(&self.path, env.files_dir) {
+                Ok(path) => self.load(ui.ctx(), env, path),
+                Err(e) => {
+                    self.file = None;
+                    self.file_problem = Some(e);
+                }
             }
-            if self.loading.is_running() {
-                ui.spinner();
-                ui.label("Reading the file...");
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Type or paste a path, or drop a file here. Files that a program \
-                 printed to a file for this printer can be sent again here.",
-            )
-            .weak(),
+        }
+        hint(
+            ui,
+            "Type or paste the path of a file, or drop the file on this window. What a program \
+                 printed to a file for this printer can be sent here.",
         );
         if let Some(file) = &self.file {
             ui.label(format!(
@@ -305,24 +306,11 @@ impl RawPage {
         }
     }
 
-    /// Load the first file dropped on the window. A dropped file is meant for
-    /// this page even while it shows hex or text.
-    fn take_dropped_file(&mut self, ctx: &egui::Context, env: &PageEnv) {
-        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        if let Some(file) = dropped.first() {
-            let path = file.path().to_path_buf();
-            self.source = Source::File;
-            self.path = path.display().to_string();
-            self.load(ctx, env, path);
-        }
-    }
-
     fn load(&mut self, ctx: &egui::Context, env: &PageEnv, path: PathBuf) {
         self.file = None;
         self.file_problem = None;
         self.loading
             .start(ctx, env.synchronous, move || LoadedFile::read(&path));
-        ctx.request_repaint();
     }
 
     /// The bytes of the chosen source, or why there are none.
@@ -639,44 +627,8 @@ fn plural(n: usize, what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::testing::{assert_nothing_is_cut_off, sent, Fixture, User};
+    use crate::pages::testing::{assert_nothing_is_cut_off, dropped, sent, Fixture, TestDir, User};
     use rongta_escpos::rp332;
-
-    /// A folder for test files that is removed at the end.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let name = format!("rongta-raw-{name}-{}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            Folder(path)
-        }
-
-        fn file(&self, name: &str, data: &[u8]) -> PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, data).unwrap();
-            path
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[derive(Debug)]
-    struct Dropped(PathBuf);
-
-    impl egui::DroppedFile for Dropped {
-        fn path(&self) -> &Path {
-            &self.0
-        }
-        fn bytes(&self) -> Result<Vec<u8>, String> {
-            panic!("the page should use the path")
-        }
-    }
 
     fn hex(data: &[u8]) -> String {
         data.iter().map(|b| format!("{b:02X} ")).collect()
@@ -852,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_file_is_loaded_from_a_quoted_path_or_dropped() {
-        let folder = Folder::new("files");
+        let folder = TestDir::new("raw-files");
         let receipt = folder.file("my receipt.bin", b"\x1B@Hello\n");
         let wifi = folder.file("wifi.bin", b"WIFI:T:WPA;S:a;P:secret;;\n");
         let fixture = Fixture::default();
@@ -876,11 +828,7 @@ mod tests {
         );
 
         user.click("Hex", &mut draw);
-        let input = egui::RawInput {
-            dropped_files: vec![Arc::new(Dropped(wifi))],
-            ..Default::default()
-        };
-        user.frame(input, &mut draw);
+        user.frame(dropped(&[&wifi]), &mut draw);
         let actions = user.click("Send file", &mut draw);
         // A password in the data keeps it out of the log.
         assert_eq!(
@@ -891,10 +839,10 @@ mod tests {
 
     #[test]
     fn unsuitable_files_are_explained() {
-        let folder = Folder::new("unsuitable");
+        let folder = TestDir::new("raw-unsuitable");
         let good = folder.file("good.bin", b"Hello\n");
         let empty = folder.file("empty.bin", b"");
-        let large = folder.0.join("large.bin");
+        let large = folder.path().join("large.bin");
         File::create(&large).unwrap().set_len(MAX_FILE + 1).unwrap();
         let fixture = Fixture::default();
         let user = User::new(1000.0, 1000.0);
@@ -909,10 +857,10 @@ mod tests {
             state(&user, "Send file", &mut draw)
         };
         for (path, why) in [
-            (&folder.0, "is a folder"),
+            (folder.path(), "is a folder"),
             (&empty, "is empty"),
             (&large, "larger than 16 MB"),
-            (&folder.0.join("missing.bin"), "cannot be read"),
+            (&folder.path().join("missing.bin"), "cannot be read"),
         ] {
             assert!(load(&good).0);
             // The file from before must not stay behind the button.

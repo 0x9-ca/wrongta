@@ -327,7 +327,7 @@ fn image(bitmap: &Bitmap, rows: Range<usize>) -> egui::ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::testing::draw;
+    use crate::pages::testing;
 
     /// Draw `data` until the picture is up to date.
     fn show(ctx: &egui::Context, preview: &mut Preview, data: &[u8]) {
@@ -341,7 +341,7 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, preview: &mut Preview, data: &[u8]) {
-        draw(ctx, vec2(400.0, 800.0), Vec::new(), |ui| {
+        testing::show(ctx, vec2(400.0, 800.0), Vec::new(), |ui| {
             preview.show(ui, data, 576);
             Vec::new()
         });
@@ -481,7 +481,7 @@ mod tests {
         let problem = preview.drawn.as_ref().unwrap().problem.as_deref().unwrap();
         assert!(problem.contains("first 3 m"), "{problem}");
         // A paper width that cannot be drawn is no reason to stop.
-        draw(&ctx, vec2(400.0, 800.0), Vec::new(), |ui| {
+        testing::show(&ctx, vec2(400.0, 800.0), Vec::new(), |ui| {
             preview.show(ui, b"A\n", 0);
             Vec::new()
         });

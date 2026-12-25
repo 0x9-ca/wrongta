@@ -25,6 +25,7 @@ mod log_page;
 mod logos;
 mod operations;
 mod page_host;
+mod places;
 mod printers;
 mod profile;
 mod queue_panel;
@@ -51,11 +52,13 @@ use rongta_settings::Section;
 use rongta_usb::NotAllowedPrinter;
 
 use crate::options::Start;
+use crate::pages::files::user_files_blocked;
 
 use dialogs::{Confirm, Toast};
 pub(crate) use jobs::panic_message;
+pub(crate) use places::self_check;
 use jobs::{BackendKind, JobKey, Jobs, RemovalRefresh};
-use logos::{logos_unsafe, LogoConfirmation, LogoDraft};
+use logos::{LogoConfirmation, LogoDraft};
 use printers::EditOwner;
 use queue_panel::{QueueAccess, QueuePanel, WindowsQueues};
 use settings_page::{Part, SaveButtonLayout, SettingsLayout};
@@ -92,57 +95,6 @@ pub fn run(start: Start) -> Result<(), String> {
         Box::new(move |cc| Ok(Box::new(RongtaGui::new(cc, start)))),
     )
     .map_err(|e| e.to_string())
-}
-
-/// Render every page once without a window; used by `--self-check` and tests.
-pub fn self_check(demo: bool) -> Result<(), String> {
-    let ctx = egui::Context::default();
-    let mut gui = RongtaGui::headless(demo);
-    let draw_frame = |gui: &mut RongtaGui| {
-        gui.poll_jobs();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.draw(ui));
-        output.textures_delta.clear();
-    };
-    let mut confirmation = Some(gui.prepare_logo_check()?);
-    for tab in Tab::ALL {
-        gui.tab = tab;
-        for section in Section::ALL {
-            gui.settings_section = section;
-            if tab == Tab::Settings && section == Section::Logo {
-                gui.pending_logo = confirmation.take();
-            }
-            gui.settings_queue_tab = false;
-            draw_frame(&mut gui);
-        }
-        // The Windows queue settings tab of the Settings page.
-        gui.tab = Tab::Settings;
-        gui.settings_queue_tab = true;
-        draw_frame(&mut gui);
-        gui.settings_queue_tab = false;
-    }
-    for index in 0..gui.pages.len() {
-        gui.open_listed_page(index);
-        draw_frame(&mut gui);
-    }
-    // The dialogs. The question about another printer goes away by itself
-    // when nothing is unsaved.
-    gui.app.dirty = true;
-    for confirm in [
-        Confirm::SwitchPrinter(String::new(), String::new()),
-        Confirm::LoadSettings,
-        Confirm::ReplaceExport(PathBuf::new()),
-        Confirm::RemoveQueues,
-        Confirm::Close,
-    ] {
-        gui.confirm = Some(confirm);
-        draw_frame(&mut gui);
-    }
-    gui.confirm = None;
-    gui.toast("self-check", true);
-    gui.poll_jobs();
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| gui.toast_area(ui.ctx()));
-    output.textures_delta.clear();
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,12 +144,12 @@ pub struct RongtaGui {
     /// decides).
     #[cfg_attr(not(test), allow(dead_code))]
     wifi_override: Option<bool>,
-    /// The Settings tab shows the Windows queue settings instead of a
+    /// The Settings page shows the Windows queue settings instead of a
     /// section of the saved settings.
     settings_queue_tab: bool,
     logo_drafts: HashMap<String, LogoDraft>,
     /// Leave the saved logo copies and the logos in the printer alone (see
-    /// [`logos_unsafe`]).
+    /// [`user_files_blocked`]).
     logos_blocked: bool,
     // Keep at most one more drop per printer while its files are being read.
     /// Images that wait for an earlier read, with their width in dots.
@@ -363,7 +315,7 @@ impl RongtaGui {
             settings_queue_tab: false,
             logo_drafts: HashMap::new(),
             // Tests set this themselves, whatever rights they run with.
-            logos_blocked: !cfg!(test) && logos_unsafe(),
+            logos_blocked: !cfg!(test) && user_files_blocked(),
             queued_drops: HashMap::new(),
             pending_logo: None,
             logo_path: String::new(),
@@ -467,9 +419,7 @@ mod tests {
     use super::testing::{Tex, demo_gui, draw_once, frame, logo_gui, on_usb_ports, queue_read, rongta_queue, save_png, sized};
 
     #[test]
-    fn every_page_renders_headless() {
-        self_check(true).unwrap();
-
+    fn the_logo_list_is_drawn() {
         let (mut gui, _, _) = logo_gui("logo_render");
         let ctx = egui::Context::default();
         draw_once(&mut gui, &ctx, sized(900.0, 560.0));

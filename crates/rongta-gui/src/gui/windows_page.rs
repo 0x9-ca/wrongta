@@ -32,7 +32,7 @@ fn monitor_state() -> Result<bool, String> {
 
 impl RongtaGui {
     pub(super) fn windows_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Windows printers");
+        ui.heading("Driver and queues");
         ui.label(
             "Install the UniDrv driver and create one queue per connected printer on its \
              Windows USB port. You can adjust queue settings in Windows printer properties.",

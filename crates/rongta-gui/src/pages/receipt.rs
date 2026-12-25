@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui;
-use egui::RichText;
 use rongta_app::user_files::{self, WriteMode};
 use rongta_escpos::codepage::CodePage;
 use rongta_escpos::receipt::{Data, Options, Receipt, Template, TemplateError};
@@ -23,10 +22,12 @@ use rongta_escpos::render::{self, render};
 use rongta_escpos::Bitmap;
 use rongta_image::{logo, ImageOptions};
 
+use super::codes::holds_wifi_password;
+use super::files::{dropped_file, file_field, full_path, user_files_blocked};
 use super::preview::Preview;
 use super::{
-    check_print, choice, dpi, dropped_files, labelled, main_button, paper_remark, send_button,
-    split, typed_path, user_files_blocked, PageAction, PageEnv, Worker,
+    ask, check_print, choice, dpi, fail, hint, labelled, main_button, print_head, send_button,
+    split, untested, warn, PageAction, PageEnv, Worker,
 };
 
 /// Largest design file. The template language has the same limit.
@@ -807,8 +808,6 @@ pub(crate) struct ReceiptPage {
 
     builder: Worker<Run>,
     question: Option<Question>,
-    /// The question was on the screen in the last frame.
-    asked: bool,
     run: Option<Run>,
     /// How the last run ended.
     message: Option<String>,
@@ -833,14 +832,7 @@ impl ReceiptPage {
             "receipt",
             self,
             |ui, page| {
-                ui.heading("Receipts");
-                ui.label(
-                    RichText::new(
-                        "No print of these designs on an RP332 is recorded yet. Print one receipt \
-                         before you print many.",
-                    )
-                    .weak(),
-                );
+                print_head(ui, env, "Receipts");
                 // The run goes on with what it was started with.
                 ui.add_enabled_ui(!page.is_busy(), |ui| {
                     page.design_ui(ui, env, &mut actions);
@@ -856,7 +848,7 @@ impl ReceiptPage {
             },
             |ui, page| {
                 if page.error().is_some() && !page.paper.is_empty() {
-                    ui.label(RichText::new("The receipt before the error:").weak());
+                    hint(ui, "The receipt before the error:");
                 }
                 if !page.paper.is_empty() {
                     page.preview.show(ui, &page.paper, env.width_dots);
@@ -894,8 +886,7 @@ impl ReceiptPage {
             1 => "Print receipt".into(),
             total => format!("Print receipt {} of {total}", run.done + 1),
         };
-        // A QR code for a Wi-Fi network holds its password.
-        let private = data.windows(5).any(|bytes| bytes == b"WIFI:");
+        let private = holds_wifi_password(&data);
         Some(PageAction::Send {
             label,
             data,
@@ -1106,17 +1097,15 @@ impl ReceiptPage {
     }
 
     fn take_drop(&mut self, ui: &egui::Ui, env: &PageEnv<'_>, actions: &mut Vec<PageAction>) {
-        let files = dropped_files(ui);
-        let Some(path) = files.first() else { return };
+        let Some(path) = dropped_file(ui.ctx(), actions) else {
+            return;
+        };
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
         let problem = if self.is_busy() {
             "The file was not opened, because receipts are being printed."
         } else if extension == "txt" || extension == "csv" {
-            self.read(ui.ctx(), env, path, extension == "csv");
-            if files.len() == 1 {
-                return;
-            }
-            "Only the first of the dropped files is used."
+            self.read(ui.ctx(), env, &path, extension == "csv");
+            return;
         } else {
             "Drop a design (.txt) or a table (.csv)."
         };
@@ -1313,7 +1302,7 @@ impl ReceiptPage {
                 self.list_saved(env, actions);
             }
             if self.is_changed() {
-                ui.label(RichText::new("changed").weak());
+                hint(ui, "changed");
             }
         });
         if let Some(index) = built_in {
@@ -1322,7 +1311,7 @@ impl ReceiptPage {
             self.open_saved(env, &name, actions);
         }
         if self.blocked {
-            ui.label(RichText::new(BLOCKED).weak());
+            hint(ui, BLOCKED);
             return;
         }
         let name = check_name(self.name.trim());
@@ -1349,7 +1338,7 @@ impl ReceiptPage {
             }
         });
         if let Err(e) = name {
-            ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
+            warn(ui, e);
         }
     }
 
@@ -1363,7 +1352,7 @@ impl ReceiptPage {
         if let Some(e) = self.error().cloned() {
             ui.horizontal_wrapped(|ui| {
                 let text = format!("Line {}: {}", e.line, e.message);
-                ui.label(RichText::new(text).color(ui.visuals().error_fg_color));
+                fail(ui, text);
                 if ui.button("Show the line").clicked() {
                     self.select = Some(line_range(&self.text, e.line));
                 }
@@ -1382,7 +1371,7 @@ impl ReceiptPage {
                 }
                 if let Some(dir) = &self.pictures.dir {
                     let text = format!("Put the picture files into {}", dir.display());
-                    ui.label(RichText::new(text).weak());
+                    hint(ui, text);
                 }
             });
         }
@@ -1449,7 +1438,7 @@ impl ReceiptPage {
             });
             // A dropped file can fail while this part is closed.
             if let Some(e) = &self.read_error {
-                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+                fail(ui, e);
             }
             return;
         };
@@ -1470,7 +1459,7 @@ impl ReceiptPage {
                 "Columns that the design does not use: {}",
                 unused.join(", ")
             );
-            ui.label(RichText::new(text).weak());
+            hint(ui, text);
         }
         if let Some((line, value)) = table.shortened(&used) {
             let text = format!(
@@ -1478,7 +1467,7 @@ impl ReceiptPage {
                  digits. Format the column as text in Excel, enter the numbers again and save the \
                  file."
             );
-            ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+            warn(ui, text);
         }
         let rows = table.rows.len();
         ui.horizontal_wrapped(|ui| {
@@ -1488,9 +1477,9 @@ impl ReceiptPage {
                 });
             }
         });
-        ui.label(
-            RichText::new("Row 1 is the one below the headings. The preview shows the first row.")
-                .weak(),
+        hint(
+            ui,
+            "Row 1 is the one below the headings. The preview shows the first row.",
         );
         if close {
             self.table = None;
@@ -1502,22 +1491,17 @@ impl ReceiptPage {
             "The first row of the file holds the names of the values, such as number and shop. In \
              Excel, save the sheet as CSV UTF-8.",
         );
-        ui.horizontal_wrapped(|ui| {
-            let field = labelled(ui, "CSV file", |ui| {
-                let width = ui.available_width().min(260.0);
-                ui.add(egui::TextEdit::singleline(&mut self.table_path).desired_width(width))
-            });
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let path = typed_path(&self.table_path).to_string();
-            let open = ui.add_enabled(!path.is_empty(), egui::Button::new("Open file"));
-            if open.clicked() || enter && !path.is_empty() {
-                self.read(ui.ctx(), env, Path::new(&path), true);
+        let busy = self.reader.is_running();
+        if file_field(ui, "CSV file", &mut self.table_path, "Open file", busy) {
+            match full_path(&self.table_path, env.files_dir) {
+                Ok(path) => self.read(ui.ctx(), env, &path, true),
+                Err(e) => self.read_error = Some(e),
             }
-            if self.reader.is_running() {
-                ui.spinner();
-            }
-        });
-        ui.label(RichText::new("Or drop the file on this window.").weak());
+        }
+        hint(
+            ui,
+            "Type or paste the path of a file, or drop the file on this window.",
+        );
     }
 
     fn values_ui(&mut self, ui: &mut egui::Ui) {
@@ -1569,7 +1553,7 @@ impl ReceiptPage {
         }
         if !empty.is_empty() {
             let text = format!("Nothing prints for the empty values: {}", empty.join(", "));
-            ui.label(RichText::new(text).weak());
+            hint(ui, text);
         }
         for list in lists {
             ui.add_space(4.0);
@@ -1650,9 +1634,6 @@ impl ReceiptPage {
     }
 
     fn print_ui(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) {
-        if let Some(remark) = paper_remark(env) {
-            ui.label(RichText::new(remark).color(ui.visuals().warn_fg_color));
-        }
         if let Some((_, Ok(shown))) = &self.rendered {
             let warnings = shown.receipt.warnings.iter().take(3);
             let mut remarks: Vec<String> = warnings
@@ -1660,7 +1641,7 @@ impl ReceiptPage {
                 .collect();
             remarks.extend(shown.check.clone().ok().flatten());
             for remark in remarks {
-                ui.label(RichText::new(remark).color(ui.visuals().warn_fg_color));
+                warn(ui, remark);
             }
         }
         if let Some(run) = &mut self.run {
@@ -1716,6 +1697,9 @@ impl ReceiptPage {
             _ => format!("Print {count} receipts"),
         };
         let problem = self.problem();
+        if let Some(problem) = &problem {
+            warn(ui, problem);
+        }
         let waiting =
             (self.is_busy() || self.rendering.is_some()).then_some("The preview is not ready yet.");
         ui.horizontal_wrapped(|ui| {
@@ -1727,12 +1711,10 @@ impl ReceiptPage {
                 ui.spinner();
             }
         });
-        if let Some(problem) = problem {
-            ui.label(RichText::new(problem).color(ui.visuals().warn_fg_color));
-        }
         if let Some(message) = &self.message {
             ui.label(message);
         }
+        untested(ui, "These designs");
     }
 
     /// Start to build the receipts that the choices ask for.
@@ -1773,7 +1755,6 @@ impl ReceiptPage {
         actions: &mut Vec<PageAction>,
     ) {
         let Some(question) = &self.question else {
-            self.asked = false;
             return;
         };
         let (title, text, yes) = match question {
@@ -1819,8 +1800,9 @@ impl ReceiptPage {
                 ("Print now?", text, "Print now")
             }
         };
-        let answer = ask(ctx, title, &text, yes, !self.asked);
-        self.asked = true;
+        let answer = ask(ctx, title, yes, "Cancel", |ui| {
+            ui.label(text);
+        });
         let Some(answer) = answer else { return };
         let question = self.question.take();
         if !answer {
@@ -1834,31 +1816,6 @@ impl ReceiptPage {
             None => {}
         }
     }
-}
-
-/// Ask over the window. The keyboard starts on the button that changes
-/// nothing.
-fn ask(ctx: &egui::Context, title: &str, text: &str, yes: &str, first: bool) -> Option<bool> {
-    let mut answer = None;
-    let response = egui::Modal::new(egui::Id::unique("receipt question")).show(ctx, |ui| {
-        ui.set_max_width((ctx.content_rect().width() - 80.0).clamp(160.0, 420.0));
-        ui.heading(title);
-        ui.label(text);
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(yes).clicked() {
-                answer = Some(true);
-            }
-            let cancel = ui.button("Cancel");
-            if first {
-                cancel.request_focus();
-            }
-            if cancel.clicked() {
-                answer = Some(false);
-            }
-        });
-    });
-    answer.or_else(|| response.should_close().then_some(false))
 }
 
 #[cfg(test)]

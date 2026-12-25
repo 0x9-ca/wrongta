@@ -1,17 +1,15 @@
 //! The Activity tab.
 
 use std::fmt::Write as _;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui::RichText;
 
-use rongta_app::user_files::{self, WriteMode};
 use rongta_app::{LogEntry, LogKind};
 
 use super::style::{ACCENT, ERROR, SUCCESS, WEAK_TEXT};
 use super::RongtaGui;
+use crate::pages::files::{free_name, save_new};
 
 /// The word for the kind of an entry, on screen and in a copy.
 fn kind_text(kind: LogKind) -> &'static str {
@@ -40,21 +38,6 @@ fn log_text(log: &[LogEntry]) -> String {
         );
     }
     text
-}
-
-/// Save `text` in `folder` as `<stem>.txt`, or as the first
-/// `<stem>-<number>.txt` that does not exist yet.
-fn save_new(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
-    let names = (2..1000).map(|number| format!("{stem}-{number}.txt"));
-    for name in std::iter::once(format!("{stem}.txt")).chain(names) {
-        let path = folder.join(name);
-        match user_files::write(folder, &path, text, WriteMode::New) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.source.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(format!("{} holds too many of them", folder.display()))
 }
 
 impl RongtaGui {
@@ -107,7 +90,8 @@ impl RongtaGui {
             );
             return;
         };
-        match save_new(&folder, "wrongta-activity", &log_text(&self.app.log)) {
+        let path = free_name(&folder, "wrongta-activity");
+        match save_new(path, &log_text(&self.app.log)) {
             Ok(path) => {
                 self.report_success(format!("Saved the activity log as {}.", path.display()))
             }

@@ -25,7 +25,7 @@ use rongta_usb::usb_ids::format_usb_id;
 use rongta_usb::UsbPrinter;
 
 use super::documents::{self, Change, Changes, Queues};
-use super::{PageAction, PageEnv, Visits, Worker};
+use super::{column, fail, hint, send, warn, PageAction, PageEnv, Visits, Worker};
 
 /// An older answer of the printer says nothing about now: the paper can have
 /// been changed since.
@@ -108,31 +108,29 @@ impl Troubleshoot {
             .queues
             .get_or_insert_with(|| documents::queues(env.demo))
             .clone();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.heading("The printer does not print");
-                ui.label(match env.printer {
-                    Some(_) => format!("This checks {} and its Windows queue.", env.printer_name),
-                    None => "No printer is selected, so this checks why it may be missing.".into(),
-                });
-                ui.add_space(4.0);
-                if self.changes.show(ui, env, &queues, &mut actions) {
-                    self.outdated = true;
-                }
-                self.check(ui.ctx(), env, &queues);
-                if let Some(result) = self.worker.poll() {
-                    match result {
-                        Ok(facts) => self.checked = Some(self.judge(facts)),
-                        Err(e) => {
-                            actions.push(PageAction::Error(format!("The check failed: {e}")));
-                        }
+        column(ui, "troubleshoot", |ui| {
+            ui.heading("Printer does not print");
+            ui.label(match env.printer {
+                Some(_) => format!("This checks {} and its Windows queue.", env.printer_name),
+                None => "No printer is selected, so this checks why it may be missing.".into(),
+            });
+            ui.add_space(4.0);
+            if self.changes.show(ui, env, &queues, &mut actions) {
+                self.outdated = true;
+            }
+            self.check(ui.ctx(), env, &queues);
+            if let Some(result) = self.worker.poll() {
+                match result {
+                    Ok(facts) => self.checked = Some(self.judge(facts)),
+                    Err(e) => {
+                        actions.push(PageAction::Error(format!("The check failed: {e}")));
                     }
                 }
-                self.controls(ui, env, &mut actions);
-                ui.separator();
-                self.findings(ui, env, &mut actions);
-            });
+            }
+            self.controls(ui, env, &mut actions);
+            ui.separator();
+            self.findings(ui, env, &mut actions);
+        });
         actions
     }
 
@@ -197,12 +195,12 @@ impl Troubleshoot {
     fn controls(&mut self, ui: &mut egui::Ui, env: &PageEnv, actions: &mut Vec<PageAction>) {
         ui.horizontal_wrapped(|ui| {
             let checking = self.asking || self.worker.is_running();
-            let hint = "Reads the Windows queue and asks the printer for its status. Nothing is \
+            let what = "Reads the Windows queue and asks the printer for its status. Nothing is \
                         sent while Windows is printing.";
             let button = egui::Button::new("Check again");
             if ui
                 .add_enabled(!checking, button)
-                .on_hover_text(hint)
+                .on_hover_text(what)
                 .clicked()
             {
                 if env.ready {
@@ -223,7 +221,7 @@ impl Troubleshoot {
                 });
             } else if let Some(checked) = &self.checked {
                 let time = rongta_app::time_text(checked.at);
-                ui.label(RichText::new(format!("Checked at {time}")).weak());
+                hint(ui, format!("Checked at {time}"));
             }
         });
     }
@@ -236,7 +234,7 @@ impl Troubleshoot {
         for (index, advice) in checked.advice.iter().enumerate() {
             if index == 1 {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Other things to check").strong());
+                ui.strong("Other things to check");
             }
             ui.push_id((index, advice.code), |ui| {
                 ui.group(|ui| {
@@ -275,11 +273,7 @@ impl Troubleshoot {
             Fix::PrintTestPage => {
                 let button = egui::Button::new("Print a test page");
                 if ui.add_enabled(env.ready, button).clicked() {
-                    actions.push(PageAction::Send {
-                        label: "Test page".into(),
-                        data: TestPage::default().encode(),
-                        private: false,
-                    });
+                    actions.push(send("Test page", TestPage::default().encode()));
                 }
             }
             Fix::AddQueue => {
@@ -337,10 +331,10 @@ fn advice_ui(ui: &mut egui::Ui, advice: &Advice, first: bool) {
     // The word says it to people who cannot tell the colours apart.
     match advice.severity {
         Severity::Problem => {
-            ui.colored_label(ui.visuals().error_fg_color, "This keeps it from printing");
+            fail(ui, "This keeps it from printing");
         }
         Severity::Warning => {
-            ui.colored_label(ui.visuals().warn_fg_color, "This can keep it from printing");
+            warn(ui, "This can keep it from printing");
         }
         Severity::Info => {}
     }

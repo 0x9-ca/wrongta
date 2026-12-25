@@ -113,7 +113,7 @@ fn status_grid(ui: &mut egui::Ui, report: &StatusReport) {
 
 impl RongtaGui {
     pub(super) fn status_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Status");
+        ui.heading("Printer status");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.device_ready(), egui::Button::new("Query status"))

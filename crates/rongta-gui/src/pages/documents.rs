@@ -12,12 +12,11 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::RichText;
 use rongta_app::diagnose::{self, Facts, Limits, QueueFacts, Severity, StatusFact};
 use rongta_app::jobs::{self, Job, JobState, Queue};
 use rongta_usb::UsbPrinter;
 
-use super::{PageAction, PageEnv, Visits, Worker};
+use super::{ask, column, fail, hint, warn, PageAction, PageEnv, Visits, Worker};
 
 /// Time between two readings of the list while the page is visible.
 const READ_AGAIN: Duration = Duration::from_secs(5);
@@ -355,7 +354,7 @@ impl Changes {
         actions: &mut Vec<PageAction>,
     ) -> bool {
         if let Some(note) = self.note {
-            ui.colored_label(ui.visuals().warn_fg_color, note);
+            warn(ui, note);
             if ui.button("Done").clicked() {
                 self.note = None;
             }
@@ -391,37 +390,23 @@ impl Changes {
 
     /// The dialog. `Some` holds the answer.
     fn question(&self, ctx: &egui::Context) -> Option<bool> {
-        let asked = self.asked.as_ref()?;
-        let mut answer = None;
-        let response = egui::Modal::new(egui::Id::unique("document change")).show(ctx, |ui| {
-            ui.set_max_width((ctx.content_rect().width() - 40.0).clamp(120.0, 440.0));
-            ui.heading(asked.change.question(&asked.job));
-            ui.add_space(4.0);
-            ui.label(RichText::new(title(&asked.job)).strong());
-            let user = match asked.job.user.as_str() {
-                "" => String::new(),
-                user => format!(" from {user}"),
-            };
-            ui.label(format!(
-                "Document {}{user} in the queue {}.",
-                asked.job.id, asked.queue
-            ));
-            ui.label(asked.change.consequence());
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                // Not "Cancel", which would have two meanings here.
-                if ui.button(asked.change.button(&asked.job)).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Go back").clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-        if answer.is_none() && response.should_close() {
-            answer = Some(false);
-        }
-        answer
+        let Asked { change, queue, job } = self.asked.as_ref()?;
+        // Not "Cancel", which would have two meanings here.
+        ask(
+            ctx,
+            change.question(job),
+            change.button(job),
+            "Go back",
+            |ui| {
+                ui.strong(title(job));
+                let user = match job.user.as_str() {
+                    "" => String::new(),
+                    user => format!(" from {user}"),
+                };
+                ui.label(format!("Document {}{user} in the queue {queue}.", job.id));
+                ui.label(change.consequence());
+            },
+        )
     }
 }
 
@@ -448,46 +433,44 @@ impl Documents {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv) -> Vec<PageAction> {
         let mut actions = Vec::new();
         let queues = self.queues.get_or_insert_with(|| queues(env.demo)).clone();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.heading("Waiting documents");
-                ui.label(match env.printer {
-                    Some(_) => format!(
-                        "What programs sent to {} through Windows and what has not left the \
+        column(ui, "documents", |ui| {
+            ui.heading("Waiting documents");
+            ui.label(match env.printer {
+                Some(_) => format!(
+                    "What programs sent to {} through Windows and what has not left the \
                          queue yet.",
-                        env.printer_name
-                    ),
-                    None => "No printer is selected. This is what waits in the queues of all \
+                    env.printer_name
+                ),
+                None => "No printer is selected. This is what waits in the queues of all \
                              Rongta printers."
-                        .to_string(),
-                });
-                let refresh = ui
-                    .horizontal_wrapped(|ui| {
-                        let clicked = ui.button("Read again").clicked();
-                        // The regular reading would make it flicker.
-                        if self.facts.is_none() || self.changes.busy() {
-                            ui.spinner();
-                        }
-                        clicked
-                    })
-                    .inner;
-                let changed = self.changes.show(ui, env, &queues, &mut actions);
-                self.read(ui.ctx(), env, &queues, refresh || changed);
-                if let Some(result) = self.reader.poll() {
-                    self.read_at = Some(Instant::now());
-                    match result {
-                        Ok(facts) => self.facts = Some(facts),
-                        Err(e) => {
-                            actions.push(PageAction::Error(format!(
-                                "The waiting documents could not be read: {e}"
-                            )));
-                        }
+                    .to_string(),
+            });
+            let refresh = ui
+                .horizontal_wrapped(|ui| {
+                    let clicked = ui.button("Read the list again").clicked();
+                    // The regular reading would make it flicker.
+                    if self.facts.is_none() || self.changes.busy() {
+                        ui.spinner();
+                    }
+                    clicked
+                })
+                .inner;
+            let changed = self.changes.show(ui, env, &queues, &mut actions);
+            self.read(ui.ctx(), env, &queues, refresh || changed);
+            if let Some(result) = self.reader.poll() {
+                self.read_at = Some(Instant::now());
+                match result {
+                    Ok(facts) => self.facts = Some(facts),
+                    Err(e) => {
+                        actions.push(PageAction::Error(format!(
+                            "The waiting documents could not be read: {e}"
+                        )));
                     }
                 }
-                ui.separator();
-                self.list(ui);
-            });
+            }
+            ui.separator();
+            self.list(ui);
+        });
         actions
     }
 
@@ -537,18 +520,15 @@ impl Documents {
             let advice = diagnose::diagnose(facts);
             let reason = advice.iter().find(|advice| reasons.contains(&advice.code));
             if let Some(reason) = reason {
-                let colour = match reason.severity {
-                    Severity::Problem => ui.visuals().error_fg_color,
-                    _ => ui.visuals().warn_fg_color,
-                };
-                ui.colored_label(colour, format!("{}.", reason.title));
+                let title = format!("{}.", reason.title);
+                match reason.severity {
+                    Severity::Problem => fail(ui, title),
+                    _ => warn(ui, title),
+                }
                 ui.label(&reason.explanation);
                 ui.label(&reason.action);
             } else if let Err(e) = &facts.queues {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "The Windows print queues could not be read.",
-                );
+                warn(ui, "The Windows print queues could not be read.");
                 ui.label(e);
             } else {
                 ui.label("Windows has no queue with a Rongta driver.");
@@ -559,13 +539,11 @@ impl Documents {
             queue_ui(ui, entry, facts.now, &mut self.changes);
             ui.add_space(8.0);
         }
-        ui.label(
-            RichText::new(
-                "The list is read again every few seconds. A document that is printing can only \
+        hint(
+            ui,
+            "The list is read again every few seconds. A document that is printing can only \
                  be cancelled. You can change your own documents. Those of other users need an \
                  administrator.",
-            )
-            .weak(),
         );
     }
 }
@@ -573,18 +551,17 @@ impl Documents {
 /// One queue with its documents.
 fn queue_ui(ui: &mut egui::Ui, entry: &QueueFacts, now: i64, changes: &mut Changes) {
     let queue = &entry.queue;
-    ui.label(RichText::new(&queue.name).strong());
-    let warn = ui.visuals().warn_fg_color;
+    ui.strong(&queue.name);
     if queue.is_paused() {
-        ui.colored_label(
-            warn,
+        warn(
+            ui,
             "This queue is paused. Nothing prints until you open it in Windows Settings and \
              choose Resume.",
         );
     }
     if queue.is_offline() {
-        ui.colored_label(
-            warn,
+        warn(
+            ui,
             "Windows has set this queue to work offline. Nothing prints until you open it in \
              Windows Settings and turn off \"Use Printer Offline\".",
         );
@@ -592,7 +569,7 @@ fn queue_ui(ui: &mut egui::Ui, entry: &QueueFacts, now: i64, changes: &mut Chang
     let jobs = match &entry.jobs {
         Ok(jobs) => jobs,
         Err(e) => {
-            ui.colored_label(warn, "The documents could not be read.");
+            warn(ui, "The documents could not be read.");
             ui.label(e);
             return;
         }
@@ -625,19 +602,19 @@ fn document_ui(
 ) {
     ui.group(|ui| {
         ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(title(job)).strong());
+        ui.strong(title(job));
         ui.label(format!("State: {}", job.describe(queue.is_paused())));
         if let Some(text) = &job.status_text {
             ui.label(format!("Windows shows: {text}"));
         }
         if stuck {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
+            warn(
+                ui,
                 "It should have been printed by now. Check the printer's paper, cover and power. \
                  If it does not go on, cancel it.",
             );
         }
-        ui.label(RichText::new(details(job, now)).weak());
+        hint(ui, details(job, now));
         let offered = Change::offered(job);
         if !offered.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -852,7 +829,7 @@ pub(crate) mod tests {
         bench.confirm();
         assert_eq!(state(&spooler), 0);
         edit(&spooler, |job| job.status = PRINTED);
-        bench.click("Read again");
+        bench.click("Read the list again");
         assert!(bench.draw(PAGE).has("State: finished"));
         assert!(bench.draw(PAGE).has("Remove document"));
         bench.click("Print again");
@@ -969,7 +946,7 @@ pub(crate) mod tests {
                 "Pause",
                 "Resume",
                 "Print again",
-                "Read again",
+                "Read the list again",
             ] {
                 assert!(shown.has_whole(label), "{label} at {size}");
             }

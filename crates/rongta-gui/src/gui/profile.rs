@@ -9,6 +9,7 @@ use rongta_settings::{PrinterSettings, SettingValue};
 
 use super::dialogs::Confirm;
 use super::RongtaGui;
+use crate::pages::files::{full_path, typed_path};
 use crate::pages::printable_dots;
 
 /// A settings file that was read and waits for the user's agreement.
@@ -183,29 +184,14 @@ impl RongtaGui {
 
     /// Whether the INI file field holds a path.
     pub(super) fn has_ini_path(&self) -> bool {
-        typed_path(&self.ini_path).is_some()
+        !typed_path(&self.ini_path).is_empty()
     }
 
-    /// The full path of the INI file field. A name without a folder is a
-    /// file in Documents: the folder this program was started in means
-    /// nothing to the user, and it can be one that nobody may write to.
+    /// The full path of the INI file field.
     fn full_ini_path(&mut self) -> Option<PathBuf> {
-        let Some(path) = typed_path(&self.ini_path) else {
-            self.report_error("Enter the path of the INI file first.");
-            return None;
-        };
-        let path = match &self.files_dir {
-            Some(folder) => folder.join(path),
-            None => path,
-        };
-        if path.is_absolute() {
-            return Some(path);
-        }
-        self.report_error(format!(
-            "{} does not say which folder it is in. Enter the whole path of the file.",
-            path.display()
-        ));
-        None
+        full_path(&self.ini_path, self.files_dir.as_deref())
+            .map_err(|e| self.report_error(e))
+            .ok()
     }
 
     pub(super) fn export_ini(&mut self) {
@@ -334,18 +320,6 @@ impl RongtaGui {
         self.log_import_messages(import);
         self.report_success(message);
     }
-}
-
-/// A path as the user typed or pasted it, without the quotes that Explorer's
-/// "Copy as path" puts around it. `None` when nothing was entered.
-pub(super) fn typed_path(text: &str) -> Option<PathBuf> {
-    let text = text.trim();
-    let text = text
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(text)
-        .trim();
-    (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
 #[cfg(test)]
@@ -538,15 +512,6 @@ mod tests {
         assert_eq!(gui.app.settings.get_u32("paper_width"), 58);
         gui.select_printer(0);
         assert_eq!(gui.app.settings.get_u32("paper_width"), 80);
-    }
-
-    #[test]
-    fn typed_paths_lose_their_quotes() {
-        assert_eq!(typed_path("  "), None);
-        assert_eq!(typed_path("\"\""), None);
-        assert_eq!(typed_path(" a b.ini "), Some("a b.ini".into()));
-        assert_eq!(typed_path("\"a b.ini\""), Some("a b.ini".into()));
-        assert_eq!(typed_path("\"a b.ini"), Some("\"a b.ini".into()));
     }
 
     #[test]

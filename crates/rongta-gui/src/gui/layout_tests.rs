@@ -8,7 +8,8 @@ use eframe::egui;
 use egui::Role;
 
 use super::dialogs::Confirm;
-use super::settings_page::{settings_tabs, Part};
+use super::places::Place;
+use super::settings_page::Part;
 use super::testing::{queue_gui, sized};
 use super::{RongtaGui, Tab};
 use rongta_settings::Section;
@@ -224,48 +225,55 @@ fn check(name: &str, labels: bool, mut prepare: impl FnMut(&mut RongtaGui)) {
     );
 }
 
-#[test]
-fn every_control_of_the_pages_can_be_reached() {
-    for (tab, labels) in [
+/// Check the places that `wanted` picks, each with everything in it that
+/// takes space.
+fn check_places(wanted: impl Fn(Place) -> bool) {
+    let places = full_gui("places").places();
+    let mut checked = 0;
+    for (name, place) in places.into_iter().filter(|(_, place)| wanted(*place)) {
         // Their tables scroll sideways on their own.
-        (Tab::Dashboard, false),
-        (Tab::Windows, false),
-        (Tab::Status, true),
-        (Tab::Log, true),
-    ] {
-        check(tab.label(), labels, |gui| {
-            gui.tab = tab;
-            gui.start_device_op("Query status", super::jobs::DeviceOp::QueryStatus);
-            gui.poll_jobs();
+        let tables = [Place::Own(Tab::Dashboard), Place::Own(Tab::Windows)];
+        check(&name, !tables.contains(&place), |gui| {
+            gui.open(place);
+            if place == Place::Own(Tab::Status) {
+                gui.start_device_op("Query status", super::jobs::DeviceOp::QueryStatus);
+                gui.poll_jobs();
+            }
+            if gui.tab == Tab::Settings {
+                // Everything that adds a line to the button bar.
+                gui.app.dirty = true;
+                gui.text_edits
+                    .insert("network_ip", ("192.0.".into(), "Invalid address.".into()));
+            }
+            if place == Place::QueueSettings {
+                gui.queue_panel.every_user = true;
+                gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V0"));
+                gui.queue_panel.status = Some(("The tool failed. ".repeat(20), false));
+            }
         });
+        checked += 1;
     }
+    assert!(checked > 0);
+}
+
+#[test]
+fn every_control_of_the_windows_own_pages_can_be_reached() {
+    check_places(|place| matches!(place, Place::Own(_)));
 }
 
 #[test]
 fn every_control_of_the_settings_can_be_reached() {
-    for (section, part) in settings_tabs() {
-        let name = super::settings_page::tab_key(section, part);
-        check(name, true, |gui| {
-            gui.tab = Tab::Settings;
-            gui.settings_section = section;
-            gui.settings_part = part;
-            // Everything that adds a line to the button bar.
-            gui.app.dirty = true;
-            gui.text_edits
-                .insert("network_ip", ("192.0.".into(), "Invalid address.".into()));
-        });
-    }
+    check_places(|place| matches!(place, Place::Settings(..) | Place::QueueSettings));
 }
 
 #[test]
-fn every_control_of_the_queue_settings_can_be_reached() {
-    check("queue settings", true, |gui| {
-        gui.tab = Tab::Settings;
-        gui.settings_queue_tab = true;
-        gui.queue_panel.every_user = true;
-        gui.queue_panel.set_edit("buzzer", "V1".into(), Some("V0"));
-        gui.queue_panel.status = Some(("The tool failed. ".repeat(20), false));
-    });
+fn every_control_of_the_first_listed_pages_can_be_reached() {
+    check_places(|place| matches!(place, Place::Listed(0..5)));
+}
+
+#[test]
+fn every_control_of_the_other_listed_pages_can_be_reached() {
+    check_places(|place| matches!(place, Place::Listed(5..)));
 }
 
 #[test]
@@ -286,15 +294,6 @@ fn every_control_of_a_listed_page_can_be_reached() {
             if message {
                 gui.report_error("The tool failed. ".repeat(100));
             }
-        });
-    }
-}
-
-#[test]
-fn every_control_of_the_pages_in_the_list_can_be_reached() {
-    for index in 0..super::page_host::pages().len() {
-        check(&format!("page {index}"), false, |gui| {
-            gui.open_listed_page(index);
         });
     }
 }
@@ -334,25 +333,11 @@ fn every_control_has_a_name() {
     let mut gui = full_gui("names");
     gui.app.dirty = true;
     for size in [(1180.0, 4000.0), (300.0, 187.0)] {
-        for tab in Tab::ALL {
-            gui.tab = tab;
-            look(tab.label(), &mut gui, size);
+        for (name, place) in gui.places() {
+            gui.open(place);
+            gui.queue_panel.every_user = true;
+            look(&name, &mut gui, size);
         }
-        gui.tab = Tab::Settings;
-        for (section, part) in settings_tabs() {
-            gui.settings_section = section;
-            gui.settings_part = part;
-            look(super::settings_page::tab_key(section, part), &mut gui, size);
-        }
-        gui.settings_queue_tab = true;
-        gui.queue_panel.every_user = true;
-        look("queue settings", &mut gui, size);
-        gui.settings_queue_tab = false;
-        for index in 0..gui.pages.len() {
-            gui.open_listed_page(index);
-            look(&format!("page {index}"), &mut gui, size);
-        }
-        gui.chosen_pages.clear();
     }
     assert!(nameless.is_empty(), "{nameless:#?}");
 }

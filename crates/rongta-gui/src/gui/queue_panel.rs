@@ -694,7 +694,7 @@ impl RongtaGui {
             RichText::new(
                 "Windows keeps these settings with the print queue and uses them for every job. \
                  They are not part of the saved settings. This tab always shows the queue of the \
-                 printer selected in the list on the left.",
+                 printer selected in the list of printers.",
             )
             .small()
             .weak(),
@@ -712,7 +712,7 @@ impl RongtaGui {
                 }
                 _ => {
                     ui.label(
-                        "No printer is selected. Select a printer in the list on the left to see \
+                        "No printer is selected. Select a printer in the list of printers to see \
                          the settings of its Windows print queue.",
                     );
                 }
@@ -738,7 +738,7 @@ impl RongtaGui {
             Some(Ok(None)) => {
                 ui.label(format!(
                     "The selected printer ({printer_name}) has no Windows print queue, so it has \
-                     no Windows queue settings. Add a queue for it in the Windows printers tab."
+                     no Windows queue settings. Add a queue for it on the page Windows printers."
                 ));
                 self.queue_retry_ui(ui, busy);
                 return None;

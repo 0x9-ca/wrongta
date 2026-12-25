@@ -17,6 +17,7 @@ use super::{RongtaGui, Tab};
 use crate::pages::codes::CodesPage;
 use crate::pages::copy_setup::CopySetup;
 use crate::pages::documents::Documents;
+use crate::pages::hardware::HardwarePage;
 use crate::pages::image::ImagePage;
 use crate::pages::raw::RawPage;
 use crate::pages::receipt::ReceiptPage;
@@ -75,7 +76,14 @@ macro_rules! simple_pages {
 }
 
 simple_pages!(
-    TextPage, CodesPage, ImagePage, SheetsPage, RawPage, Documents, CopySetup
+    TextPage,
+    CodesPage,
+    ImagePage,
+    SheetsPage,
+    HardwarePage,
+    RawPage,
+    Documents,
+    CopySetup,
 );
 
 impl Page for ReceiptPage {
@@ -128,8 +136,9 @@ impl Page for Report {
 
 /// A page with its place in the window.
 pub(super) struct Entry {
-    tab: Tab,
-    name: &'static str,
+    pub(super) tab: Tab,
+    /// Its name in the row of pages, which is its heading as well.
+    pub(super) name: &'static str,
     pub(super) page: Box<dyn Page>,
 }
 
@@ -149,6 +158,7 @@ pub(super) fn pages() -> Vec<Entry> {
         entry(Tab::Print, "Pictures", ImagePage::default()),
         entry(Tab::Print, "Receipts", ReceiptPage::default()),
         entry(Tab::Print, "Test pages", SheetsPage::default()),
+        entry(Tab::Print, "Paper and drawer", HardwarePage::default()),
         entry(Tab::Print, "Raw data", RawPage::default()),
         entry(Tab::Settings, "Copy a setup", CopySetup::default()),
         entry(
@@ -163,7 +173,7 @@ pub(super) fn pages() -> Vec<Entry> {
 
 /// The name of the page that the window itself has on a tab, for the row of
 /// pages. `None`: it has none, and the tab shows listed pages only.
-fn own_page(tab: Tab) -> Option<&'static str> {
+pub(super) fn own_page(tab: Tab) -> Option<&'static str> {
     Some(match tab {
         Tab::Print => return None,
         Tab::Settings => "Printer settings",
@@ -248,6 +258,7 @@ impl RongtaGui {
             settings: &self.app.settings,
             width_dots: self.width_dots(),
             settings_dir: &self.app.settings_dir,
+            files_dir: self.files_dir.as_deref(),
             demo: matches!(self.backend, BackendKind::Demo(_)),
             synchronous: self.jobs.synchronous(),
         };
@@ -319,13 +330,6 @@ impl RongtaGui {
     pub(super) fn open_own_page(&mut self, tab: Tab) {
         self.tab = tab;
         self.chosen_pages.remove(&tab);
-    }
-
-    /// Show the listed page `index`.
-    pub(super) fn open_listed_page(&mut self, index: usize) {
-        let Entry { tab, name, .. } = self.pages[index];
-        self.tab = tab;
-        self.chosen_pages.insert(tab, name);
     }
 
     /// Tell the page whose print has ended how it went.

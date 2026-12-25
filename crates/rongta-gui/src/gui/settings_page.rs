@@ -108,8 +108,11 @@ pub(super) fn settings_tabs() -> Vec<(Section, Part)> {
     tabs
 }
 
+/// The name of the tab with the settings of the Windows queue.
+pub(super) const QUEUE_TAB: &str = "Windows queue settings";
+
 /// A Settings tab's name.
-fn tab_label(section: Section, part: Part) -> &'static str {
+pub(super) fn tab_label(section: Section, part: Part) -> &'static str {
     match part {
         Part::Serial => "Serial",
         Part::Network => "Network",
@@ -255,7 +258,7 @@ impl RongtaGui {
             // would belong to none and could not be saved.
             ui.disable();
         }
-        ui.heading("Settings");
+        ui.heading("Printer settings");
         self.settings_head(ui);
         ui.horizontal_wrapped(|ui| {
             for (section, part) in settings_tabs() {
@@ -273,7 +276,7 @@ impl RongtaGui {
             // Windows stores the queue settings separately from the saved
             // settings, so they have their own tab.
             if ui
-                .selectable_label(self.settings_queue_tab, "Windows queue settings")
+                .selectable_label(self.settings_queue_tab, QUEUE_TAB)
                 .clicked()
             {
                 self.settings_queue_tab = true;

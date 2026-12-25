@@ -2,7 +2,6 @@
 //! of [`rongta_escpos::sheets`], and a slip that tells printers apart.
 
 use eframe::egui;
-use egui::RichText;
 use rongta_app::TestPage;
 use rongta_escpos::render::{render, Options};
 use rongta_escpos::sheets::{code_page_table, name_slip, Sheet};
@@ -10,8 +9,8 @@ use rongta_usb::{usb_serial_from_instance, UsbPrinter};
 
 use super::preview::Preview;
 use super::{
-    check_print, dpi, labelled, main_button, paper_remark, send_button, split, PageAction, PageEnv,
-    Worker,
+    check_print, dpi, hint, labelled, main_button, print_head, send, send_button, split, untested,
+    warn, PageAction, PageEnv, Worker,
 };
 
 /// What the page can print.
@@ -79,7 +78,7 @@ impl Inputs {
                 self.page.encode()
             }
             Choice::NameSlip if self.details.is_empty() => {
-                return Err("Select a printer on the left first.".into())
+                return Err("Select a printer in the list of printers first.".into())
             }
             Choice::NameSlip => {
                 let details: Vec<_> = self.details.iter().map(|(l, v)| (*l, v.as_str())).collect();
@@ -141,17 +140,8 @@ impl SheetsPage {
             "test pages",
             self,
             |ui, page| {
-                ui.heading("Test pages");
-                ui.label(
-                    RichText::new(
-                        "No print of these pages on an RP332 is recorded yet. None of them \
-                         changes a setting of the printer.",
-                    )
-                    .weak(),
-                );
-                if let Some(remark) = paper_remark(env) {
-                    ui.label(RichText::new(remark).color(ui.visuals().warn_fg_color));
-                }
+                print_head(ui, env, "Test pages");
+                hint(ui, "None of them changes a setting of the printer.");
                 ui.add_space(8.0);
                 page.list_ui(ui, env);
                 ui.add_space(8.0);
@@ -242,7 +232,7 @@ impl SheetsPage {
         }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut page.bold, "Bold title");
-            ui.checkbox(&mut page.align_center, "Centered title");
+            ui.checkbox(&mut page.align_center, "Center the title");
             for (name, value, range) in [
                 ("Title width", &mut page.width, 1..=8),
                 ("Title height", &mut page.height, 1..=8),
@@ -275,18 +265,14 @@ impl SheetsPage {
         }
         let (_, result) = self.built.as_ref()?;
         if let Err(e) = result {
-            ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+            warn(ui, e);
         }
-        let button = main_button(ui, "Print");
+        let button = main_button(ui, "Print page");
         let problem = result.as_ref().err().map(String::as_str);
-        if !send_button(ui, env, button, problem) {
-            return None;
-        }
-        Some(PageAction::Send {
-            label: format!("Print \"{}\"", self.choice.title()),
-            data: result.as_ref().ok()?.clone(),
-            private: false,
-        })
+        let pressed = send_button(ui, env, button, problem);
+        untested(ui, "These pages");
+        let data = result.as_ref().ok().filter(|_| pressed)?.clone();
+        Some(send(&format!("Print \"{}\"", self.choice.title()), data))
     }
 }
 
@@ -338,13 +324,13 @@ mod tests {
         fn can_print(&mut self, env: &PageEnv<'_>) -> bool {
             let page = &mut self.page;
             self.user
-                .find("Print", &mut |ui| page.show(ui, env))
+                .find("Print page", &mut |ui| page.show(ui, env))
                 .unwrap()
                 .enabled
         }
 
         fn print(&mut self) -> Vec<u8> {
-            let actions = self.click("Print");
+            let actions = self.click("Print page");
             let (_, data, private) = sent(&actions);
             assert!(!private);
             data.to_vec()
@@ -384,10 +370,7 @@ mod tests {
     fn text_that_the_test_page_cannot_print_is_refused() {
         let mut desk = Desk::new();
         desk.page.page.body = "bell \u{7}".into();
-        assert!(desk
-            .names()
-            .iter()
-            .any(|name| name.contains("U+0007")));
+        assert!(desk.names().iter().any(|name| name.contains("U+0007")));
         let fixture = Fixture::default();
         assert!(!desk.can_print(&fixture.env()));
     }

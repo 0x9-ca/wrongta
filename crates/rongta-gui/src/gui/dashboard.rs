@@ -208,7 +208,7 @@ impl RongtaGui {
             } else if self.app.printers.is_empty() {
                 "Connect a Rongta USB printer and press Refresh."
             } else {
-                "Select a printer in the list on the left."
+                "Select a printer in the list of printers."
             });
             self.not_allowed_ui(ui);
             return;
