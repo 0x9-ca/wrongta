@@ -372,6 +372,22 @@ mod tests {
         assert!(gui.queue_panel.edits.is_empty());
     }
 
+    /// That list may still hold the queues.
+    #[test]
+    fn a_removal_during_a_refresh_is_followed_by_another_one() {
+        let mut gui = demo_gui("removal_during_refresh");
+        let queues = vec![rongta_queue("Q", "USB001")];
+        gui.jobs
+            .start(JobKey::Enumerate, "Refresh", move || {
+                JobOutput::Enumerated(Ok(Vec::new()), Ok(queues))
+            })
+            .unwrap();
+        gui.finish_windows_task(RongtaGui::removal_outcome(Ok(QueueRemovals::default())));
+        gui.poll_jobs();
+        assert_eq!(gui.windows_queues, Ok(Vec::new()));
+        assert!(gui.jobs.is_idle());
+    }
+
     #[test]
     fn a_removal_names_the_queues_that_are_left() {
         let outcome = RongtaGui::removal_outcome(Ok(QueueRemovals {

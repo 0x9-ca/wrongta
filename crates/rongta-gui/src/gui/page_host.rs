@@ -547,6 +547,8 @@ pub(super) mod tests {
             assert!(written(&gui).is_empty());
             let error = gui.app.last_error.take().unwrap();
             assert!(error.contains("nothing was sent"), "{error}");
+            // Not even a part of private data is named.
+            assert_eq!(error.contains("at byte 3"), !private, "{error}");
         }
         assert_eq!(record.borrow().sent, [false, false]);
     }

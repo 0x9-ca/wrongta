@@ -451,6 +451,23 @@ mod tests {
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
 
+    #[test]
+    fn an_export_holds_the_wifi_key_only_when_it_is_asked_for() {
+        let mut gui = demo_gui("export_secrets");
+        std::fs::create_dir_all(&gui.app.settings_dir).unwrap();
+        gui.edit_setting("wifi_key", SettingValue::Text("espresso1".into()))
+            .unwrap();
+        for secrets in [false, true] {
+            gui.export_secrets = secrets;
+            let path = gui.app.settings_dir.join(format!("{secrets}.ini"));
+            gui.ini_path = path.display().to_string();
+            gui.export_ini();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.contains("espresso1"), secrets, "{text}");
+        }
+        std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
     /// A Refresh that was running can take the printer away below a question
     /// about its settings.
     #[test]
@@ -641,9 +658,17 @@ mod tests {
         assert!(!gui.group_valid(ConfigGroup::Ethernet));
         assert!(gui.group_valid(ConfigGroup::EthernetMac));
         assert!(!gui.save_settings());
-        gui.start_device_op("Apply settings", DeviceOp::Apply(gui.app.settings.clone()));
-        assert!(gui.jobs.is_idle());
-        assert!(gui.app.last_error.is_some());
+        // A group would be sent with the last valid address.
+        let settings = gui.app.settings.clone();
+        for op in [
+            DeviceOp::Apply(settings.clone()),
+            DeviceOp::ApplyGroup(settings, ConfigGroup::Ethernet),
+        ] {
+            gui.app.last_error = None;
+            gui.start_device_op("Apply settings", op);
+            assert!(gui.jobs.is_idle());
+            assert!(gui.app.last_error.is_some());
+        }
     }
 
     #[cfg(not(windows))]
