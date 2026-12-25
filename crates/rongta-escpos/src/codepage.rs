@@ -12,7 +12,8 @@
 //! The numbers of `ESC t` are not the same for every maker. The ones used here
 //! are Rongta's: the `ESC t` table of the "RP80 Command Set"
 //! (www.rongtatech.com) and the code page list of Rongta's PrinterTool agree
-//! on all of them.
+//! on all of them. The least certain are 6 and 7, which that table has but
+//! the range of `n` above it leaves out.
 //!
 //! | n | table | | n | table |
 //! |---|-------|-|---|-------|

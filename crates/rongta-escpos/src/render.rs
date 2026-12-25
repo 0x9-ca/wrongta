@@ -54,9 +54,11 @@ pub struct Options {
     pub width_dots: u16,
     /// A longer page is an error, which bounds the memory.
     pub max_rows: usize,
-    /// Whether the printer is in Chinese mode after a reset. Rongta's
-    /// printers are set up that way, and then bytes from `80` up print
-    /// Chinese characters until `FS .` is sent.
+    /// Whether the printer is in Chinese mode after a reset, where bytes from
+    /// `80` up print Chinese characters until `FS .` is sent. Rongta's RP80
+    /// command set says it is not; what an RP332 does has not been checked.
+    /// `true`, the default, shows the worse case, so that text which only
+    /// prints right by luck is noticed.
     pub chinese_mode: bool,
     /// The logos stored in the printer, slot 1 first.
     pub logos: Vec<Bitmap>,
@@ -748,7 +750,7 @@ impl<'a> Renderer<'a> {
         let items = std::mem::take(&mut self.line);
         self.x = 0;
         if items.is_empty() {
-            for _ in 0..feed.div_ceil(DEFAULT_LINE_SPACING).min(feed) {
+            for _ in 0..feed.div_ceil(DEFAULT_LINE_SPACING) {
                 self.text.push('\n');
             }
             return self.advance(feed);

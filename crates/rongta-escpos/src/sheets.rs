@@ -132,7 +132,7 @@ impl fmt::Display for Sheet {
 /// are not in [`CodePage`] too.
 pub fn code_page_table(number: u8, width_dots: u16) -> Vec<u8> {
     let mut p = Page::new(width_dots);
-    let name = CodePage::from_number(number).map_or("not in Rongta's list", CodePage::name);
+    let name = CodePage::from_number(number).map_or("(no name known here)", CodePage::name);
     p.code_page(number, name);
     p.finish()
 }
@@ -556,8 +556,12 @@ mod tests {
     fn code_page_tables() {
         let page = draw(&code_page_table(19, 576), 576);
         assert!(page.text().starts_with("ESC t 19  PC858\n80 \u{C7}"));
-        // An unknown number prints too.
-        assert!(!code_page_table(200, 384).is_empty());
+        // A number without a table here prints too. Rongta's list has a name
+        // for this one (Thai), so the sheet must not say that it has none.
+        let page = draw(&code_page_table(26, 384), 384);
+        assert!(page
+            .text()
+            .starts_with("ESC t 26  (no name known here)\n80 "));
     }
 
     #[test]

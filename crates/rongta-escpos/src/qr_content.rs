@@ -62,6 +62,10 @@ pub enum WifiSecurity<'a> {
 /// The code contains the password in plain text. Callers that log what they
 /// print should leave this out.
 ///
+/// ZXing's description wants quotes around a name such as `ABCD`, which its
+/// own old app would read as hexadecimal. They are left out: Android's settings
+/// take them as part of the name and write none in the codes they show.
+///
 /// ```
 /// use rongta_escpos::qr_content::{wifi, WifiSecurity};
 /// let text = wifi("Caf\u{e9}; Guests", WifiSecurity::Wpa("espresso:1"), false).unwrap();

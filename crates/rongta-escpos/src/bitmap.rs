@@ -88,10 +88,8 @@ impl Bitmap {
     /// Whether a dot is black. Outside the picture everything is white.
     pub fn is_black(&self, x: usize, y: usize) -> bool {
         x < self.width()
-            && self
-                .data
-                .get(y * self.stride() + x / 8)
-                .is_some_and(|b| b & (0x80 >> (x % 8)) != 0)
+            && y < self.height()
+            && self.data[y * self.stride() + x / 8] & (0x80 >> (x % 8)) != 0
     }
 
     /// The picture as a binary PBM file (`P4`), which most image viewers and
@@ -133,6 +131,7 @@ mod tests {
         assert!(b.is_black(0, 0) && b.is_black(11, 0) && !b.is_black(1, 0));
         // The padding bits of the last byte are not part of the picture.
         assert!(!b.is_black(12, 1) && !b.is_black(0, 2));
+        assert!(!b.is_black(0, usize::MAX) && !b.is_black(usize::MAX, 0));
         assert_eq!(b.to_pbm(), b"P4\n12 2\n\x80\x10\x00\x00");
         assert!(Bitmap::new(0, vec![]).is_err());
         assert!(Bitmap::new(12, vec![0; 3]).is_err());

@@ -77,9 +77,9 @@
 //!
 //! [`Template::render`] returns the bytes; [`crate::render`] can show them
 //! before they are sent. The commands of `@cut`, `@logo` and `@drawer` are
-//! the ones the other parts of this program use. The text under barcodes
-//! (`GS H`), `@beep`, `@font` and code page selection are standard ESC/POS
-//! and in Rongta's manuals, but not tested on the RP332.
+//! the ones the other parts of this program use. All commands are in Rongta's
+//! manuals. Styles, sizes, barcodes, QR codes, `@beep` and code page selection
+//! have not been tested on the RP332.
 
 use std::collections::BTreeMap;
 use std::fmt;
