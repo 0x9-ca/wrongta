@@ -122,12 +122,18 @@ pub fn help_text(def: &SettingDef) -> String {
 }
 
 /// Check a typed value. The error names the setting as the page does and
-/// what it accepts.
+/// what it accepts, once.
 pub fn check_value(def: &SettingDef, text: &str) -> Result<SettingValue, String> {
     parse_value(def.id, text).map_err(|error| {
         // The error starts with the internal id of the setting.
         let error = error.replacen(def.id, def.label, 1);
-        match accepted_values(def) {
+        let complete = match def.kind {
+            Kind::Toggle => error.contains("on/off"),
+            Kind::Enum(choices) => choices.iter().all(|c| error.contains(c.label)),
+            Kind::Number { max, .. } => error.contains(&max.to_string()),
+            _ => true,
+        };
+        match accepted_values(def).filter(|_| !complete) {
             Some(accepted) => format!("{error}\n\n{accepted}"),
             None => error,
         }
@@ -287,11 +293,19 @@ mod tests {
 
     #[test]
     fn a_refused_value_is_explained_with_the_name_on_the_page() {
-        let error = check_value(def("serial_parity").unwrap(), "7").unwrap_err();
-        assert_eq!(error, "Parity has no option 7\n\nChoices: None, Odd, Even.");
-        let error = check_value(def("black_mark_width").unwrap(), "x").unwrap_err();
-        assert!(error.ends_with("\n\nRange: 0 to 100 mm."), "{error}");
-        assert!(!error.contains("black_mark_width"), "{error}");
+        for (id, text, label, accepted) in [
+            ("serial_parity", "7", "Parity", &["None", "Odd", "Even"][..]),
+            ("serial_parity", "x", "Parity", &["None", "Odd", "Even"]),
+            ("black_mark_width", "x", "", &["100"]),
+            ("black_mark_width", "101", "", &["100"]),
+            ("network_dhcp", "x", "", &["on/off"]),
+        ] {
+            let error = check_value(def(id).unwrap(), text).unwrap_err();
+            assert!(error.starts_with(label) && !error.contains(id), "{error}");
+            for value in accepted {
+                assert_eq!(error.matches(value).count(), 1, "{value}: {error}");
+            }
+        }
         let value = check_value(def("serial_parity").unwrap(), "even");
         assert_eq!(value, Ok(SettingValue::Number(2)));
     }
