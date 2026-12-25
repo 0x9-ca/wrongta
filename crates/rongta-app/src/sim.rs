@@ -460,6 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_of_a_long_answer_can_be_read_or_dropped() {
+        let printers = demo_printers();
+        let mut backend = SimBackend::new(SimState::Ok);
+        let mut conn = backend.open(&printers[0]).unwrap();
+        let wait = Duration::from_millis(1);
+        let request = [0x1D, b'I', 67].repeat(5);
+        let first = conn.query(&request, wait).unwrap();
+        assert_eq!(first.len(), crate::ANSWER_BUFFER_LEN);
+        assert_eq!(conn.drain_input().unwrap(), 5 * 19 - first.len());
+        // The next answer does not start with what is left of this one.
+        assert_eq!(conn.query(b"\x10\x04\x01", wait).unwrap().len(), 1);
+        assert!(conn.read_more(wait).unwrap().is_empty());
+    }
+
+    #[test]
     fn silent_and_garbage_printers_fail_the_status_query() {
         let (mut app, mut backend) = app(SimState::Silent);
         let err = app.query_status(&mut backend).unwrap_err();

@@ -524,7 +524,7 @@ impl TestPage {
         [&self.title, &self.subtitle, &self.body]
             .into_iter()
             .try_for_each(|text| codepage::encode_text(text).map(drop))
-            .map_err(|e| format!("The test page was not printed because {e}. Replace it in the text."))
+            .map_err(|e| format!("The test page was not printed because {e}. Change the text."))
     }
 
     /// The bytes of the page. ASCII text gives the same bytes as in version
@@ -672,8 +672,8 @@ impl App {
 
     /// Re-enumerate printers.
     ///
-    /// The current selection is kept by port name, and its settings
-    /// (including unsaved edits) are left untouched. When the selected
+    /// The selected printer stays selected as long as it is connected, and its
+    /// settings (including unsaved edits) are left untouched. When the selected
     /// printer is gone the selection is cleared instead of moving to another
     /// printer. If it had unsaved edits, it is selected again with those
     /// edits as soon as a later refresh finds it. Otherwise, without a
@@ -3840,10 +3840,15 @@ mod tests {
         assert_eq!(app.settings, PrinterSettings::default());
         assert_eq!(app.other_identity_profile().unwrap().path, app.settings_path(PLAIN));
 
-        // The selected printer did not answer at first. Once it does, only
-        // the other model still needs the plain name.
+        // A printer there that says nothing about itself can be another one.
         let mut silent = at(0x0DD4, None);
         silent.id_query_failed = true;
+        backend.printers = vec![silent.clone()];
+        app.refresh(&mut backend).unwrap();
+        assert_eq!(app.selected, None);
+
+        // The selected printer did not answer at first. Once it does, only
+        // the other model still needs the plain name.
         let mut app = App::new(&dir);
         let mut backend = MockBackend::new(list(vec![silent]));
         app.refresh(&mut backend).unwrap();
