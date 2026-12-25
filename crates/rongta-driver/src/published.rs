@@ -106,6 +106,18 @@ mod tests {
         );
     }
 
+    /// The review of an installed driver compares the INI with this version's
+    /// bytes and knows no older ones, so a change stops the next install on
+    /// every PC whose driver has the UI plug-in.
+    #[test]
+    fn the_ui_plugin_ini_is_unchanged() {
+        assert_eq!(
+            hex(&sha256(crate::gpd::generate_ini().as_bytes())),
+            "2f7d4d86b509d1289c2840cb4065a50b2b269b331bb3e1469acf12d1b8cf47d7",
+            "Undo the change to generate_ini, or make review_driver accept the old INI first."
+        );
+    }
+
     #[test]
     fn every_entry_is_a_file_this_project_generates() {
         for gpd in PUBLISHED_GPDS {
