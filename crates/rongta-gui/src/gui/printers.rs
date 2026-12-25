@@ -1,0 +1,515 @@
+//! The printer list, the names of the printers and the selection.
+
+use eframe::egui;
+use egui::RichText;
+
+use rongta_usb::UsbPrinter;
+
+use super::dialogs::Confirm;
+use super::jobs::EnumeratedBackend;
+use super::queue_panel::{own_queue_names, queue_of_printer, QueuePanel};
+use super::style::WARNING;
+use super::RongtaGui;
+
+/// The width the line between "Printers" and its count takes (the line sits in
+/// its middle, so about 6 points plus the item spacing on each side).
+pub(super) const HEADING_LINE_SPACE: f32 = 12.0;
+
+/// The printer to select after the printer list was read: the one selected
+/// already, else the first one, so the list always marks the printer whose
+/// settings are shown. Unsaved edits of a printer that went away are kept
+/// (nothing is selected then, and the Settings tab says so) instead of
+/// being laid over another printer. `wrongta-tool` keeps its own rule
+/// ([`rongta_app::App::refresh`]): with several printers it picks none.
+fn printer_to_show(count: usize, selected: Option<usize>, unsaved: bool) -> Option<usize> {
+    match selected {
+        Some(index) if index < count => Some(index),
+        _ if count > 0 && !unsaved => Some(0),
+        _ => None,
+    }
+}
+
+/// List entry for a printer: the names of its Windows print queues as
+/// Windows has them now (`queues`, found by port), the Windows USB port and
+/// the serial number behind it, then the model. Printers that share a serial
+/// number with another device are flagged.
+/// The name, port, serial and model use the normal text colour. A duplicate
+/// serial number adds one short amber warning line.
+pub(super) fn printer_label(
+    style: &egui::Style,
+    printer: &UsbPrinter,
+    queues: &[String],
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: RichText| {
+        text.append_to(
+            &mut job,
+            style,
+            egui::FontSelection::Default,
+            egui::Align::Center,
+        )
+    };
+    add(RichText::new(label_text(printer, queues)));
+    if printer.serial_conflict {
+        add(RichText::new(format!("\n{SERIAL_CONFLICT_LINE}")).color(WARNING));
+    }
+    job
+}
+
+/// The warning line of a printer whose serial number another printer
+/// reports too.
+const SERIAL_CONFLICT_LINE: &str = "duplicate serial number";
+
+fn label_text(printer: &UsbPrinter, queues: &[String]) -> String {
+    let name = if queues.is_empty() {
+        "No Windows print queue".to_string()
+    } else {
+        queues.join(", ")
+    };
+    format!(
+        "{name}\n{}  serial {}\n{} {:04X}:{:04X}",
+        printer.usb_port.as_deref().unwrap_or("no USB port"),
+        printer.serial.as_deref().unwrap_or("none"),
+        printer.model.as_deref().unwrap_or("Unknown"),
+        printer.vid,
+        printer.pid,
+    )
+}
+
+/// One line of the Windows ports panel: the USB port and the queues on it.
+pub(super) fn port_line(printer: &UsbPrinter, queues: &[String]) -> String {
+    let port = printer.usb_port.as_deref().unwrap_or("no USB port");
+    if queues.is_empty() {
+        format!("{port}  (no queue)")
+    } else {
+        format!("{port}  {}", queues.join(", "))
+    }
+}
+
+impl RongtaGui {
+    /// Take a fresh printer list.
+    pub(super) fn printers_read(&mut self, label: &str, printers: Vec<UsbPrinter>) {
+        let armed_printer = self
+            .pending_group
+            .and_then(|_| self.app.selected_printer().cloned());
+        let queue_edits = !self.queue_panel.edits.is_empty();
+        let profile_edits = self.app.has_unsaved_changes();
+        // App::refresh selects a lone printer when there is no selection and
+        // no pending work. Include queue edits in that decision for this call.
+        if queue_edits {
+            self.app.dirty = true;
+        }
+        let result = self.app.refresh(&mut EnumeratedBackend(printers));
+        self.app.dirty = profile_edits;
+        if let Err(e) = result {
+            self.report_error(format!("{label} failed: {e}"));
+        }
+        // Only the original port can recover a disconnected printer's queue edits.
+        if self.app.selected.is_none() {
+            let returning = self
+                .queue_panel
+                .missing_port
+                .as_ref()
+                .and_then(|port| self.app.printers.iter().position(|p| &p.port_name == port));
+            let count = self.app.printers.len();
+            if let Some(index) = printer_to_show(count, returning, profile_edits || queue_edits) {
+                if profile_edits {
+                    // The returning printer still has its edited profile in memory.
+                    self.app.selected = Some(index);
+                } else {
+                    self.app.select(index);
+                }
+            }
+        }
+        if armed_printer.is_some_and(|printer| !self.is_selected(&printer)) {
+            self.pending_group = None;
+        }
+        self.selection_changed();
+        // The Windows queue settings tab shows the selected printer's queue
+        // as Windows lists it now: read it again when that changed (a queue
+        // renamed, added or removed), unless it has unsaved edits.
+        let stale = match (&self.queue_panel.queue, &self.windows_queues) {
+            (Some(Ok(shown)), Ok(queues)) => {
+                let now: Option<String> = self
+                    .app
+                    .selected_printer()
+                    .and_then(|p| queue_of_printer(queues, p).0);
+                shown.as_ref() != now.as_ref() && self.queue_panel.edits.is_empty()
+            }
+            _ => false,
+        };
+        if stale {
+            self.queue_panel = QueuePanel::default();
+        }
+    }
+
+    /// The names of the Rongta queues of `printer` at the last refresh.
+    pub(super) fn queues_of(&self, printer: &UsbPrinter) -> Vec<String> {
+        match &self.windows_queues {
+            Ok(queues) => own_queue_names(queues, printer),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// How the list names `printer`: its Windows queue names, else its model
+    /// and serial number.
+    pub(super) fn printer_name(&self, printer: &UsbPrinter) -> String {
+        let queues = self.queues_of(printer);
+        if queues.is_empty() {
+            format!(
+                "{} {}",
+                printer.model.as_deref().unwrap_or("Rongta"),
+                printer.serial.as_deref().unwrap_or(&printer.port_name)
+            )
+        } else {
+            queues.join(", ")
+        }
+    }
+
+    /// Ask before switching away from unsaved edits.
+    pub(super) fn request_select(&mut self, index: usize) {
+        if self.app.selected == Some(index) || index >= self.app.printers.len() {
+            return;
+        }
+        // Unsaved saved-settings edits or unsaved Windows queue settings
+        // edits: the queue tab follows the selection, so both ask first.
+        if self.app.has_unsaved_changes() || !self.queue_panel.edits.is_empty() {
+            let printer = &self.app.printers[index];
+            self.confirm = Some(Confirm::SwitchPrinter(
+                printer.port_name.clone(),
+                self.printer_name(printer),
+            ));
+        } else {
+            self.select_printer(index);
+        }
+    }
+
+    /// Select a printer, discarding unsaved edits.
+    pub(super) fn select_printer(&mut self, index: usize) {
+        self.app.select(index);
+        self.selection_changed();
+    }
+
+    /// Reset the per-printer state when a different printer is selected.
+    /// The settings come from this program's own saved settings only: the
+    /// legacy store HKLM\SOFTWARE\wrongta\Ports is neither read nor written.
+    fn selection_changed(&mut self) {
+        self.pending_logo = None;
+        let port = self.app.selected_printer().map(|p| p.port_name.clone());
+        if port == self.loaded_port {
+            return;
+        }
+        self.clear_setting_edits();
+        if port.is_none() && !self.queue_panel.edits.is_empty() {
+            self.queue_panel.missing_port = self.loaded_port.take();
+            return;
+        }
+        if port.is_none() || self.queue_panel.missing_port.take() != port {
+            self.queue_panel = QueuePanel::default();
+        }
+        self.loaded_port = port;
+        self.report_load_warnings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::jobs::JobOutput;
+    use super::super::queue_panel::QueueOutcome;
+    use super::super::style::warning_text;
+    use super::super::testing::{contrast, demo_gui, draw_once, on_usb_ports, rongta_queue, sized};
+    use super::*;
+    use egui::Color32;
+    use rongta_settings::SettingValue;
+
+    #[test]
+    fn demo_printers_are_unique_and_flag_shared_serials() {
+        let gui = demo_gui("unique");
+        let printers = &gui.app.printers;
+        assert_eq!(printers.len(), 3);
+        for (i, a) in printers.iter().enumerate() {
+            for b in &printers[i + 1..] {
+                assert_ne!(a.port_name, b.port_name);
+                assert_ne!(a.id, b.id);
+            }
+        }
+        assert!(!printers[0].serial_conflict);
+        assert!(printers[1].serial_conflict && printers[2].serial_conflict);
+        // With several printers, the GUI selects the first so the list marks
+        // the printer whose settings are shown.
+        assert_eq!(gui.app.selected, Some(0));
+    }
+
+    #[test]
+    fn the_list_always_marks_the_printer_shown() {
+        assert_eq!(printer_to_show(3, None, false), Some(0));
+        assert_eq!(printer_to_show(3, Some(2), false), Some(2));
+        assert_eq!(printer_to_show(3, Some(2), true), Some(2));
+        assert_eq!(printer_to_show(0, None, false), None);
+        // A stale index is never kept.
+        assert_eq!(printer_to_show(2, Some(5), false), Some(0));
+        // Unsaved edits of a printer that went away are not laid over another.
+        assert_eq!(printer_to_show(2, None, true), None);
+
+        // On open: settings shown and the first printer marked.
+        let mut gui = demo_gui("marked");
+        assert_eq!(gui.app.selected, Some(0));
+        assert_eq!(
+            gui.loaded_port.as_deref(),
+            Some(gui.app.printers[0].port_name.as_str())
+        );
+        // Another refresh keeps the printer chosen by hand.
+        gui.select_printer(2);
+        gui.refresh();
+        gui.poll_jobs();
+        assert_eq!(gui.app.selected, Some(2));
+        assert_eq!(
+            gui.loaded_port.as_deref(),
+            Some(gui.app.printers[2].port_name.as_str())
+        );
+        // The chosen printer went away with no edits: the first is marked
+        // and its settings are the ones loaded.
+        let printers = vec![gui.app.printers[0].clone(), gui.app.printers[1].clone()];
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers.clone()), Ok(Vec::new())),
+        );
+        assert_eq!(gui.app.selected, Some(0));
+        assert_eq!(
+            gui.loaded_port.as_deref(),
+            Some(printers[0].port_name.as_str())
+        );
+        // It went away with unsaved edits: they are kept, nothing is marked,
+        // and nothing claims to be a printer's settings.
+        gui.select_printer(1);
+        gui.app.set_setting("buzzer", SettingValue::Number(1)).ok();
+        gui.app.dirty = true;
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(vec![printers[0].clone()]), Ok(Vec::new())),
+        );
+        assert_eq!(gui.app.selected, None);
+        assert!(gui.app.has_unsaved_changes());
+        assert_eq!(gui.loaded_port, None);
+    }
+
+    /// Both selected and unselected entries in the Printers list span the
+    /// full column width.
+    #[test]
+    fn the_printer_list_entries_are_the_full_width_of_the_column() {
+        let mut gui = demo_gui("listwidth");
+        let printers = on_usb_ports(&mut gui);
+        let queues = vec![
+            rongta_queue("BackCounter", "USB001"),
+            rongta_queue("ReceiptPrinter_2", "USB003"),
+        ];
+        gui.finish_job("Refresh", JobOutput::Enumerated(Ok(printers), Ok(queues)));
+        gui.app.selected = Some(0);
+        let ctx = egui::Context::default();
+        draw_once(&mut gui, &ctx, sized(1920.0, 1080.0));
+        draw_once(&mut gui, &ctx, sized(1920.0, 1080.0));
+        assert_eq!(gui.printer_rows.len(), gui.app.printers.len());
+        for (rect, width) in &gui.printer_rows {
+            assert!(
+                rect.width() >= width - 0.5,
+                "entry {rect:?} narrower than the column {width}"
+            );
+        }
+    }
+
+    /// The colour identifies the warning, so the text has no leading "!".
+    #[test]
+    fn a_warning_has_no_sign_in_front() {
+        assert_eq!(warning_text("Warning", "not sent"), "Warning: not sent");
+        assert_eq!(warning_text("unknown", ""), "unknown");
+        let style = egui::Style::default();
+        let mut printer = on_usb_ports(&mut demo_gui("nosign"))[0].clone();
+        printer.serial_conflict = true;
+        let job = printer_label(&style, &printer, &[]);
+        let last = job.text.lines().last().unwrap_or_default().to_string();
+        assert_eq!(last, SERIAL_CONFLICT_LINE);
+        assert!(!job.text.contains('!'), "{:?}", job.text);
+    }
+
+    /// A thin, dim vertical line separates "Printers" from "Total count: N".
+    #[test]
+    fn the_printers_heading_has_a_dim_line_before_the_count() {
+        let mut gui = demo_gui("heading");
+        let printers = on_usb_ports(&mut gui);
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers), Ok(Vec::new())),
+        );
+        let ctx = egui::Context::default();
+        for (w, h) in [(1920.0, 1080.0), (1031.0, 1365.0)] {
+            draw_once(&mut gui, &ctx, sized(w, h));
+            let [title, line, count] = gui.printers_heading.expect("heading drawn");
+            assert!(
+                line.min.x >= title.max.x && count.min.x >= line.max.x,
+                "{title:?} {line:?} {count:?}"
+            );
+            assert!(
+                line.width() >= HEADING_LINE_SPACE - 0.5,
+                "room around the line {line:?}"
+            );
+            assert!(
+                (line.center().y - title.center().y).abs() <= 2.0,
+                "line beside the heading"
+            );
+            let v = ctx.global_style().visuals.clone();
+            let dim = v.widgets.noninteractive.bg_stroke.color;
+            let bg = v.panel_fill;
+            assert!(
+                dim != Color32::TRANSPARENT && contrast(dim, bg) > 1.2,
+                "line visible"
+            );
+            assert!(
+                contrast(dim, bg) < contrast(v.text_color(), bg),
+                "line dimmer than the text"
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_names_each_printer_by_its_windows_queue_after_a_rename() {
+        let mut gui = demo_gui("rename");
+        let printers = on_usb_ports(&mut gui);
+        let before = vec![
+            rongta_queue("Rongta 80Series2 (ID-gd100000000000001)", "USB001"),
+            rongta_queue("Rongta 80Series2 (ID-gd1000000000a0002)", "USB003"),
+        ];
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers.clone()), Ok(before)),
+        );
+        assert_eq!(
+            gui.printer_name(&gui.app.printers[0]),
+            "Rongta 80Series2 (ID-gd100000000000001)"
+        );
+        let selected = gui.app.selected;
+        // Renamed in Windows: Refresh shows the new names, matched by port,
+        // and keeps the printer chosen.
+        let after = vec![
+            rongta_queue("ReceiptPrinter_2", "USB003"),
+            rongta_queue("BackCounter", "USB001"),
+        ];
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers.clone()), Ok(after)),
+        );
+        assert_eq!(gui.app.selected, selected);
+        let names: Vec<String> = gui
+            .app
+            .printers
+            .iter()
+            .map(|p| gui.printer_name(p))
+            .collect();
+        assert_eq!(names[0], "BackCounter");
+        assert_eq!(names[1], "ReceiptPrinter_2");
+        assert_eq!(gui.queues_of(&gui.app.printers[2]), Vec::<String>::new());
+        let first = &gui.app.printers[0];
+        let label = label_text(first, &gui.queues_of(first));
+        assert!(label.starts_with("BackCounter\nUSB001  serial "), "{label}");
+        assert!(!label.contains("RongtaUSB PORT"), "{label}");
+        assert_eq!(
+            port_line(first, &gui.queues_of(first)),
+            "USB001  BackCounter"
+        );
+        // The queue tab of the second printer shows its queue by its new name.
+        assert_eq!(
+            queue_of_printer(gui.windows_queues.as_ref().unwrap(), &gui.app.printers[1])
+                .0
+                .as_deref(),
+            Some("ReceiptPrinter_2")
+        );
+        // The queue removed in Windows: Refresh drops it from the list.
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(
+                Ok(printers),
+                Ok(vec![rongta_queue("ReceiptPrinter_2", "USB003")]),
+            ),
+        );
+        assert!(gui.queues_of(&gui.app.printers[0]).is_empty());
+        assert!(label_text(&gui.app.printers[0], &[]).starts_with("No Windows print queue\n"));
+    }
+
+    #[test]
+    fn refresh_reads_the_queues_again_and_a_failed_read_names_none() {
+        let mut gui = demo_gui("requeue");
+        let printers = on_usb_ports(&mut gui);
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(
+                Ok(printers.clone()),
+                Ok(vec![rongta_queue("Old", "USB001")]),
+            ),
+        );
+        assert_eq!(gui.queues_of(&gui.app.printers[0]), ["Old"]);
+        // A failed queue read does not keep the old names, and the printers
+        // are still listed.
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers.clone()), Err("spooler stopped".into())),
+        );
+        assert_eq!(gui.app.printers.len(), printers.len());
+        assert!(gui.queues_of(&gui.app.printers[0]).is_empty());
+        assert!(gui
+            .app
+            .log
+            .iter()
+            .any(|e| e.message.contains("spooler stopped")));
+        // The Refresh job reads both lists (the demo has no queues).
+        gui.refresh();
+        gui.poll_jobs();
+        assert_eq!(gui.windows_queues, Ok(Vec::new()));
+        // A list read by the queue panel updates the names too. The demo
+        // Refresh above listed printers without a Windows USB port, so list
+        // the ones on USB001/USB003 again first (no queues yet).
+        gui.finish_job(
+            "Refresh",
+            JobOutput::Enumerated(Ok(printers.clone()), Ok(Vec::new())),
+        );
+        assert!(gui.queues_of(&gui.app.printers[0]).is_empty());
+        let port = gui.app.selected_printer().unwrap().port_name.clone();
+        gui.finish_queue_job(QueueOutcome {
+            port,
+            queue: None,
+            others: Vec::new(),
+            queues: Some(vec![rongta_queue("New", "USB001")]),
+            saved: None,
+            view: None,
+            message: None,
+            written: Vec::new(),
+        });
+        assert_eq!(gui.queues_of(&gui.app.printers[0]), ["New"]);
+    }
+
+    #[test]
+    fn switching_printers_with_unsaved_changes_asks_first() {
+        let mut gui = demo_gui("switch");
+        gui.select_printer(0);
+        gui.app.set_setting("buzzer", SettingValue::Number(1)).ok();
+        gui.app.dirty = true;
+        let edited = gui.app.settings.clone();
+        gui.request_select(1);
+        assert_eq!(gui.app.selected, Some(0));
+        assert_eq!(gui.app.settings, edited);
+        assert_eq!(
+            gui.confirm,
+            Some(Confirm::SwitchPrinter(
+                gui.app.printers[1].port_name.clone(),
+                gui.printer_name(&gui.app.printers[1])
+            ))
+        );
+        // Refresh keeps the edits and the selection.
+        gui.refresh();
+        gui.poll_jobs();
+        assert_eq!(gui.app.selected, Some(0));
+        assert_eq!(gui.app.settings, edited);
+        assert!(gui.app.has_unsaved_changes());
+        // Re-selecting the same printer keeps them too.
+        gui.request_select(0);
+        assert!(gui.app.has_unsaved_changes());
+    }
+}
