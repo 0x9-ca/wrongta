@@ -49,8 +49,8 @@ pub const PORT_NAME_PREFIX: &str = "tcp:";
 const WRITE_CHUNK: usize = 4096;
 /// Time between two attempts on a socket that is not ready.
 const POLL: Duration = Duration::from_millis(1);
-/// Longest answer read at once, as for USB.
-const ANSWER_LEN: usize = 64;
+/// Longest answer read at once.
+const ANSWER_LEN: usize = crate::ANSWER_BUFFER_LEN;
 /// How long to wait for the rest of an answer that came in several pieces.
 const ANSWER_GAP: Duration = Duration::from_millis(20);
 /// How long to look for stale input, and how many times.
@@ -444,6 +444,16 @@ impl Connection for NetConnection {
         Ok(buf[..len].to_vec())
     }
 
+    fn read_more(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; ANSWER_LEN];
+        match self.read_once(&mut buf, timeout) {
+            Ok(read) => Ok(buf[..read.unwrap_or(0)].to_vec()),
+            // Hanging up is one way to end an answer.
+            Err(e) if e == CLOSED => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn device_path(&self) -> &str {
         &self.path
     }
@@ -554,6 +564,52 @@ mod tests {
 
     fn address(text: &str) -> NetAddress {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_long_answer_is_read_whole() {
+        // Five texts of 19 bytes: more than one read returns.
+        let request = [0x1D, b'I', 67].repeat(5);
+        let expected = b"_Simulated printer\0".repeat(5);
+        assert!(expected.len() > ANSWER_LEN);
+        let options = EmulatorOptions {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let emulator = Emulator::start(options, |_| {}).unwrap();
+        let network = NetBackend::new([address(&emulator.local_addr().to_string())]);
+        for mut backend in [
+            Box::new(network) as Box<dyn Backend>,
+            Box::new(SimBackend::new(SimState::Ok)),
+        ] {
+            let mut app = App::new(std::env::temp_dir().join("wrongta-long-answer-unused"));
+            app.refresh(backend.as_mut()).unwrap();
+            app.select(0);
+            let answer = app
+                .query_raw(backend.as_mut(), &request, Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(answer, expected);
+            assert!(app.query_status(backend.as_mut()).unwrap().printer.online);
+        }
+        emulator.stop();
+
+        // A printer that hangs up after its answer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = address(&listener.local_addr().unwrap().to_string());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.read_exact(&mut [0; 3]).unwrap();
+            stream.write_all(&[7; ANSWER_LEN + 1]).unwrap();
+        });
+        let mut backend = NetBackend::new([target]);
+        let mut app = App::new(std::env::temp_dir().join("wrongta-long-answer-unused"));
+        app.refresh(&mut backend).unwrap();
+        let answer = app
+            .query_raw(&mut backend, &request[..3], Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer, [7; ANSWER_LEN + 1]);
+        assert!(!app.log.iter().any(|e| e.kind == crate::LogKind::Error));
+        server.join().unwrap();
     }
 
     #[test]

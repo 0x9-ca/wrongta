@@ -122,8 +122,10 @@ const MAX_DRAIN_READS: usize = 32;
 /// How long [`UsbConnection::drain_input`] waits for stale input per read.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
 /// Read buffer for one answer. Larger than any answer we expect so that a
-/// bulk-IN packet never overflows the request.
-const ANSWER_BUFFER_LEN: usize = 64;
+/// bulk-IN packet never overflows the request. The network and the simulated
+/// connections use the same size, and [`Connection::read_more`] gives the
+/// rest of a longer answer.
+pub(crate) const ANSWER_BUFFER_LEN: usize = 64;
 
 const LOGO_STATUS_WAIT: Duration = Duration::from_secs(45);
 const LOGO_STATUS_PAUSE: Duration = Duration::from_millis(250);

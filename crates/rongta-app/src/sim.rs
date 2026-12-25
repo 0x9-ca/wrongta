@@ -358,6 +358,7 @@ impl Backend for SimBackend {
             port_name: printer.port_name.clone(),
             sim: self.sim.clone(),
             scanner: RequestScanner::new(),
+            rest: Vec::new(),
         }))
     }
 }
@@ -367,6 +368,16 @@ struct SimConnection {
     port_name: String,
     sim: Sim,
     scanner: RequestScanner,
+    /// What one read did not return of the last answer.
+    rest: Vec<u8>,
+}
+
+impl SimConnection {
+    /// The next part of the answer, as long as a real connection reads at once.
+    fn take_part(&mut self) -> Vec<u8> {
+        let n = self.rest.len().min(crate::ANSWER_BUFFER_LEN);
+        self.rest.drain(..n).collect()
+    }
 }
 
 impl Connection for SimConnection {
@@ -383,14 +394,22 @@ impl Connection for SimConnection {
     fn query(&mut self, data: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
         self.sim.accept(&self.port_name, data, true)?;
         let state = self.sim.state_of(&self.port_name);
-        let mut answer = Vec::new();
+        let answer = &mut self.rest;
         self.scanner.feed(data, |request| {
             answer.extend(state.answer(request).unwrap_or_default());
         });
         if answer.is_empty() {
             return Err("timed out reading from printer".into());
         }
-        Ok(answer)
+        Ok(self.take_part())
+    }
+
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        Ok(self.take_part())
+    }
+
+    fn drain_input(&mut self) -> Result<usize, String> {
+        Ok(std::mem::take(&mut self.rest).len())
     }
 
     fn device_path(&self) -> &str {
