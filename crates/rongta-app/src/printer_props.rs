@@ -847,7 +847,14 @@ mod win {
             }
             done.push(c.id);
         }
-        let after = wmi.props(queue)?;
+        // The provider can report success without an output object, so this
+        // must not claim that the values were written.
+        let after = wmi.props(queue).map_err(|e| {
+            crate::queue::read_back_error(
+                &format!("Windows reported no error for {}", done.join(", ")),
+                &e,
+            )
+        })?;
         Ok(report(&changes, &before, after))
     }
 }

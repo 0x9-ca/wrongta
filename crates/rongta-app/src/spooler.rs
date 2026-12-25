@@ -34,11 +34,15 @@
 //! Read errors block access unless the service manager confirms that the
 //! unavailable spooler has stopped. A job can still start or resume after
 //! the check.
+//!
+//! Queues on the `RongtaUSB PORT:` ports of earlier versions count as well.
+//! The installer leaves them in place, and the monitor behind them can write
+//! to the printer without the device lock.
 
 #[cfg(any(windows, test))]
 mod policy {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Job {
+    pub(crate) enum Job {
         Finished,
         Paused,
         Stopped,
@@ -61,7 +65,7 @@ mod policy {
         (BLOCKED_DEVQ, "the printer driver cannot print the job"),
     ];
 
-    pub(super) fn classify(status: u32, queue_paused: bool) -> Job {
+    pub(crate) fn classify(status: u32, queue_paused: bool) -> Job {
         const PAUSED: u32 = 0x0001;
         const SPOOLING: u32 = 0x0008;
         const PRINTED: u32 = 0x0080;
@@ -165,6 +169,22 @@ mod policy {
         Some(super::busy_message(port, &[(queue, jobs)]))
     }
 
+    /// Whether every job that keeps the queue from being free only waits to
+    /// start. With "Use Printer Offline" selected it waits until the user
+    /// changes that.
+    pub(super) fn only_waiting(statuses: &[u32], queue_paused: bool) -> bool {
+        !statuses
+            .iter()
+            .any(|&s| matches!(classify(s, queue_paused), Job::Active | Job::Stopped))
+    }
+
+    pub(super) fn offline_message(port: &str, queue: &str, jobs: u32) -> String {
+        format!(
+            "The queue {queue} on {port} is set to Use Printer Offline, so its {jobs} job(s) do not \
+             start. Turn that setting off or remove the jobs, then try again."
+        )
+    }
+
     pub(super) const RPC_S_SERVER_UNAVAILABLE: i32 = 1722;
 
     pub(super) fn spooler_stopped(error: Option<i32>, state: Option<u32>) -> bool {
@@ -173,11 +193,91 @@ mod policy {
     }
 }
 
+// The document list in `jobs` is tested against the rules of this module.
+#[cfg(test)]
+pub(crate) use policy::{classify, Job as JobClass};
+
+/// The name in `names` that the comma separated port list of a queue has.
 #[cfg(any(windows, test))]
-fn uses_port(ports: &str, usb_port: &str) -> bool {
-    ports
-        .split(',')
-        .any(|p| p.trim().eq_ignore_ascii_case(usb_port))
+fn used_port<'a>(ports: &str, names: &'a [String]) -> Option<&'a str> {
+    names.iter().map(String::as_str).find(|name| {
+        ports
+            .split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case(name))
+    })
+}
+
+/// Every port name under which a queue can print on `printer`: the port of
+/// Windows' own monitor first, then those of earlier Wrongta monitors.
+#[cfg(any(windows, test))]
+fn port_names(printer: &rongta_usb::UsbPrinter) -> Vec<String> {
+    let old = [printer.port_name.clone(), printer.legacy_port_name()];
+    printer.usb_port.clone().into_iter().chain(old).collect()
+}
+
+/// Data read with [`read_sized`].
+#[cfg(any(windows, test))]
+pub(crate) struct SizedRead {
+    /// The buffer, aligned for every spooler structure.
+    pub(crate) buf: Vec<u64>,
+    /// Its size in bytes as passed to the call that filled it.
+    pub(crate) size: u32,
+    /// The size the last call reported.
+    pub(crate) needed: u32,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SizedError {
+    /// The first call, which only asks for the size, failed with this code.
+    Query(u32),
+    /// The size is known, but reading failed with this code.
+    Read(u32),
+    /// The data is larger than the caller accepts.
+    TooLarge,
+}
+
+/// Call `read` the way spooler functions expect it: with no buffer to learn
+/// the size, then with a buffer of that size. The data can grow between the
+/// two calls (a new print job), so a buffer that is too small is replaced a
+/// few times. `read` gets the buffer, its size and the output for the needed
+/// size, and returns the Windows error code when the call failed.
+#[cfg(any(windows, test))]
+pub(crate) fn read_sized(
+    max: u32,
+    mut read: impl FnMut(*mut u8, u32, &mut u32) -> Result<(), u32>,
+) -> Result<SizedRead, SizedError> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ATTEMPTS: usize = 8;
+    let mut needed = 0;
+    match read(std::ptr::null_mut(), 0, &mut needed) {
+        Ok(()) if needed == 0 => {
+            return Ok(SizedRead {
+                buf: Vec::new(),
+                size: 0,
+                needed,
+            })
+        }
+        Ok(()) => {}
+        Err(ERROR_INSUFFICIENT_BUFFER) if needed > 0 => {}
+        Err(code) => return Err(SizedError::Query(code)),
+    }
+    let mut attempt = 1;
+    loop {
+        if needed > max {
+            return Err(SizedError::TooLarge);
+        }
+        let size = needed;
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        match read(buf.as_mut_ptr().cast(), size, &mut needed) {
+            Ok(()) => return Ok(SizedRead { buf, size, needed }),
+            Err(ERROR_INSUFFICIENT_BUFFER) if attempt < ATTEMPTS => {
+                needed = needed.max(size);
+                attempt += 1;
+            }
+            Err(code) => return Err(SizedError::Read(code)),
+        }
+    }
 }
 
 /// Error text for a printer whose queues are busy.
@@ -195,13 +295,11 @@ pub fn busy_message(usb_port: &str, busy: &[(&str, u32)]) -> String {
     )
 }
 
-/// Check whether a job on the selected port could interfere with the operation.
+/// Check whether a job on a port of `printer` could interfere with the
+/// operation.
 #[cfg(windows)]
 pub fn check_idle(printer: &rongta_usb::UsbPrinter, status_only: bool) -> Result<(), String> {
-    let Some(port) = printer.usb_port.as_deref() else {
-        return Ok(());
-    };
-    win::check_port(port, status_only)
+    win::check_ports(&port_names(printer), status_only)
 }
 
 /// Other hosts have no Windows print queues to check.
@@ -210,20 +308,23 @@ pub fn check_idle(_printer: &rongta_usb::UsbPrinter, _status_only: bool) -> Resu
     Ok(())
 }
 
-/// (name, comma separated port list, job count) of every local queue.
 #[cfg(windows)]
-pub use win::local_queues;
+pub(crate) use win::service_state;
 
 #[cfg(windows)]
 mod win {
-    use super::policy::{queue_refusal, spooler_stopped, RPC_S_SERVER_UNAVAILABLE};
+    use super::policy::{
+        offline_message, only_waiting, queue_refusal, spooler_stopped, RPC_S_SERVER_UNAVAILABLE,
+    };
+    use super::{read_sized, SizedError, SizedRead};
     use std::io;
     use std::ptr::null;
 
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Graphics::Printing::{
-        ClosePrinter, EnumJobsW, EnumPrintersW, OpenPrinterW, JOB_INFO_1W, PRINTER_ENUM_LOCAL,
-        PRINTER_HANDLE, PRINTER_INFO_2W, PRINTER_STATUS_PAUSED,
+        ClosePrinter, EnumJobsW, EnumPrintersW, OpenPrinterW, JOB_INFO_1W,
+        PRINTER_ATTRIBUTE_WORK_OFFLINE, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W,
+        PRINTER_STATUS_PAUSED,
     };
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
@@ -233,8 +334,8 @@ mod win {
     /// Upper bound for the enumeration buffer.
     const MAX_BYTES: u32 = 16 * 1024 * 1024;
 
-    /// The string at `ptr`, read only from inside `buf`.
-    fn wide_in(buf: &[u64], bytes: usize, ptr: *const u16) -> Option<String> {
+    /// The UTF-16 units of the string at `ptr`, read only from inside `buf`.
+    fn wide_in(buf: &[u64], bytes: usize, ptr: *const u16) -> Option<Vec<u16>> {
         let start = buf.as_ptr() as usize;
         let at = (ptr as usize).checked_sub(start)?;
         if at >= bytes || at % 2 != 0 {
@@ -245,10 +346,10 @@ mod win {
         let units =
             unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>().add(at), bytes - at) };
         let mut wide = Vec::new();
-        for pair in units.chunks_exact(2) {
-            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        for pair in units.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*pair);
             if unit == 0 {
-                return String::from_utf16(&wide).ok();
+                return Some(wide);
             }
             wide.push(unit);
         }
@@ -258,34 +359,24 @@ mod win {
     fn enumerate<T>(
         mut read: impl FnMut(*mut u8, u32, &mut u32, &mut u32) -> i32,
     ) -> io::Result<(Vec<u64>, usize, usize)> {
-        let mut needed = 0;
         let mut returned = 0;
-        if read(std::ptr::null_mut(), 0, &mut needed, &mut returned) == 0 {
-            // SAFETY: GetLastError reads the calling thread's last error.
-            let code = unsafe { GetLastError() };
-            if code != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-                return Err(io::Error::from_raw_os_error(code as i32));
+        let list = read_sized(MAX_BYTES, |data, size, needed| {
+            if read(data, size, needed, &mut returned) == 0 {
+                // SAFETY: GetLastError reads the calling thread's last error.
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(())
             }
-        } else if needed == 0 {
-            if returned != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "The spooler reported entries in an empty buffer.",
-                ));
+        });
+        let SizedRead { buf, size, needed } = list.map_err(|e| match e {
+            SizedError::Query(code) | SizedError::Read(code) => {
+                io::Error::from_raw_os_error(code as i32)
             }
-            return Ok((Vec::new(), 0, 0));
-        }
-        if needed > MAX_BYTES {
-            return Err(io::Error::new(
+            SizedError::TooLarge => io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 "The spooler list is too large.",
-            ));
-        }
-        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-        let size = needed;
-        if read(buf.as_mut_ptr().cast(), size, &mut needed, &mut returned) == 0 {
-            return Err(io::Error::last_os_error());
-        }
+            ),
+        })?;
         let count = returned as usize;
         let fits = count
             .checked_mul(std::mem::size_of::<T>())
@@ -302,17 +393,20 @@ mod win {
     }
 
     struct Queue {
-        name: String,
+        /// As Windows returned it. Windows accepts names that are not valid
+        /// UTF-16, and a converted one would not open the queue.
+        name: Vec<u16>,
         ports: String,
         jobs: u32,
         paused: bool,
+        /// "Use Printer Offline" is selected.
+        offline: bool,
     }
 
-    pub fn local_queues() -> io::Result<Vec<(String, String, u32)>> {
-        Ok(queues()?
-            .into_iter()
-            .map(|q| (q.name, q.ports, q.jobs))
-            .collect())
+    impl Queue {
+        fn display_name(&self) -> String {
+            String::from_utf16_lossy(&self.name)
+        }
     }
 
     fn queues() -> io::Result<Vec<Queue>> {
@@ -338,16 +432,17 @@ mod win {
                 let ports = wide_in(&buf, bytes, info.pPortName).ok_or_else(unreadable)?;
                 Ok(Queue {
                     name,
-                    ports,
+                    ports: String::from_utf16_lossy(&ports),
                     jobs: info.cJobs,
                     paused: info.Status & PRINTER_STATUS_PAUSED != 0,
+                    offline: info.Attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE != 0,
                 })
             })
             .collect()
     }
 
     fn job_statuses(queue: &Queue) -> io::Result<Vec<u32>> {
-        let name: Vec<u16> = queue.name.encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = queue.name.iter().copied().chain([0]).collect();
         let mut handle = PRINTER_HANDLE::default();
         // SAFETY: The name is terminated and the handle output is writable.
         if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
@@ -367,7 +462,7 @@ mod win {
         Ok(infos.iter().map(|info| info.Status).collect())
     }
 
-    fn service_state() -> Option<u32> {
+    pub(crate) fn service_state() -> Option<u32> {
         // SAFETY: Null names select the local service manager and its active database.
         let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
         if manager.is_null() {
@@ -389,7 +484,8 @@ mod win {
         (ok != 0).then_some(status.dwCurrentState)
     }
 
-    pub(super) fn check_port(port: &str, status_only: bool) -> Result<(), String> {
+    /// Check the queues on `ports`, the names of one printer's port.
+    pub(super) fn check_ports(ports: &[String], status_only: bool) -> Result<(), String> {
         let queues = match queues() {
             Ok(queues) => queues,
             Err(e) => {
@@ -398,25 +494,34 @@ mod win {
                 {
                     return Ok(());
                 }
+                let port = ports.first().map_or("the printer", String::as_str);
                 return Err(format!("Cannot check the print queues of {port}. {e}"));
             }
         };
         for queue in queues {
-            if queue.jobs == 0 || !super::uses_port(&queue.ports, port) {
+            let Some(port) = super::used_port(&queue.ports, ports) else {
+                continue;
+            };
+            if queue.jobs == 0 {
                 continue;
             }
             let statuses = job_statuses(&queue)
                 .map_err(|e| format!("Cannot read the print jobs on {port}. {e}"))?;
+            let name = queue.display_name();
             if let Some(message) = queue_refusal(
                 &statuses,
                 queue.paused,
                 status_only,
                 port,
                 &queue.ports,
-                &queue.name,
+                &name,
                 queue.jobs,
             ) {
-                return Err(message);
+                return Err(if queue.offline && only_waiting(&statuses, queue.paused) {
+                    offline_message(port, &name, queue.jobs)
+                } else {
+                    message
+                });
             }
         }
         Ok(())
@@ -425,14 +530,104 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::policy::{classify, spooler_stopped, Job};
+    use super::policy::{classify, offline_message, only_waiting, spooler_stopped, Job};
     use super::*;
 
     #[test]
     fn pooled_ports_match_whole_names_without_regard_to_case_or_surrounding_spaces() {
-        assert!(uses_port("LPT1:, usb001", "USB001"));
-        assert!(!uses_port("LPT1:, usb001", "USB002"));
-        assert!(!uses_port("USB0010", "USB001"));
+        let used = |ports, name: &str| used_port(ports, &[name.to_string()]).is_some();
+        assert!(used("LPT1:, usb001", "USB001"));
+        assert!(!used("LPT1:, usb001", "USB002"));
+        assert!(!used("USB0010", "USB001"));
+    }
+
+    #[test]
+    fn queues_on_the_ports_of_earlier_versions_are_found() {
+        let id = rongta_usb::Ieee1284Id::parse("MFG:Rongta;MDL:RP80;SN:A1;");
+        let mut printer = rongta_usb::UsbPrinter::new(
+            r"\\?\usb#vid_0dd4&pid_0285#5&2a&0&2#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}".into(),
+            "5&2a&0&2".into(),
+            0x0dd4,
+            0x0285,
+            Some(&id),
+        );
+        for usb_port in [Some("USB001"), None] {
+            printer.usb_port = usb_port.map(Into::into);
+            let names = port_names(&printer);
+            assert_eq!(used_port("usb001", &names), usb_port);
+            assert_eq!(
+                used_port("rongtausb port:sn-a1", &names),
+                Some("RongtaUSB PORT:SN-A1")
+            );
+            assert_eq!(
+                used_port("LPT1:,RongtaUSB PORT:ID-5_2a_0_2", &names),
+                Some("RongtaUSB PORT:ID-5_2a_0_2")
+            );
+            assert_eq!(used_port("RongtaUSB PORT:SN-A2", &names), None);
+        }
+    }
+
+    #[test]
+    fn an_offline_queue_is_named_only_when_its_jobs_wait() {
+        assert!(only_waiting(&[0, 0], false));
+        // Finished and paused jobs do not matter.
+        assert!(only_waiting(&[0, 0x80, 1], false));
+        for status in [0x10, 0x08, 0x40, 0x8000] {
+            assert!(!only_waiting(&[0, status], false));
+        }
+        let text = offline_message("USB001", "Receipt", 2);
+        assert!(text.contains("Receipt") && text.contains("Use Printer Offline"));
+        assert!(text.contains("USB001") && text.contains("2 job(s)"));
+    }
+
+    /// A spooler whose data has the next of `sizes` at every call. Records
+    /// the buffer sizes it was called with.
+    fn sized(sizes: &[u32], max: u32) -> (Result<(u32, u32), SizedError>, Vec<u32>) {
+        let mut calls = Vec::new();
+        let result = read_sized(max, |data, size, needed| {
+            let now = sizes[calls.len().min(sizes.len() - 1)];
+            assert_eq!(data.is_null(), size == 0);
+            calls.push(size);
+            *needed = now;
+            if size < now { Err(122) } else { Ok(()) }
+        });
+        if let Ok(read) = &result {
+            assert_eq!(read.buf.len(), (read.size as usize).div_ceil(8));
+        }
+        (result.map(|r| (r.size, r.needed)), calls)
+    }
+
+    #[test]
+    fn a_list_that_grows_between_the_calls_is_read_again() {
+        assert_eq!(sized(&[0], 100), (Ok((0, 0)), vec![0]));
+        assert_eq!(sized(&[24], 100), (Ok((24, 24)), vec![0, 24]));
+        // A shorter list keeps the size of its buffer.
+        assert_eq!(sized(&[24, 9], 100), (Ok((24, 9)), vec![0, 24]));
+        assert_eq!(sized(&[24, 40, 41], 100), (Ok((41, 41)), vec![0, 24, 40, 41]));
+        // Bounded in size and number, and never an empty list instead.
+        assert_eq!(sized(&[24, 101], 100), (Err(SizedError::TooLarge), vec![0, 24]));
+        let growing: Vec<u32> = (1..=50).collect();
+        let (result, calls) = sized(&growing, 100);
+        assert_eq!((result, calls.len()), (Err(SizedError::Read(122)), 9));
+    }
+
+    #[test]
+    fn other_errors_end_a_read_at_once() {
+        let failed = |fail_at: usize| {
+            let mut calls = 0;
+            let result = read_sized(100, |_, _, needed| {
+                calls += 1;
+                *needed = 8;
+                Err(if calls == fail_at { 5 } else { 122 })
+            });
+            (result.err().unwrap(), calls)
+        };
+        assert_eq!(failed(1), (SizedError::Query(5), 1));
+        assert_eq!(failed(2), (SizedError::Read(5), 2));
+        assert_eq!(failed(3), (SizedError::Read(5), 3));
+        // A failure that names no size says nothing about the data.
+        let result = read_sized(100, |_, _, _| Err(122));
+        assert_eq!(result.err(), Some(SizedError::Query(122)));
     }
 
     #[test]

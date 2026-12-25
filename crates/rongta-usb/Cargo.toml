@@ -19,5 +19,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
-    "Win32_System_Registry",
 ] }
+
+# Named pipes stand in for a printer in the tests of the overlapped I/O.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }

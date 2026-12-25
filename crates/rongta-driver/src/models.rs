@@ -11,15 +11,21 @@ pub struct Model {
     pub aliases: &'static [&'static str],
     pub paper_width_mm: u32,
     pub dpi: u32,
+    /// An impact (dot matrix) printer. Rongta's own driver renders for it at
+    /// 160 x 144 dpi and sends another data format than the thermal raster
+    /// command of the generated GPDs, so none of the drivers fits.
+    pub impact: bool,
 }
 
 impl Model {
-    pub fn matches(&self, name: &str) -> bool {
+    /// How closely `name` names this model: `usize::MAX` for the exact name,
+    /// otherwise the length of the longest alias in it.
+    fn match_rank(&self, name: &str) -> Option<usize> {
         let name = name.trim().to_ascii_lowercase();
         if name == self.name.to_ascii_lowercase() {
-            return true;
+            return Some(usize::MAX);
         }
-        self.aliases.iter().any(|alias| {
+        let found = |alias: &&&str| {
             let alias = alias.to_ascii_lowercase();
             let mut start = 0;
             while let Some(pos) = name[start..].find(&alias) {
@@ -35,7 +41,8 @@ impl Model {
                 start = end;
             }
             false
-        })
+        };
+        self.aliases.iter().filter(found).map(|alias| alias.len()).max()
     }
 }
 
@@ -43,45 +50,55 @@ impl Model {
 pub const MODELS: &[Model] = &[
     Model {
         name: "RP58",
-        aliases: &["rp58"],
+        // "80Series2" is what the RP332 reports. Rongta's installer lists
+        // "58Series2" as its 58 mm counterpart. The final 2 has to be part of
+        // the alias, because an alias never matches in front of a digit.
+        aliases: &["rp58", "58series2", "58 plus", "58mm"],
         paper_width_mm: 58,
         dpi: 203,
+        impact: false,
     },
     Model {
         name: "RP76",
-        aliases: &["rp76"],
+        aliases: &["rp76", "76ii"],
         paper_width_mm: 76,
         dpi: 203,
+        impact: true,
     },
     Model {
         name: "RP76III",
-        aliases: &["rp76iii", "rp76 iii"],
+        aliases: &["rp76iii", "rp76 iii", "76iii"],
         paper_width_mm: 76,
         dpi: 203,
+        impact: true,
     },
     Model {
         name: "RP80",
-        aliases: &["rp80", "rp8"],
+        aliases: &["rp80", "rp8", "80series2", "80 plus", "80mm"],
         paper_width_mm: 80,
         dpi: 203,
+        impact: false,
     },
     Model {
         name: "RP807",
-        aliases: &["rp807"],
+        aliases: &["rp807", "80(180dpi)", "80mm(180dpi)"],
         paper_width_mm: 80,
         dpi: 180,
+        impact: false,
     },
     Model {
         name: "58Normal",
         aliases: &["58normal", "58 normal"],
         paper_width_mm: 58,
         dpi: 203,
+        impact: false,
     },
     Model {
         name: "80Normal",
         aliases: &["80normal", "80 normal"],
         paper_width_mm: 80,
         dpi: 203,
+        impact: false,
     },
 ];
 
@@ -91,22 +108,59 @@ pub const GENERIC_MODEL: Model = Model {
     aliases: &[],
     paper_width_mm: 80,
     dpi: 203,
+    impact: false,
 };
 
-/// Identify a model from a model string.
+/// Identify a model from a model string: an exact name first, then the model
+/// with the longest alias in it, so "RP76III" is not taken for an RP76 and
+/// "80mm(180dpi)" not for an 80 mm printer with 203 dpi.
 pub fn find_model(name: &str) -> Option<&'static Model> {
-    MODELS.iter().find(|m| m.matches(name))
+    MODELS
+        .iter()
+        .filter_map(|model| Some((model.match_rank(name)?, model)))
+        .reduce(|best, next| if next.0 > best.0 { next } else { best })
+        .map(|(_, model)| model)
 }
 
-/// Identify a printer from its IEEE-1284 model/description.
-pub fn model_for_printer(printer: &UsbPrinter) -> Model {
+/// The known model a printer names in its IEEE-1284 model or manufacturer
+/// field. `None` when it reports neither or a name outside [`MODELS`].
+pub fn identify_model(printer: &UsbPrinter) -> Option<&'static Model> {
     printer
         .model
         .as_deref()
         .and_then(find_model)
         .or_else(|| printer.manufacturer.as_deref().and_then(find_model))
-        .copied()
-        .unwrap_or(GENERIC_MODEL)
+}
+
+/// [`identify_model`], or [`GENERIC_MODEL`] for an unknown printer.
+pub fn model_for_printer(printer: &UsbPrinter) -> Model {
+    identify_model(printer).copied().unwrap_or(GENERIC_MODEL)
+}
+
+/// The model of a printer that none of the drivers can print on
+/// ([`Model::impact`]). The installer sets up no driver or queue for it.
+pub fn unsupported_model(printer: &UsbPrinter) -> Option<&'static Model> {
+    identify_model(printer).filter(|model| model.impact)
+}
+
+/// The driver variants that `printers` need, each once. With no printer at
+/// all, every variant. A printer no driver fits adds none, and it does not
+/// count as "no printer" either.
+pub fn variants_for<'a>(
+    printers: impl IntoIterator<Item = &'a UsbPrinter>,
+) -> Vec<&'static DriverVariant> {
+    let mut printers = printers.into_iter().peekable();
+    if printers.peek().is_none() {
+        return DRIVER_VARIANTS.iter().collect();
+    }
+    let mut variants: Vec<&'static DriverVariant> = Vec::new();
+    for printer in printers.filter(|p| unsupported_model(p).is_none()) {
+        let variant = DriverVariant::for_model(&model_for_printer(printer));
+        if !variants.contains(&variant) {
+            variants.push(variant);
+        }
+    }
+    variants
 }
 
 /// A driver installed for one paper width and dot density.
@@ -129,7 +183,11 @@ impl DriverVariant {
     }
 }
 
-/// All combinations shipped by the vendor tree.
+/// The drivers this project generates. The 58 mm and 80 mm sizes are those of
+/// Rongta's own drivers. Rongta has no thermal 76 mm driver: its only 76 mm
+/// models are impact printers ([`Model::impact`]).
+///
+/// Every entry must stay, because queues are recognised by these names.
 pub const DRIVER_VARIANTS: &[DriverVariant] = &[
     DriverVariant {
         name: "Rongta Receipt 58mm",
@@ -208,7 +266,9 @@ fn sanitize_name_part(raw: &str, max: usize) -> String {
 /// and the whole name is at most [`MAX_QUEUE_NAME_LEN`] characters. When the
 /// serial cannot identify the device (none reported, or shared with another
 /// connected printer) the device token of its port name is used instead, so
-/// two printers never get the same base name.
+/// two printers rarely get the same base name. They can when their tokens
+/// differ only after the part that fits or in characters that become `_`.
+/// [`unique_queue_name`] then keeps the names apart.
 pub fn queue_name(printer: &UsbPrinter) -> String {
     let model = printer
         .model
@@ -270,6 +330,59 @@ mod tests {
         assert_eq!(find_model("RP807").unwrap().dpi, 180);
         assert_eq!(find_model("RP58").unwrap().paper_width_mm, 58);
         assert!(find_model("unknown").is_none());
+    }
+
+    #[test]
+    fn every_model_finds_itself() {
+        for model in MODELS {
+            assert_eq!(find_model(model.name), Some(model));
+            for alias in model.aliases {
+                assert_eq!(find_model(alias), Some(model), "{alias}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_from_the_vendor_installers_select_the_right_driver() {
+        for (name, model, driver) in [
+            // Reported by the RP332.
+            ("80Series2", "RP80", "Rongta Receipt 80mm"),
+            ("58Series2", "RP58", "Rongta Receipt 58mm"),
+            ("USB 58Series2", "RP58", "Rongta Receipt 58mm"),
+            ("USB_58Series2", "RP58", "Rongta Receipt 58mm"),
+            ("58mm Series", "RP58", "Rongta Receipt 58mm"),
+            ("58 Plus", "RP58", "Rongta Receipt 58mm"),
+            ("80mm Plus Series", "RP80", "Rongta Receipt 80mm"),
+            ("80(180dpi) Plus", "RP807", "Rongta Receipt 80mm 180dpi"),
+            ("80mm(180dpi) Plus", "RP807", "Rongta Receipt 80mm 180dpi"),
+            ("RP76II", "RP76", "Rongta Receipt 76mm"),
+            ("76III", "RP76III", "Rongta Receipt 76mm"),
+        ] {
+            let found = find_model(name).unwrap_or_else(|| panic!("{name} is unknown"));
+            assert_eq!(found.name, model, "{name}");
+            assert_eq!(DriverVariant::for_model(found).name, driver, "{name}");
+        }
+        for unknown in ["RPP210 Series", "POS58", "RP332", "58Series20", ""] {
+            assert_eq!(find_model(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn impact_printers_get_no_driver() {
+        let named = |model: &str| printer(Some(model), None, "i");
+        let names = |printers: &[UsbPrinter]| -> Vec<&str> {
+            variants_for(printers).iter().map(|v| v.name).collect()
+        };
+        assert_eq!(unsupported_model(&named("RP76III")).unwrap().name, "RP76III");
+        assert_eq!(unsupported_model(&named("80Series2")), None);
+        assert_eq!(unsupported_model(&named("unknown")), None);
+        assert_eq!(names(&[]).len(), DRIVER_VARIANTS.len());
+        // Not every variant: a printer is there.
+        assert!(names(&[named("RP76")]).is_empty());
+        assert_eq!(
+            names(&[named("RP76"), named("80Series2"), named("unknown"), named("58Series2")]),
+            ["Rongta Receipt 80mm", "Rongta Receipt 58mm"]
+        );
     }
 
     #[test]
@@ -358,10 +471,11 @@ mod tests {
     }
 
     #[test]
-    fn dot_widths_match_the_vendor_gpd() {
+    fn dot_widths_per_paper_and_resolution() {
         assert_eq!(dots_for(80, 203), 576);
         assert_eq!(dots_for(80, 180), 512);
-        assert_eq!(dots_for(76, 203), 512);
         assert_eq!(dots_for(58, 203), 384);
+        // No vendor driver has this size.
+        assert_eq!(dots_for(76, 203), 512);
     }
 }

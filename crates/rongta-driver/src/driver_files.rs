@@ -15,6 +15,7 @@
 //!   itself.
 
 use crate::gpd::OEM_UI_DLL;
+use crate::published::{published_since, PUBLISHED_GPDS};
 
 /// Every driver variant depends on these inbox Microsoft UniDrv files from
 /// `ntprint.inf`. The generated GPD includes the standard names from
@@ -126,6 +127,7 @@ pub enum Found {
         signer: Option<String>,
         /// Its bytes equal the file this installer would write.
         same_bytes: bool,
+        sha256: [u8; 32],
     },
 }
 
@@ -186,7 +188,21 @@ pub fn dedupe_paths_ignore_case(paths: Vec<std::path::PathBuf>) -> Vec<std::path
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version3State {
     Absent,
-    Present { microsoft: bool, sha256: [u8; 32] },
+    Present {
+        microsoft: bool,
+        /// Common name of the signer, verified or not (UniDrv files only).
+        signer: Option<String>,
+        sha256: [u8; 32],
+    },
+}
+
+/// What a file of ours that this run did not write, and that differs from the
+/// one it would write, most likely is.
+fn leftover_origin(name: &str, sha256: &[u8; 32]) -> String {
+    match published_since(PUBLISHED_GPDS, name, sha256) {
+        Some(since) => format!("It is the file of an older version (Wrongta {since})"),
+        None => "Another version of Wrongta or an interrupted installation left it".to_string(),
+    }
 }
 
 /// Before the add, each version-3 file the driver names must be absent,
@@ -202,7 +218,7 @@ pub fn version3_precheck(
 ) -> Result<(), String> {
     match (kind, state) {
         (_, Version3State::Absent) => Ok(()),
-        (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: true, sha256 })
+        (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: true, sha256, .. })
         | (FileKind::Ours, Version3State::Present { sha256, .. })
             if sha256 == passed =>
         {
@@ -211,6 +227,13 @@ pub fn version3_precheck(
         (FileKind::MicrosoftUniDrv, Version3State::Present { microsoft: false, .. }) => Err(format!(
             "{dir3}\\{name} is not verified as Microsoft's file. The add could replace a shared \
              file other drivers use, so no driver was added"
+        )),
+        // Only this project uses these names, so no other driver needs the file.
+        (FileKind::Ours, Version3State::Present { sha256, .. }) => Err(format!(
+            "{dir3}\\{name} differs from the file this installer passes. {}. No driver was \
+             added. If no installed \"Rongta Receipt\" driver uses the file, delete it from an \
+             administrator prompt with `del \"{dir3}\\{name}\"` and run install again",
+            leftover_origin(name, sha256)
         )),
         (_, Version3State::Present { sha256, .. }) => Err(format!(
             "{dir3}\\{name} differs from the file this installer passes (SHA-256 {} there, {} \
@@ -235,6 +258,77 @@ pub fn files_to_restore(before: &UniDrvHashes, after: &UniDrvHashes) -> Vec<Stri
                 .and_then(|(_, hash)| *hash);
             (now != Some(old)).then(|| name.clone())
         })
+        .collect()
+}
+
+/// What one version-3 file holds after the add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileNow {
+    Absent,
+    Hash([u8; 32]),
+    /// Why it could not be read. That says nothing about its contents.
+    Unreadable(String),
+}
+
+/// The version-3 files after the add, compared with before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterAdd {
+    /// The hashes to judge the driver by. An unreadable file counts as the
+    /// file it should be, because its own problem is in `unreadable`.
+    pub hashes: Vec<(String, Option<[u8; 32]>)>,
+    /// Files known to have changed or vanished (see [`files_to_restore`]). An
+    /// unreadable file is not among them: rewriting a shared driver file on
+    /// suspicion would do more harm than the add.
+    pub restore: Vec<String>,
+    /// One message for each unreadable file.
+    pub unreadable: Vec<String>,
+}
+
+/// Compare the files `now` with those `before` the add, which passed the
+/// files `passed`.
+pub fn compare_after_add(
+    before: &UniDrvHashes,
+    now: &[(String, FileNow)],
+    passed: &[(String, [u8; 32])],
+) -> AfterAdd {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut unreadable = Vec::new();
+    let hashes: Vec<(String, Option<[u8; 32]>)> = now
+        .iter()
+        .map(|(name, state)| {
+            let hash = match state {
+                FileNow::Absent => None,
+                FileNow::Hash(hash) => Some(*hash),
+                FileNow::Unreadable(error) => {
+                    unreadable.push(error.clone());
+                    let old = before.iter().find(|(n, _)| same(n, name)).and_then(|(_, h)| *h);
+                    old.or_else(|| passed.iter().find(|(n, _)| same(n, name)).map(|(_, h)| *h))
+                }
+            };
+            (name.clone(), hash)
+        })
+        .collect();
+    AfterAdd {
+        restore: files_to_restore(before, &hashes),
+        hashes,
+        unreadable,
+    }
+}
+
+/// Files that were there `before` the add and that Windows deleted together
+/// with the driver, apart from those in `restored`.
+pub fn deleted_with_driver(
+    before: &UniDrvHashes,
+    now: &[(String, FileNow)],
+    restored: &[String],
+) -> Vec<String> {
+    now.iter()
+        .filter(|(name, state)| {
+            *state == FileNow::Absent
+                && !restored.contains(name)
+                && before.iter().any(|(n, hash)| n == name && hash.is_some())
+        })
+        .map(|(name, _)| name.clone())
         .collect()
 }
 
@@ -282,6 +376,7 @@ pub fn decide_placement(
         microsoft,
         signer,
         same_bytes,
+        sha256,
     } = found
     else {
         return Placement::CopyIn;
@@ -290,15 +385,22 @@ pub fn decide_placement(
         FileKind::MicrosoftUniDrv if version3_microsoft => Placement::UseVersion3Path,
         FileKind::MicrosoftUniDrv if *microsoft => Placement::UseInPlace,
         FileKind::MicrosoftUniDrv => Placement::Refuse(format!(
-            "{dir}\\{name} is not Microsoft's UniDrv file (signer: {}): another vendor's copy \
-             holds this name in the shared driver folder, and {dir}\\3 has no verified \
-             Microsoft copy of it. Nothing was overwritten and no driver was added",
-            signer_text(signer.as_deref())
+            "{dir}\\{name} is not Microsoft's UniDrv file (signer: {}): {} holds this name in \
+             the shared driver folder, and {dir}\\3 has no verified Microsoft copy of it. \
+             Nothing was overwritten and no driver was added",
+            signer_text(signer.as_deref()),
+            match signer {
+                Some(_) => "another vendor's copy",
+                None => "a damaged file or another vendor's copy",
+            }
         )),
         FileKind::Ours if *same_bytes => Placement::UseInPlace,
         FileKind::Ours => Placement::Refuse(format!(
-            "{dir}\\{name} already exists and differs from the file this installer writes. It \
-             was left alone and no driver was added"
+            "{dir}\\{name} already exists and differs from the file this installer writes. {}. \
+             It was left alone and no driver was added. If no other installation is running, \
+             delete it from an administrator prompt with `del \"{dir}\\{name}\"` and run install \
+             again",
+            leftover_origin(name, sha256)
         )),
     }
 }
@@ -316,25 +418,29 @@ pub fn pick_highest_version(versions: &[Option<u64>]) -> Option<usize> {
 }
 
 /// `dwFileVersionMS:dwFileVersionLS` of the `VS_FIXEDFILEINFO` that follows
-/// the `VS_VERSION_INFO` key in a PE image's version resource.
+/// the `VS_VERSION_INFO` key in a PE image's version resource. The same text
+/// elsewhere in the image, without that structure, is skipped.
 pub fn pe_file_version(bytes: &[u8]) -> Option<u64> {
     let key: Vec<u8> = "VS_VERSION_INFO"
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    let start = bytes.windows(key.len()).position(|w| w == key.as_slice())? + key.len();
-    // The structure starts on the next 32-bit boundary: at most 3 padding
-    // bytes (counted from the key, whose own alignment is not known here).
-    for offset in start..start + 4 {
-        if bytes.get(offset..offset + 4)? == [0xBD, 0x04, 0xEF, 0xFE] {
-            let word = |at: usize| -> Option<u64> {
-                Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as u64)
-            };
-            return Some((word(offset + 8)? << 32) | word(offset + 12)?);
-        }
-    }
-    None
+    let word = |at: usize| -> Option<u64> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as u64)
+    };
+    bytes
+        .windows(key.len())
+        .enumerate()
+        .filter(|(_, window)| *window == key.as_slice())
+        .find_map(|(position, _)| {
+            // The structure starts on the next 32-bit boundary: at most 3
+            // padding bytes (counted from the key, whose own alignment is not
+            // known here).
+            let start = position + key.len();
+            let offset = (start..start + 4).find(|&at| word(at) == Some(0xFEEF_04BD))?;
+            Some((word(offset + 8)? << 32) | word(offset + 12)?)
+        })
 }
 
 /// `a.b.c.d` form of a [`pe_file_version`].
@@ -402,9 +508,44 @@ pub struct DriverRegistration {
     pub help: Option<String>,
 }
 
+/// What a [`Difference`] is about, because each kind needs other advice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DifferenceKind {
+    /// The registration is not the one this version makes.
+    Registration,
+    /// A file of this project is missing (no hash) or has other contents.
+    OurFile {
+        name: String,
+        sha256: Option<[u8; 32]>,
+    },
+    /// A shared UniDrv file is missing or not Microsoft's. Removing the
+    /// driver does not repair that.
+    UniDrvFile { name: String },
+    /// Something could not be read or verified now, which says nothing
+    /// about its contents.
+    Unverified,
+}
+
+/// One way in which an installed driver is not what this version installs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    pub kind: DifferenceKind,
+    /// A full sentence for the user.
+    pub text: String,
+}
+
+impl Difference {
+    pub fn new(kind: DifferenceKind, text: impl Into<String>) -> Self {
+        Difference {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
 /// Windows can update shared UniDrv files, so their Microsoft signatures
 /// establish their origin. Our files must match the installer payload exactly.
-pub fn existing_driver_problems(
+pub fn driver_differences(
     registered: &DriverRegistration,
     name: &str,
     environment: &str,
@@ -412,7 +553,7 @@ pub fn existing_driver_problems(
     names: &DriverFileNames,
     expected: &[(String, [u8; 32])],
     states: &[(String, Result<Version3State, String>)],
-) -> Vec<String> {
+) -> Vec<Difference> {
     let mut problems = driver_settings_problems(
         registered.monitor.as_deref(),
         registered.datatype.as_deref(),
@@ -483,33 +624,64 @@ pub fn existing_driver_problems(
             "The dependent file {version3}\\{file} is missing from the registration."
         ));
     }
+    let mut differences: Vec<Difference> = problems
+        .into_iter()
+        .map(|text| Difference::new(DifferenceKind::Registration, text))
+        .collect();
     for (file, kind) in &names.files {
+        let ours = |sha256: Option<[u8; 32]>| DifferenceKind::OurFile {
+            name: file.clone(),
+            sha256,
+        };
+        let unidrv = || DifferenceKind::UniDrvFile { name: file.clone() };
         let state = states.iter().find(|(n, _)| n.eq_ignore_ascii_case(file));
-        match state {
-            None => problems.push(format!("The installer could not verify {file}.")),
-            Some((_, Err(error))) => {
-                problems.push(format!("Verification of {file} failed ({error})."))
-            }
-            Some((_, Ok(Version3State::Absent))) => problems.push(format!("{file} is missing.")),
-            Some((_, Ok(Version3State::Present { microsoft, sha256 }))) => match kind {
-                FileKind::MicrosoftUniDrv if !microsoft => {
-                    problems.push(format!("{file} lacks a valid Microsoft signature."));
-                }
-                FileKind::Ours => match expected.iter().find(|(n, _)| n.eq_ignore_ascii_case(file))
-                {
-                    Some((_, hash)) if hash == sha256 => {}
-                    Some(_) => problems.push(format!(
-                        "The SHA-256 hash of {file} differs from the installer copy."
-                    )),
-                    None => problems.push(format!(
-                        "The expected SHA-256 hash of {file} is unavailable."
-                    )),
+        let (what, text) = match state {
+            None => (
+                DifferenceKind::Unverified,
+                format!("The installer could not verify {file}."),
+            ),
+            Some((_, Err(error))) => (
+                DifferenceKind::Unverified,
+                format!("Verification of {file} failed ({error})."),
+            ),
+            Some((_, Ok(Version3State::Absent))) => (
+                match kind {
+                    FileKind::MicrosoftUniDrv => unidrv(),
+                    FileKind::Ours => ours(None),
                 },
-                FileKind::MicrosoftUniDrv => {}
+                format!("{file} is missing."),
+            ),
+            Some((
+                _,
+                Ok(Version3State::Present {
+                    microsoft,
+                    signer,
+                    sha256,
+                }),
+            )) => match kind {
+                FileKind::MicrosoftUniDrv if *microsoft => continue,
+                FileKind::MicrosoftUniDrv => (
+                    unidrv(),
+                    format!(
+                        "{file} is not Microsoft's file (signer: {}).",
+                        signer_text(signer.as_deref())
+                    ),
+                ),
+                FileKind::Ours => {
+                    let text = match expected.iter().find(|(n, _)| n.eq_ignore_ascii_case(file)) {
+                        Some((_, hash)) if hash == sha256 => continue,
+                        Some(_) => {
+                            format!("The SHA-256 hash of {file} differs from the installer copy.")
+                        }
+                        None => format!("The expected SHA-256 hash of {file} is unavailable."),
+                    };
+                    (ours(Some(*sha256)), text)
+                }
             },
-        }
+        };
+        differences.push(Difference::new(what, text));
     }
-    problems
+    differences
 }
 
 /// A file of the driver as the spooler lists it after the add.
@@ -649,10 +821,12 @@ impl CheckLine {
     }
 }
 
-/// The check-only report and whether it passed (no FAIL line).
-pub fn render_check_report(lines: &[CheckLine]) -> (String, bool) {
+/// The check-only report and whether it passed. `needed` are the checks an
+/// installation makes: it does not start when one fails or is skipped, so
+/// neither may pass here. A skipped line of `other` does not matter.
+pub fn render_check_report(needed: &[CheckLine], other: &[CheckLine]) -> (String, bool) {
     let mut out = String::new();
-    for line in lines {
+    for line in needed.iter().chain(other) {
         let verdict = match line.verdict {
             Verdict::Pass => "PASS",
             Verdict::Fail => "FAIL",
@@ -660,13 +834,16 @@ pub fn render_check_report(lines: &[CheckLine]) -> (String, bool) {
         };
         out.push_str(&format!("CHECK {}: {verdict} {}\n", line.name, line.detail));
     }
-    let failed = lines.iter().filter(|l| l.verdict == Verdict::Fail).count();
-    if failed == 0 {
-        out.push_str("CHECK-ONLY RESULT: PASS\n");
-    } else {
-        out.push_str(&format!("CHECK-ONLY RESULT: FAIL ({failed} failed)\n"));
-    }
-    (out, failed == 0)
+    let count = |lines: &[CheckLine], verdict| lines.iter().filter(|l| l.verdict == verdict).count();
+    let failed = count(needed, Verdict::Fail) + count(other, Verdict::Fail);
+    let skipped = count(needed, Verdict::Skipped);
+    let result = match (failed, skipped) {
+        (0, 0) => "PASS".to_string(),
+        (0, skipped) => format!("INCOMPLETE ({skipped} skipped, run as administrator)"),
+        (failed, _) => format!("FAIL ({failed} failed)"),
+    };
+    out.push_str(&format!("CHECK-ONLY RESULT: {result}\n"));
+    (out, failed == 0 && skipped == 0)
 }
 
 /// The FAIL and SKIPPED lines as one error text for the installer.
@@ -988,6 +1165,7 @@ mod tests {
             microsoft,
             signer: signer.map(str::to_string),
             same_bytes,
+            sha256: [7; 32],
         }
     }
 
@@ -1062,6 +1240,7 @@ mod tests {
             panic!("not refused");
         };
         assert!(reason.contains("no valid signature"), "{reason}");
+        assert!(reason.contains("a damaged file or another vendor's copy"), "{reason}");
         // A Microsoft signature does not make a different file ours.
         let other = present(true, Some(MICROSOFT_SIGNER), false);
         for v3 in [false, true] {
@@ -1164,15 +1343,23 @@ mod tests {
             CheckLine::pass("source UNIDRV.DLL", "C:\\x\\UNIDRV.DLL"),
             CheckLine::from_error("dacl x64", "cannot open: Access is denied. (os error 5)"),
         ];
-        let (text, ok) = render_check_report(&lines);
-        assert!(ok, "{text}");
+        let (text, ok) = render_check_report(&lines, &[]);
+        assert!(!ok, "{text}");
         assert!(text.starts_with("CHECK source UNIDRV.DLL: PASS C:\\x\\UNIDRV.DLL\n"), "{text}");
         assert!(text.contains("CHECK dacl x64: SKIPPED needs rights"), "{text}");
+        let incomplete = "CHECK-ONLY RESULT: INCOMPLETE (1 skipped, run as administrator)\n";
+        assert!(text.ends_with(incomplete), "{text}");
+        // A line that no installation depends on may be skipped.
+        let (text, ok) = render_check_report(&lines[..1], &lines[1..]);
+        assert!(ok, "{text}");
+        assert!(text.contains("CHECK dacl x64: SKIPPED needs rights"), "{text}");
         assert!(text.ends_with("CHECK-ONLY RESULT: PASS\n"), "{text}");
+        let (_, ok) = render_check_report(&[], &[CheckLine::fail("a", "b")]);
+        assert!(!ok);
         let mut lines = lines;
         lines.push(CheckLine::fail("a", "b"));
         lines.push(CheckLine::from_error("c", "not found"));
-        let (text, ok) = render_check_report(&lines);
+        let (text, ok) = render_check_report(&lines, &[]);
         assert!(!ok);
         assert!(text.ends_with("CHECK-ONLY RESULT: FAIL (2 failed)\n"), "{text}");
         assert_eq!(
@@ -1220,7 +1407,11 @@ mod tests {
         let (ours, other) = ([1u8; 32], [2u8; 32]);
         let v3 = "C:\\d\\x64\\3";
         let unidrv = FileKind::MicrosoftUniDrv;
-        let present = |microsoft, sha256| Version3State::Present { microsoft, sha256 };
+        let present = |microsoft, sha256| Version3State::Present {
+            microsoft,
+            signer: None,
+            sha256,
+        };
         // Absent: fine for every kind.
         for kind in [unidrv, FileKind::Ours] {
             assert!(version3_precheck(v3, "UNIDRV.DLL", kind, &Version3State::Absent, &ours).is_ok());
@@ -1239,7 +1430,38 @@ mod tests {
         // Our GPD: same bytes fine, different bytes refused.
         let gpd = "WRONGTA_80_203.GPD";
         assert!(version3_precheck(v3, gpd, FileKind::Ours, &present(false, ours), &ours).is_ok());
-        assert!(version3_precheck(v3, gpd, FileKind::Ours, &present(false, other), &ours).is_err());
+        let err = version3_precheck(v3, gpd, FileKind::Ours, &present(false, other), &ours)
+            .unwrap_err();
+        // Only this project uses the name, so there is a safe way out.
+        assert!(!err.contains("other drivers use"), "{err}");
+        assert!(err.contains(r#"`del "C:\d\x64\3\WRONGTA_80_203.GPD"`"#), "{err}");
+        assert!(err.contains("Another version of Wrongta"), "{err}");
+    }
+
+    #[test]
+    fn a_leftover_gpd_is_named_and_can_be_deleted() {
+        let refusal = |sha256| {
+            let found = Found::Present {
+                microsoft: false,
+                signer: None,
+                same_bytes: false,
+                sha256,
+            };
+            match decide_placement(DIR, "WRONGTA_80_203.GPD", FileKind::Ours, &found, false) {
+                Placement::Refuse(reason) => reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        let unknown = refusal([7; 32]);
+        assert!(unknown.contains("interrupted installation"), "{unknown}");
+        assert!(unknown.contains(&format!(r#"`del "{DIR}\WRONGTA_80_203.GPD"`"#)), "{unknown}");
+        let mut published = [0u8; 32];
+        for (index, byte) in published.iter_mut().enumerate() {
+            let hash = PUBLISHED_GPDS[2].sha256;
+            *byte = u8::from_str_radix(&hash[2 * index..2 * index + 2], 16).unwrap();
+        }
+        let known = refusal(published);
+        assert!(known.contains("(Wrongta 0.4.0)"), "{known}");
     }
 
     #[test]
@@ -1256,6 +1478,45 @@ mod tests {
         let changed = list(&[("unidrv.dll", Some(x)), ("UNIDRVUI.DLL", None), ("UNIRES.DLL", None)]);
         assert_eq!(files_to_restore(&before, &changed), ["UNIDRV.DLL", "UNIDRVUI.DLL"]);
         assert_eq!(files_to_restore(&before, &[]), ["UNIDRV.DLL", "UNIDRVUI.DLL"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_but_never_rewritten() {
+        let (a, b, x) = ([1u8; 32], [2u8; 32], [9u8; 32]);
+        let name = str::to_string;
+        let before = [(name("UNIDRV.DLL"), Some(a)), (name("UNIRES.DLL"), Some(b)), (name("G.GPD"), None)];
+        let passed = [(name("UNIDRV.DLL"), a), (name("UNIRES.DLL"), b), (name("G.GPD"), x)];
+        let locked = || FileNow::Unreadable("cannot check it".into());
+        let now = [
+            (name("UNIDRV.DLL"), locked()),
+            (name("UNIRES.DLL"), FileNow::Hash(b)),
+            (name("G.GPD"), locked()),
+        ];
+        let after = compare_after_add(&before, &now, &passed);
+        assert!(after.restore.is_empty());
+        assert_eq!(after.unreadable.len(), 2);
+        assert_eq!(after.hashes, [(name("UNIDRV.DLL"), Some(a)), (name("UNIRES.DLL"), Some(b)), (name("G.GPD"), Some(x))]);
+        // A real change next to an unreadable file is still restored.
+        let now = [
+            (name("UNIDRV.DLL"), locked()),
+            (name("UNIRES.DLL"), FileNow::Hash(x)),
+            (name("G.GPD"), FileNow::Hash(x)),
+        ];
+        assert_eq!(compare_after_add(&before, &now, &passed).restore, ["UNIRES.DLL"]);
+    }
+
+    #[test]
+    fn files_deleted_with_the_driver_are_named() {
+        let name = str::to_string;
+        let before = [(name("A"), Some([1; 32])), (name("B"), Some([2; 32])), (name("C"), None)];
+        let now = [
+            (name("A"), FileNow::Absent),
+            (name("B"), FileNow::Absent),
+            (name("C"), FileNow::Absent),
+        ];
+        assert_eq!(deleted_with_driver(&before, &now, &[name("B")]), ["A"]);
+        let kept = [(name("A"), FileNow::Hash([3; 32]))];
+        assert!(deleted_with_driver(&before, &kept, &[]).is_empty());
     }
 
     #[test]
@@ -1301,6 +1562,7 @@ mod tests {
                 .map(|(name, kind)| {
                     let state = Version3State::Present {
                         microsoft: *kind == FileKind::MicrosoftUniDrv,
+                        signer: None,
                         sha256: sha256(name.as_bytes()),
                     };
                     (name.clone(), Ok(state))
@@ -1308,7 +1570,7 @@ mod tests {
                 .collect();
             let check =
                 |r: &DriverRegistration, files: &[(String, Result<Version3State, String>)]| {
-                    existing_driver_problems(
+                    driver_differences(
                         r,
                         "Variant",
                         "Windows x64",
@@ -1369,6 +1631,7 @@ mod tests {
                     Ok(Version3State::Absent),
                     Ok(Version3State::Present {
                         microsoft: false,
+                        signer: None,
                         sha256: if *kind == FileKind::Ours {
                             [0; 32]
                         } else {
@@ -1379,10 +1642,11 @@ mod tests {
                     changed[index].1 = state;
                     assert!(check(&registered, &changed)
                         .iter()
-                        .any(|p| p.contains(name)));
+                        .any(|p| p.text.contains(name)));
                 }
                 changed[index].1 = Ok(Version3State::Present {
                     microsoft: true,
+                    signer: None,
                     sha256: [1; 32],
                 });
                 assert_eq!(
@@ -1392,7 +1656,7 @@ mod tests {
                 let _ = changed.remove(index);
                 assert!(!check(&registered, &changed).is_empty());
             }
-            assert!(!existing_driver_problems(
+            assert!(!driver_differences(
                 &registered,
                 "Variant",
                 "Windows x64",
@@ -1408,7 +1672,7 @@ mod tests {
     #[test]
     fn unreadable_old_store_is_advisory() {
         let line = CheckLine::skipped("old store", "The store could not be read.");
-        let (report, passed) = render_check_report(&[line]);
+        let (report, passed) = render_check_report(&[], &[line]);
         assert!(passed);
         assert!(report.contains("SKIPPED The store could not be read."));
     }
@@ -1455,6 +1719,19 @@ mod tests {
         }
         assert_eq!(pe_file_version(&version_resource(4, 1, 2)), None);
         assert_eq!(pe_file_version(b"no resource"), None);
+        // The key as ordinary text before and after the real resource.
+        let key = |filler: usize| -> Vec<u8> {
+            "VS_VERSION_INFO\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .chain(std::iter::repeat_n(b'x', filler))
+                .collect()
+        };
+        let mut decoys = key(16);
+        decoys.extend(version_resource(0, 10 << 16, 1));
+        decoys.extend(key(1));
+        assert_eq!(version_text(pe_file_version(&decoys)), "10.0.0.1");
+        assert_eq!(pe_file_version(&key(1)), None);
         let mut cut = version_resource(0, 1, 2);
         cut.truncate(cut.len() - 40);
         assert_eq!(pe_file_version(&cut), None);

@@ -156,6 +156,11 @@ pub struct StatusReport {
 }
 
 impl StatusReport {
+    /// Whether a sensor reports it or the printer has stopped because of it.
+    pub fn paper_out(&self) -> bool {
+        self.paper.paper_end || self.offline.paper_end
+    }
+
     /// One-line human-readable summary.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -167,7 +172,7 @@ impl StatusReport {
         if self.offline.cover_open {
             parts.push("cover open");
         }
-        if self.paper.paper_end || self.offline.paper_end {
+        if self.paper_out() {
             parts.push("paper out");
         } else if self.paper.near_end {
             parts.push("paper near end");
@@ -181,8 +186,12 @@ impl StatusReport {
             parts.push("auto-recoverable error");
         } else if self.error.recoverable {
             parts.push("recoverable error");
-        } else if self.offline.error {
+        } else if self.offline.error && !self.error.cutter_error {
+            // Only when no cause above explains it.
             parts.push("error");
+        }
+        if self.offline.feeding_by_button || self.printer.feed_button {
+            parts.push("feed button pressed");
         }
         if self.printer.waiting_recovery {
             parts.push("waiting for recovery");
@@ -278,5 +287,27 @@ mod tests {
         assert!(s.contains("cover open"));
         assert!(s.contains("paper out"));
         assert!(s.contains("cutter error"));
+    }
+
+    #[test]
+    fn summary_names_each_cause_once() {
+        let summary = |answers: [u8; 4]| {
+            StatusReport {
+                printer: PrinterStatus::parse(answers[0]).unwrap(),
+                offline: OfflineStatus::parse(answers[1]).unwrap(),
+                error: ErrorStatus::parse(answers[2]).unwrap(),
+                paper: PaperStatus::parse(answers[3]).unwrap(),
+            }
+            .summary()
+        };
+        // The two texts seen with an RP332.
+        assert_eq!(summary([0x12, 0x12, 0x12, 0x12]), "online");
+        assert_eq!(summary([0x1A, 0x32, 0x12, 0x72]), "offline, paper out");
+        // A cutter fault also sets the general error bit.
+        assert_eq!(summary([0x1A, 0x52, 0x1A, 0x12]), "offline, cutter error");
+        assert_eq!(summary([0x1A, 0x52, 0x12, 0x12]), "offline, error");
+        // The feed button is reported in either answer.
+        assert_eq!(summary([0x5A, 0x12, 0x12, 0x12]), "offline, feed button pressed");
+        assert_eq!(summary([0x1A, 0x1A, 0x12, 0x12]), "offline, feed button pressed");
     }
 }

@@ -90,6 +90,18 @@ pub struct SerialCheck {
     /// them and it is the same.
     pub revision: Option<u16>,
     pub problems: Vec<SerialProblem>,
+    /// Windows uses the serial number of at least one of the printers, so
+    /// [`IGNORE_SERIAL_VALUE`] would change something. It does nothing for a
+    /// printer that Windows ties to its USB socket already.
+    pub flag_would_help: bool,
+}
+
+/// What is known about [`IGNORE_SERIAL_VALUE`] of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialFlag {
+    NotSet,
+    /// Set by an earlier run or by hand.
+    Set,
 }
 
 /// Check every automatically handled model among `printers`. Returns only
@@ -150,13 +162,17 @@ pub fn check_serials(printers: &[UsbPrinter]) -> Vec<SerialCheck> {
                 pid,
                 revision,
                 problems,
+                flag_would_help: group
+                    .iter()
+                    .any(|p| usb_serial_from_instance(&p.instance).is_some()),
             })
         })
         .collect()
 }
 
-/// Plain explanation of a [`SerialCheck`] for the person installing.
-pub fn explain(check: &SerialCheck) -> String {
+/// Plain explanation of a [`SerialCheck`] for the person installing. It
+/// describes [`IGNORE_SERIAL_VALUE`] only where that would help.
+pub fn explain_with_flag(check: &SerialCheck, flag: SerialFlag) -> String {
     let mut out = format!(
         "The printers with USB ID {:04X}:{:04X} cannot all be told apart by serial number:\n",
         check.vid, check.pid
@@ -176,15 +192,28 @@ pub fn explain(check: &SerialCheck) -> String {
          so its print queue to the USB socket it is plugged into. A printer moved to \
          another socket is reached through the queue of that socket.\n",
     );
+    if flag == SerialFlag::Set {
+        out.push_str(&format!(
+            "Windows was told earlier to ignore the serial number of USB ID {:04X}:{:04X}, so \
+             this is the rule for every printer of this model. `wrongta-tool serial-flag remove` \
+             undoes it.\n",
+            check.vid, check.pid
+        ));
+        return out;
+    }
     if let Some(sub) = check
         .revision
+        .filter(|_| check.flag_would_help)
         .and_then(|rev| usbflags_subkey(check.vid, check.pid, rev))
     {
         out.push_str(&format!(
-            "To make this the rule for every printer of this model, Windows can be told to \
+            "This matters only if the printers share a serial number. Then only one of them can \
+             use it, and which one can change. To tie every printer of this model to its socket, \
+             Windows can be told to \
              ignore the serial number of USB ID {:04X}:{:04X} only (registry value \
              {IGNORE_SERIAL_VALUE} = 01 under HKLM\\{USBFLAGS_KEY}\\{sub}). No other device \
-             is affected. Afterwards unplug and replug these printers (or restart \
+             is affected. A printer with a serial number of its own is then tied to its socket \
+             too and may get another USB port. Afterwards unplug and replug these printers (or restart \
              Windows) and run install again. `wrongta-tool serial-flag remove` undoes it.\n",
             check.vid, check.pid
         ));
@@ -195,19 +224,28 @@ pub fn explain(check: &SerialCheck) -> String {
 /// Identification receipt printed through a queue, so the user can see
 /// which printer the queue reaches. Plain ASCII text, then a feed and a
 /// partial cut (ESC/POS `GS V 66 0`).
+///
+/// The printer's code page is not known, so any other letter prints as `?`.
+/// Two such names can look the same, but the port and USB instance differ.
 pub fn identify_receipt(queue: &str, usb_port: &str, printer: &UsbPrinter) -> Vec<u8> {
     let clean = |s: &str| -> String {
         s.chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .filter(|c| !c.is_control())
+            .map(|c| if c.is_ascii() { c } else { '?' })
             .take(64)
             .collect()
     };
+    let serial = printer
+        .serial
+        .as_deref()
+        .or_else(|| usb_serial_from_instance(&printer.instance))
+        .unwrap_or("none");
     let lines = [
         "Which printer is this?".to_string(),
         format!("Queue: {}", clean(queue)),
         format!("Port: {}", clean(usb_port)),
         format!("USB instance: {}", clean(&printer.instance)),
-        format!("Serial: {}", clean(printer.serial.as_deref().unwrap_or("none"))),
+        format!("Serial: {}", clean(serial)),
     ];
     let mut out = vec![0x1B, 0x40];
     for line in &lines {
@@ -228,6 +266,41 @@ mod tests {
         let mut p = UsbPrinter::new(path, instance.to_string(), vid, pid, None);
         p.revision = Some(0x0100);
         p
+    }
+
+    #[test]
+    fn the_flag_is_explained_only_where_it_helps() {
+        // One printer without a serial number: already tied to its socket.
+        let alone = [printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E)];
+        let check = &check_serials(&alone)[0];
+        assert!(!check.flag_would_help);
+        assert!(!explain_with_flag(check, SerialFlag::NotSet).contains(IGNORE_SERIAL_VALUE));
+        // One of two uses its serial number, which the other may share.
+        let mixed = [
+            printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E),
+            printer("GD100000000000001", 0x0FE6, 0x811E),
+        ];
+        let check = &check_serials(&mixed)[0];
+        assert!(check.flag_would_help);
+        let text = explain_with_flag(check, SerialFlag::NotSet);
+        assert!(text.contains(IGNORE_SERIAL_VALUE), "{text}");
+        assert!(text.contains("only if the printers share a serial number"), "{text}");
+        assert!(text.contains("may get another USB port"), "{text}");
+        assert_eq!(text, explain_with_flag(check, SerialFlag::NotSet));
+    }
+
+    #[test]
+    fn a_flag_that_is_set_is_not_recommended_again() {
+        let printers = [
+            printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E),
+            printer("GD100000000000001", 0x0FE6, 0x811E),
+        ];
+        for printers in [&printers[..1], &printers[..]] {
+            let text = explain_with_flag(&check_serials(printers)[0], SerialFlag::Set);
+            assert!(text.contains("was told earlier to ignore"), "{text}");
+            assert!(text.contains("serial-flag remove"), "{text}");
+            assert!(!text.contains("run install again"), "{text}");
+        }
     }
 
     #[test]
@@ -254,7 +327,7 @@ mod tests {
                 instance: "5&2a5d1e1&0&2".into()
             }]
         );
-        let text = explain(&checks[0]);
+        let text = explain_with_flag(&checks[0], SerialFlag::NotSet);
         assert!(text.contains(r"usbflags\0FE6811E0100"));
         assert!(text.is_ascii());
     }
@@ -300,7 +373,7 @@ mod tests {
         b.revision = Some(0x0200);
         let checks = check_serials(&[a, b]);
         assert_eq!(checks[0].revision, None);
-        assert!(!explain(&checks[0]).contains("usbflags"));
+        assert!(!explain_with_flag(&checks[0], SerialFlag::NotSet).contains("usbflags"));
     }
 
     #[test]
@@ -312,5 +385,23 @@ mod tests {
         let text = &data[2..data.len() - 4];
         assert!(!text.contains(&0x1B));
         assert!(String::from_utf8_lossy(text).contains("Queue: Rongta RP332"));
+    }
+
+    #[test]
+    fn identify_receipt_shows_that_letters_are_missing() {
+        let mut p = printer("GD100000000000001", 0x0FE6, 0x811E);
+        let text = |queue: &str, p: &UsbPrinter| -> String {
+            let data = identify_receipt(queue, "USB001", p);
+            assert!(data.is_ascii());
+            String::from_utf8(data).unwrap()
+        };
+        assert!(text("厨房", &p).contains("Queue: ??\n"));
+        assert!(text("Küche 2", &p).contains("Queue: K?che 2\n"));
+        // The RP332 reports its serial number to USB only.
+        assert!(text("Q", &p).contains("Serial: GD100000000000001\n"));
+        p.instance = "5&2a5d1e1&0&2".into();
+        assert!(text("Q", &p).contains("Serial: none\n"));
+        p.serial = Some("FROM-1284".into());
+        assert!(text("Q", &p).contains("Serial: FROM-1284\n"));
     }
 }

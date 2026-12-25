@@ -33,8 +33,8 @@
 //! literally the sanitized form of another value (`A_~<hash of "A:">`) maps
 //! to the same token as that value. Different raw values without `~` never
 //! collide unless their hashes do. A collision between connected devices is
-//! caught by the serial-conflict check, which then addresses both by USB
-//! instance.
+//! caught by the conflict checks of `crate::enumerate`, which then address
+//! both by USB instance.
 //!
 //! Identities are compared exactly (case-sensitively) on that form.
 
@@ -61,8 +61,9 @@ const HASH_SUFFIX_LEN: usize = 17;
 
 /// Parsed IEEE-1284 device identification string.
 ///
-/// Every value has control characters (including NUL) removed, surrounding
-/// whitespace trimmed and is limited to [`MAX_1284_FIELD_LEN`] characters.
+/// Every value has control characters (including NUL) removed, other hidden
+/// characters ([`is_hidden_char`]) replaced by U+FFFD, surrounding whitespace
+/// trimmed and is limited to [`MAX_1284_FIELD_LEN`] characters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ieee1284Id {
     pub manufacturer: Option<String>,
@@ -79,9 +80,10 @@ impl Ieee1284Id {
     /// Parse a 1284 ID string such as `MFG:Rongta;MDL:RP80;CMD:ESC/POS;SN:42;`.
     ///
     /// Keys are case-insensitive, accept the long IEEE 1284 spellings
-    /// (`MANUFACTURER`, `MODEL`, ...) and may repeat; the last value wins.
-    /// (How Windows' own parsers treat repeated keys has not been
-    /// checked.) Values are taken literally:
+    /// (`MANUFACTURER`, `MODEL`, ...) and may repeat; the last value that is
+    /// not empty wins, so an unused second spelling (`SN:42;SERN:;`) does
+    /// not erase the first. (How Windows' own parsers treat repeated keys
+    /// has not been checked.) Values are taken literally:
     /// IEEE 1284 defines no hex encoding of values, so none is applied.
     pub fn parse(raw: &str) -> Self {
         let mut id = Ieee1284Id::default();
@@ -94,14 +96,20 @@ impl Ieee1284Id {
                 continue;
             }
             let value = clean_field(value);
-            match key.to_ascii_uppercase().as_str() {
-                "MFG" | "MANUFACTURER" => id.manufacturer = Some(value),
-                "MDL" | "MODEL" => id.model = Some(value),
-                "CMD" | "COMMAND SET" => id.command_set = Some(value),
-                "CLS" | "CLASS" => id.class = Some(value),
-                "DES" | "DESCRIPTION" => id.description = Some(value),
-                "SN" | "SERN" | "SERIALNUMBER" | "SERIAL NUMBER" => id.serial = Some(value),
-                _ => id.extra.push((key, value)),
+            let slot = match key.to_ascii_uppercase().as_str() {
+                "MFG" | "MANUFACTURER" => &mut id.manufacturer,
+                "MDL" | "MODEL" => &mut id.model,
+                "CMD" | "COMMAND SET" => &mut id.command_set,
+                "CLS" | "CLASS" => &mut id.class,
+                "DES" | "DESCRIPTION" => &mut id.description,
+                "SN" | "SERN" | "SERIALNUMBER" | "SERIAL NUMBER" => &mut id.serial,
+                _ => {
+                    id.extra.push((key, value));
+                    continue;
+                }
+            };
+            if slot.is_none() || !value.is_empty() {
+                *slot = Some(value);
             }
         }
         id
@@ -118,31 +126,29 @@ impl Ieee1284Id {
     /// when more bytes were returned; NULs and control characters there are
     /// stripped, but other bytes can reach the last field.
     ///
-    /// Similar to CUPS (which swaps when the length exceeds its buffer or is
-    /// below 14), a big-endian length that exceeds the whole response is
-    /// re-read as little-endian (some firmware sends it that way). Only when
+    /// Like CUPS (which swaps when the length exceeds its buffer or is below
+    /// 14), a big-endian length that exceeds the whole response or is below
+    /// 14 is re-read as little-endian, because some firmware sends it that
+    /// way. The little-endian length counts only when it is at least 14 and
+    /// fits the response, so a short but correct ID still works. Only when
     /// neither reading fits and the buffer starts like `KEY:` is the
     /// response taken to have no length prefix at all.
     ///
-    /// Returns `None` when the buffer is too short or holds no ID.
+    /// Returns `None` when the buffer is too short or holds no 1284 field,
+    /// so junk never counts as an answer. A response that is shorter than its
+    /// length says is still parsed, because some firmware may always declare
+    /// too much.
     pub fn from_device_response(buf: &[u8]) -> Option<Self> {
-        let [b0, b1, rest @ ..] = buf else {
+        let [_, _, rest @ ..] = buf else {
             return None;
         };
-        let big = usize::from(u16::from_be_bytes([*b0, *b1]));
-        let little = usize::from(u16::from_le_bytes([*b0, *b1]));
-        let declared = [big, little].into_iter().find(|&n| n <= buf.len());
-        let body = match declared {
+        let body = match declared_len(buf) {
             Some(n) => &rest[..n.min(rest.len())],
             None if starts_with_key(buf) => buf,
             None => rest,
         };
-        let text = String::from_utf8_lossy(body);
-        let text = text.trim_end_matches('\0');
-        if text.trim().is_empty() {
-            return None;
-        }
-        Some(Self::parse(text))
+        let id = Self::parse(&decode_text(body));
+        (id != Self::default()).then_some(id)
     }
 
     /// Serial number, trimmed and with empty values dropped.
@@ -154,9 +160,47 @@ impl Ieee1284Id {
     }
 }
 
+/// The length a response declares in its 2-byte prefix, when one of the
+/// two byte orders gives a length that fits the response.
+pub(crate) fn declared_len(buf: &[u8]) -> Option<usize> {
+    /// Shortest plausible ID string, the bound CUPS uses.
+    const MIN_ID_LEN: usize = 14;
+    let [b0, b1, ..] = buf else {
+        return None;
+    };
+    let big = usize::from(u16::from_be_bytes([*b0, *b1]));
+    let little = usize::from(u16::from_le_bytes([*b0, *b1]));
+    let plausible = |n: usize| (MIN_ID_LEN..=buf.len()).contains(&n);
+    if plausible(big) {
+        Some(big)
+    } else if plausible(little) {
+        Some(little)
+    } else {
+        // A short ID, or one whose response was cut.
+        (big <= buf.len()).then_some(big)
+    }
+}
+
+/// The text of an ID string. Bytes of an ID that is not UTF-8 (GBK or
+/// Latin-1 firmware) map one to one to private use characters, so two serial
+/// numbers that differ in such bytes stay different. Replacing them all with
+/// U+FFFD would give both printers one identity.
+fn decode_text(body: &[u8]) -> String {
+    match std::str::from_utf8(body) {
+        Ok(text) => text.to_string(),
+        Err(_) => body
+            .iter()
+            .map(|&b| match b {
+                0..=0x7F => char::from(b),
+                _ => char::from_u32(0xE000 + u32::from(b)).unwrap_or(char::REPLACEMENT_CHARACTER),
+            })
+            .collect(),
+    }
+}
+
 /// True when `buf` starts with a 1284 key and its colon (`MFG:`,
 /// `COMMAND SET:`), i.e. it is an ID string without a length prefix.
-fn starts_with_key(buf: &[u8]) -> bool {
+pub(crate) fn starts_with_key(buf: &[u8]) -> bool {
     const MAX_KEY_LEN: usize = 32;
     buf.iter()
         .take(MAX_KEY_LEN + 1)
@@ -169,9 +213,35 @@ fn starts_with_key(buf: &[u8]) -> bool {
         })
 }
 
-/// Remove control characters, trim and bound one key or value.
-fn clean_field(value: &str) -> String {
-    let cleaned: String = value.chars().filter(|c| !c.is_control()).collect();
+/// True for characters that change how the text around them is shown and
+/// are invisible themselves: control characters, zero-width characters,
+/// line and paragraph separators and the controls for right-to-left text.
+/// Text from a device or the registry must not be shown with them, because
+/// it could reorder or split the line it is printed in.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Remove control characters, make other hidden characters visible as
+/// U+FFFD, trim and bound one key or value. U+FFFD keeps two serial numbers
+/// that differ only in a hidden character different, also on the screen.
+pub(crate) fn clean_field(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match is_hidden_char(c) {
+            true => char::REPLACEMENT_CHARACTER,
+            false => c,
+        })
+        .collect();
     cleaned.trim().chars().take(MAX_1284_FIELD_LEN).collect()
 }
 
@@ -315,8 +385,7 @@ pub(crate) fn sanitize_component(raw: &str, max: usize) -> String {
     format!("{body}~{:016x}", fnv1a64(raw.as_bytes()))
 }
 
-/// Token mapping used by the tagged v0.2.0 release and earlier (current
-/// builds still report version 0.2.0): every character outside
+/// Token mapping used by version 0.2.0 and earlier: every character outside
 /// `[A-Za-z0-9-_.]` became `_`, without a length bound or hash. Several
 /// values can map to one token (`5&2&0` and `5_2_0`), so this is only used to
 /// recognize ports and files that those versions created.
@@ -353,16 +422,16 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Extract the USB instance path from a device interface path such as
 /// `\\?\usb#vid_0dd4&pid_0285#5&2a5d1e1&0&2#{28d78fad-...}`.
+///
+/// The instance is everything up to the interface class at the end. Windows
+/// allows `#` in a USB serial number, so the first `#` does not end it.
 pub fn instance_from_path(path: &str) -> Option<String> {
-    let mut parts = path.split('#');
-    let _prefix = parts.next()?;
-    let _vidpid = parts.next()?;
-    let instance = parts.next()?;
-    if instance.is_empty() {
-        None
-    } else {
-        Some(instance.to_string())
-    }
+    let rest = path.splitn(3, '#').nth(2)?;
+    let instance = match rest.rsplit_once("#{") {
+        Some((instance, _class)) => instance,
+        None => rest.split('#').next()?,
+    };
+    (!instance.is_empty()).then(|| instance.to_string())
 }
 
 /// Extract `(vid, pid)` from a device interface path.
@@ -432,6 +501,31 @@ mod tests {
         assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
         assert_eq!(id.model.as_ref().unwrap().len(), MAX_1284_FIELD_LEN);
         assert_eq!(id.serial(), Some("X1"));
+    }
+
+    #[test]
+    fn hidden_characters_become_visible() {
+        let id = Ieee1284Id::parse(
+            "MDL:RP332\u{202E}2EVIL\u{200B};SN:A\u{200B}1\u{2028}\u{FEFF}\u{2066};MFG:\u{61C}x;",
+        );
+        assert_eq!(id.model.as_deref(), Some("RP332\u{FFFD}2EVIL\u{FFFD}"));
+        assert_eq!(id.serial(), Some("A\u{FFFD}1\u{FFFD}\u{FFFD}\u{FFFD}"));
+        assert_eq!(id.manufacturer.as_deref(), Some("\u{FFFD}x"));
+        assert_ne!(DeviceId::serial(id.serial().unwrap()), DeviceId::serial("A1"));
+        // Visible characters of any script stay.
+        assert_eq!(clean_field(" \u{416}\u{4E2D} \u{E9} "), "\u{416}\u{4E2D} \u{E9}");
+    }
+
+    #[test]
+    fn an_empty_repeat_does_not_erase_a_value() {
+        let id = Ieee1284Id::parse("MFG:RONGTA;SN:GD1;SERN:;MANUFACTURER:;");
+        assert_eq!(id.serial(), Some("GD1"));
+        assert_eq!(id.manufacturer.as_deref(), Some("RONGTA"));
+        let id = Ieee1284Id::parse("SERN:;SN:GD1;");
+        assert_eq!(id.serial(), Some("GD1"));
+        // The last value that is not empty still wins.
+        let id = Ieee1284Id::parse("SN:GD1;SERN:GD2;");
+        assert_eq!(id.serial(), Some("GD2"));
     }
 
     #[test]
@@ -517,6 +611,68 @@ mod tests {
             Ieee1284Id::from_device_response(&[0x00, 0x10, 0, 0, 0]),
             None
         );
+    }
+
+    #[test]
+    fn device_response_without_a_field_is_no_id() {
+        assert_eq!(Ieee1284Id::from_device_response(b"\x00\x06junk"), None);
+        assert_eq!(Ieee1284Id::from_device_response(b"\x00\x06;;;;"), None);
+        // A field this parser does not know still makes it an ID.
+        let id = Ieee1284Id::from_device_response(b"\x00\x07VER:1").unwrap();
+        assert_eq!(id.extra, [("VER".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn device_response_with_a_little_endian_length_that_looks_small() {
+        // 00 01: big-endian that is 1, little-endian the real length 256.
+        let mut buf = vec![0x00, 0x01];
+        buf.extend_from_slice(b"MFG:Rongta;MDL:RP80;SN:LE3;DES:");
+        buf.resize(255, b'x');
+        buf.push(b';');
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), Some("LE3"));
+        assert_eq!(id.description.map(|d| d.len()), Some(222));
+        // A small big-endian length counts when the other reading does not
+        // fit the response.
+        let id = Ieee1284Id::from_device_response(b"\x00\x0dMFG:Rongta;SN:junk;").unwrap();
+        assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(id.serial(), None);
+    }
+
+    #[test]
+    fn a_cut_response_is_not_read_with_the_wrong_byte_order() {
+        // 01 00: the real length is 256, of which 40 bytes arrived. Read as
+        // little-endian it is 1, which would leave a single character.
+        let mut buf = vec![0x01, 0x00];
+        buf.extend_from_slice(b"MFG:Rongta;MDL:RP80;SN:C1;DES:a long te");
+        assert_eq!(declared_len(&buf), None);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), Some("C1"));
+    }
+
+    #[test]
+    fn serials_that_are_not_utf8_stay_distinct() {
+        let parse = |serial: &[u8]| {
+            let mut buf = vec![0x00, 0x00];
+            buf.extend_from_slice(b"MFG:Rongta;SN:");
+            buf.extend_from_slice(serial);
+            buf.push(b';');
+            buf[1] = buf.len() as u8;
+            Ieee1284Id::from_device_response(&buf).unwrap()
+        };
+        let a = parse(&[0xB0, 0xA1, 0xB0, 0xA2]);
+        let b = parse(&[0xB1, 0xA3, 0xB4, 0xA5]);
+        let c = parse(&[0x81, 0x82]);
+        let ids: Vec<_> = [&a, &b, &c]
+            .map(|id| DeviceId::serial(id.serial().unwrap()))
+            .to_vec();
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+        for id in &ids {
+            assert_port_name_safe(&id.port_name());
+        }
+        // The other fields, and an ID that is UTF-8, read as before.
+        assert_eq!(a.manufacturer.as_deref(), Some("Rongta"));
+        assert_eq!(parse("K\u{E4}se".as_bytes()).serial(), Some("K\u{E4}se"));
     }
 
     #[test]
@@ -644,5 +800,21 @@ mod tests {
             r"\\?\usb#vid_0dd4&pid_0285#5&2a5d1e1&0&2#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}";
         assert_eq!(instance_from_path(path).as_deref(), Some("5&2a5d1e1&0&2"));
         assert_eq!(vid_pid_from_path(path), Some((0x0dd4, 0x0285)));
+    }
+
+    #[test]
+    fn an_instance_may_contain_a_number_sign() {
+        let path = |instance: &str| {
+            format!(r"\\?\usb#vid_0fe6&pid_811e#{instance}#{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}")
+        };
+        for instance in ["ab#1", "ab#2", "#", "a#{b"] {
+            assert_eq!(instance_from_path(&path(instance)).as_deref(), Some(instance));
+        }
+        assert_ne!(DeviceId::instance("ab#1"), DeviceId::instance("ab#2"));
+        assert_eq!(instance_from_path(&path("")), None);
+        // Without the interface class at the end, as before.
+        assert_eq!(instance_from_path(r"\\?\usb#vid_1&pid_2#5&1").as_deref(), Some("5&1"));
+        assert_eq!(instance_from_path(r"\\?\usb#vid_1&pid_2#5&1#x").as_deref(), Some("5&1"));
+        assert_eq!(instance_from_path(r"\\?\usb#vid_1&pid_2"), None);
     }
 }

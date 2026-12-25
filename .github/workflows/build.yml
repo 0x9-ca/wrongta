@@ -20,6 +20,8 @@ on:
 #   shell through `env:` only.
 # - Do not set RUSTFLAGS here: it would replace the hardening flags in
 #   .cargo/config.toml (static CRT, Control Flow Guard, System32-only imports).
+# - `cargo lint` is the lint policy in .cargo/config.toml. It cannot fail
+#   because of a new Rust version, since the toolchain is pinned.
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,9 +45,25 @@ jobs:
         with:
           persist-credentials: false
 
+      # The packages are named after the tag, but the programs report the
+      # version in Cargo.toml. A pre-release v0.5.0-rc.1 needs the version
+      # 0.5.0-rc.1 there.
+      - name: Compare the tag with the Cargo version
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          version=$(tools/cargo_version.sh)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml has version $version (tag v$version)"
+            exit 1
+          fi
+
+      - name: Test the Python tools
+        run: python3 -m unittest discover -s tools
+
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
           rustup default "$RUST_TOOLCHAIN"
 
       # Never restore a cache into a tag (release) build; only main saves.
@@ -56,12 +74,46 @@ jobs:
 
       - run: cargo test --workspace --locked
 
+      - run: cargo lint
+
+  # The same tests and lints on Windows, where the code for Windows is
+  # compiled and run instead of its stand-ins for other systems.
+  windows-test:
+    name: Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo test --workspace --locked
+
+      - run: cargo lint
+
   # The real registry cleanup of an installation (rongta-monreg
   # tests/registry_ci.rs) against the registry of an elevated Windows
   # runner: the removal of HKLM\SOFTWARE\wrongta\Ports and of old Wi-Fi keys
   # below the old port monitor's key. The tests create and delete these keys
   # there. They fail (never skip) when WRONGTA_REGISTRY_IT is set but they are
-  # not elevated, and do nothing without the variable.
+  # not elevated, and do nothing without the variable. The other two steps run
+  # tests of the same kind: an elevated program that saves settings files with
+  # the user's ordinary rights, and the file and lock code of the driver
+  # installation, which changes files only below the temporary folder.
+  #
+  # tools/expect_tests.sh fails a step whose tests were renamed or did nothing.
+  # Raise its count when a test is added. A release waits for this job.
   registry-test:
     name: Registry test (Windows, elevated)
     runs-on: windows-latest
@@ -81,13 +133,26 @@ jobs:
         shell: bash
         env:
           WRONGTA_REGISTRY_IT: "1"
-        run: cargo test -p rongta-monreg --test registry_ci --locked -- --nocapture
+        run: >-
+          bash tools/expect_tests.sh 2 "registry_ci: real removal, root kept"
+          cargo test -p rongta-monreg --test registry_ci --locked -- --nocapture
 
       - name: User rights for settings files
         shell: bash
         env:
           WRONGTA_USER_RIGHTS_IT: "1"
-        run: cargo test -p rongta-app --lib user_files --locked -- --nocapture --test-threads=1
+        run: >-
+          bash tools/expect_tests.sh 1 "Windows created the protected folder"
+          cargo test -p rongta-app --lib --locked --
+          --exact user_files::win::tests::elevated_file_operations --nocapture
+
+      - name: File and lock code of the installer
+        shell: bash
+        env:
+          WRONGTA_INSTALLER_IT: "1"
+        run: >-
+          bash tools/expect_tests.sh 11 ""
+          cargo test -p rongta-driver --lib --locked on_windows -- --nocapture --test-threads=1
 
   build:
     name: Build ${{ matrix.arch }} (${{ matrix.target }})
@@ -146,78 +211,13 @@ jobs:
       - name: Build
         run: cargo xwin build --workspace --release --locked --target "$TARGET"
 
-      # Fail if a shipped binary depends on a non-OS runtime DLL (VC++
-      # redistributable, UCRT forwarders, mingw runtime): those are not on a
-      # clean Windows install and, when absent from System32, are searched
-      # for on %PATH% inside spoolsv.exe. Every binary must also carry CFG
-      # and System32-only dependent loading.
-      - name: Check PE imports and hardening
+      # Architecture, imports, exports, hardening flags, manifest and version:
+      # see the head of tools/check_pe.py.
+      - name: Check the binaries
         run: |
-          python3 -I - target/"$TARGET"/release/{wrongta-tool.exe,wrongta-gui.exe,wrongta_ui.dll} <<'PY'
-          import os, re, struct, sys
-
-          DENY = re.compile(r"^(vcruntime\d+.*|msvcp\d+.*|api-ms-win-crt-.*|ucrtbase.*|"
-                            r"libgcc_s.*|libstdc\+\+.*|libwinpthread.*|concrt\d+.*)\.dll$", re.I)
-          GUARD_CF = 0x4000
-          if not os.environ["TARGET"].endswith("-msvc"):
-              sys.exit("release binaries must be built for an MSVC target")
-          bad = False
-          for path in sys.argv[1:]:
-              d = open(path, "rb").read()
-              pe = struct.unpack_from("<I", d, 0x3C)[0]
-              if d[pe:pe + 4] != b"PE\0\0":
-                  sys.exit(f"{path}: not a PE image")
-              nsec, = struct.unpack_from("<H", d, pe + 6)
-              optsz, = struct.unpack_from("<H", d, pe + 20)
-              opt = pe + 24
-              magic, = struct.unpack_from("<H", d, opt)
-              dllch, = struct.unpack_from("<H", d, opt + 70)
-              dirs = opt + (96 if magic == 0x10B else 112)
-              secs = [struct.unpack_from("<8sIIII", d, opt + optsz + 40 * i) for i in range(nsec)]
-
-              def off(rva):
-                  for _, vs, va, rs, ra in secs:
-                      if va <= rva < va + max(vs, rs):
-                          return rva - va + ra
-                  sys.exit(f"{path}: RVA {rva:#x} outside sections")
-
-              def cstr(rva):
-                  o = off(rva)
-                  return d[o:d.index(b"\0", o)].decode("ascii", "replace")
-
-              imports = []
-              irva, = struct.unpack_from("<I", d, dirs + 8)
-              if irva:
-                  o = off(irva)
-                  while True:
-                      desc = struct.unpack_from("<5I", d, o)
-                      if desc[3] == 0:
-                          break
-                      imports.append(cstr(desc[3]))
-                      o += 20
-              subsys, = struct.unpack_from("<H", d, opt + 68)
-              print(f"{path}: Subsystem={subsys} DllCharacteristics={dllch:#06x} imports={imports}")
-              # wrongta-gui is a Windows GUI program (2: no console window),
-              # wrongta-tool a console program (3).
-              want = {"wrongta-gui.exe": 2, "wrongta-tool.exe": 3}.get(os.path.basename(path))
-              if want is not None and subsys != want:
-                  print(f"::error file={path}::PE subsystem is {subsys}, expected {want}")
-                  bad = True
-              for name in imports:
-                  if DENY.match(name):
-                      print(f"::error file={path}::imports non-OS runtime DLL {name}")
-                      bad = True
-              if not dllch & GUARD_CF:
-                  print(f"::error file={path}::built without Control Flow Guard")
-                  bad = True
-              lc_rva, = struct.unpack_from("<I", d, dirs + 8 * 10)
-              dlf_off = 0x4E if magic == 0x20B else 0x36
-              dlf = struct.unpack_from("<H", d, off(lc_rva) + dlf_off)[0] if lc_rva else 0
-              if not dlf & 0x800:
-                  print(f"::error file={path}::DependentLoadFlags lacks LOAD_LIBRARY_SEARCH_SYSTEM32")
-                  bad = True
-          sys.exit(1 if bad else 0)
-          PY
+          set -euo pipefail
+          python3 -I tools/check_pe.py --arch "$ARCH" --version "$(tools/cargo_version.sh)" \
+            target/"$TARGET"/release/{wrongta-tool.exe,wrongta-gui.exe,wrongta_ui.dll}
 
       - name: Package
         run: |
@@ -247,17 +247,90 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  # Optional Authenticode signing, for release tags only (see "Code signing"
-  # in README.md). The certificate lives in the protected `release-signing`
+      # To read a crash dump of these exact binaries. They cannot be rebuilt
+      # later, because the CRT and SDK versions are not pinned. GitHub deletes
+      # the artifact after the retention time of the repository; save the
+      # symbols of a release if you need them for longer. The name must not
+      # start with "rongta-", which the sign job downloads.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: symbols-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/wrongta_tool.pdb
+            target/${{ matrix.target }}/release/wrongta_gui.pdb
+            target/${{ matrix.target }}/release/wrongta_ui.pdb
+          if-no-files-found: error
+
+  # Start the programs as they are shipped, on the Windows they are for: a
+  # missing import or a crash at the start shows only there. The x86 package
+  # is for 32-bit Windows, which GitHub does not offer, so for it only the
+  # refusal to run on 64-bit Windows can be checked.
+  smoke-test:
+    name: Start the ${{ matrix.arch }} programs
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            mode: native
+          - arch: x86
+            runner: windows-latest
+            mode: wow64
+          - arch: arm64
+            runner: windows-11-arm
+            mode: native
+    steps:
+      # Only for the script; the programs come from the package.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rongta-${{ matrix.arch }}
+          path: package
+
+      - name: Unpack
+        shell: pwsh
+        run: |
+          foreach ($zip in Get-ChildItem package -Filter *.zip) {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath unpacked
+          }
+
+      - name: Start the programs
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash tools/smoke_test.sh unpacked/*/ "$(bash tools/cargo_version.sh)" "$MODE"
+
+      # DllCanUnloadNow returns S_OK (0) in a DLL that nobody uses. This is
+      # enough to resolve all imports, as in the program that shows the
+      # printer properties. It needs a Python for the same processor.
+      - name: Load wrongta_ui.dll
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          python -I -c 'import ctypes, os, sys
+          sys.exit(ctypes.WinDLL(os.path.abspath(sys.argv[1])).DllCanUnloadNow())' unpacked/*/wrongta_ui.dll
+
+  # Optional Authenticode signing, for release tags only (see "Signing
+  # releases" in docs/development.md). The certificate lives in the protected `release-signing`
   # environment (configure required reviewers there, restrict its deployment
   # branches and tags to `v*`, protect `v*` tags with a ruleset, and store
   # WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 - and, if the key is
   # protected, WINDOWS_SIGNING_PFX_PASSWORD as environment secrets, not
   # repository secrets). Without the secret the packages are passed on
-  # unsigned, but this job still runs in the environment, so its protection
-  # rules (required reviewers) gate every tagged release. A PFX can only hold
-  # a self-signed, enterprise-CA or legacy key: publicly trusted code-signing
-  # keys must live on an HSM since June 2023, which needs a different signer.
+  # unsigned, unless the variable SIGNING_REQUIRED is `true`: set it once
+  # signing works, so that a lost or renamed secret stops the release instead
+  # of leaving it unsigned. The job always runs in the environment, so its
+  # protection rules (required reviewers) gate every tagged release. A PFX can
+  # only hold a self-signed, enterprise-CA or legacy key: publicly trusted
+  # code-signing keys must live on an HSM since June 2023, which needs a
+  # different signer.
   #
   # This job never checks out or builds code, and it treats the packages as
   # hostile: the build job ran every dependency's build script and proc
@@ -277,7 +350,8 @@ jobs:
   sign:
     name: Sign packages
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    # Not only the build: a release must also have passed on Windows.
+    needs: [build, windows-test, registry-test, smoke-test]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-signing
@@ -368,9 +442,15 @@ jobs:
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
           SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          SIGNING_REQUIRED: ${{ vars.SIGNING_REQUIRED }}
         run: |
           set -euo pipefail
           if [[ -z "$SIGN_PFX_B64" ]]; then
+            # Any other value, such as TRUE or 1, was also meant to protect.
+            if [[ -n "$SIGNING_REQUIRED" && "$SIGNING_REQUIRED" != false ]]; then
+              echo "::error::SIGNING_REQUIRED is set, but WINDOWS_SIGNING_PFX_BASE64 is empty or missing"
+              exit 1
+            fi
             echo "::notice::no signing certificate configured; the release is unsigned"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -409,11 +489,13 @@ jobs:
           set -euo pipefail
           mkdir -p signed
           python3 -I - "$RUNNER_TEMP/pkg" signed <<'PY'
-          import hashlib, os, stat, sys, zipfile
+          import hashlib, os, stat, sys, time, zipfile
 
           src, dst = sys.argv[1], sys.argv[2]
           FILES = ["README.md", "wrongta-gui.exe", "wrongta-tool.exe",
                    "wrongta_ui.dll"]
+          # Without a date every file would be from 1980.
+          now = time.gmtime()[:6]
           for name in sorted(os.listdir(src)):
               sums = []
               with zipfile.ZipFile(os.path.join(dst, f"{name}.zip"), "x",
@@ -425,11 +507,11 @@ jobs:
                               sys.exit(f"::error::{name}/{base} is not a regular file")
                           content = f.read()
                       sums.append(f"{hashlib.sha256(content).hexdigest()}  {base}\n")
-                      info = zipfile.ZipInfo(f"{name}/{base}")
+                      info = zipfile.ZipInfo(f"{name}/{base}", now)
                       info.external_attr = (stat.S_IFREG | 0o644) << 16
                       info.compress_type = zipfile.ZIP_DEFLATED
                       z.writestr(info, content)
-                  info = zipfile.ZipInfo(f"{name}/SHA256SUMS.txt")
+                  info = zipfile.ZipInfo(f"{name}/SHA256SUMS.txt", now)
                   info.external_attr = (stat.S_IFREG | 0o644) << 16
                   info.compress_type = zipfile.ZIP_DEFLATED
                   z.writestr(info, "".join(sums))
@@ -482,4 +564,6 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          # v0.5.0-rc.1 is for testers and must not become the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true

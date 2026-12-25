@@ -1,0 +1,35 @@
+name: Advisories
+
+# Compares Cargo.lock with the published vulnerabilities of Rust crates. This
+# is a workflow of its own so that a new advisory never blocks a build or an
+# urgent release. A failed run means: update the named crate, or decide that
+# the program is not affected. GitHub disables the schedule of a public
+# repository after 60 days without activity; enable the workflow again on the
+# Actions page then.
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_AUDIT_VERSION: "0.23.0"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Check Cargo.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
+
+      - run: cargo audit

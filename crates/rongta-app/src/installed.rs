@@ -41,9 +41,9 @@ fn ace_grants_untrusted_write(ace_type: u8, ace_flags: u8, mask: u32, sid: Optio
 }
 
 #[cfg(windows)]
-pub(crate) use win::checked_tool;
+pub(crate) use win::{checked_tool, Installed};
 #[cfg(windows)]
-pub use win::launch_gui;
+pub use win::launch_gui_for;
 
 #[cfg(windows)]
 mod win {
@@ -54,7 +54,9 @@ mod win {
     use std::io;
     use std::ptr::{null, null_mut};
     use windows_sys::core::PWSTR;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FreeLibrary, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
@@ -70,6 +72,9 @@ mod win {
         READ_CONTROL,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
     };
@@ -373,11 +378,43 @@ mod win {
         checked(Program::Tool)
     }
 
-    pub fn launch_gui() -> Result<(), String> {
+    /// Whether the program at the absolute path `exe` has version
+    /// information. The programs of version 0.4.0 and earlier have none.
+    fn has_version_information(exe: &str) -> bool {
+        /// RT_VERSION, the resource type of version information. A program
+        /// has at most one such resource, with the ID 1.
+        const VERSION: *const u16 = 16 as _;
+        const ID: *const u16 = 1 as _;
+        let path = wide(exe);
+        // SAFETY: The absolute path is terminated. As a data file, nothing of
+        // the program is run.
+        let module = unsafe {
+            LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE)
+        };
+        if module.is_null() {
+            return false;
+        }
+        // SAFETY: The module is loaded, and both values are numbers and not
+        // names. It is freed once and not used afterwards.
+        unsafe {
+            let found = !FindResourceW(module, ID, VERSION).is_null();
+            FreeLibrary(module);
+            found
+        }
+    }
+
+    /// Start the installed GUI, with the printer of `port` selected
+    /// (`--port`). A GUI of version 0.4.0 or earlier would exit because it
+    /// does not know the option, so it is started without a selected printer.
+    pub fn launch_gui_for(port: Option<&str>) -> Result<(), String> {
+        let mut arguments = super::gui_arguments(port)?;
         let installed = checked(Program::Gui)?;
+        if !arguments.is_empty() && !has_version_information(&installed.exe) {
+            arguments.clear();
+        }
         let Installed { dir, exe, .. } = &installed;
         let application = wide(exe);
-        let mut command_line = wide(&format!("\"{exe}\""));
+        let mut command_line = wide(&format!("\"{exe}\"{arguments}"));
         let directory = wide(dir);
         // SAFETY: This Windows structure accepts zero initialization.
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -411,6 +448,30 @@ mod win {
         drop(installed);
         Ok(())
     }
+
+    #[test]
+    fn version_information_is_found_where_there_is_some() {
+        let system = std::env::var("SystemRoot").unwrap();
+        assert!(has_version_information(&format!(r"{system}\System32\kernel32.dll")));
+        // Only the build scripts of the two programs add some.
+        let own = std::env::current_exe().unwrap();
+        assert!(!has_version_information(own.to_str().unwrap()));
+        assert!(!has_version_information(r"C:\Wrongta does not exist.exe"));
+    }
+}
+
+/// The arguments of `wrongta-gui` that select the printer of `port`, with a
+/// leading space. Port names are quoted; one that could end the quotes is
+/// refused, although no port name of this project can hold such characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_arguments(port: Option<&str>) -> Result<String, String> {
+    let Some(port) = port else {
+        return Ok(String::new());
+    };
+    if port.is_empty() || port.ends_with('\\') || port.contains(|c: char| c == '"' || c.is_control()) {
+        return Err(format!("{port:?} is not a port name"));
+    }
+    Ok(format!(" --port \"{port}\""))
 }
 
 #[cfg(test)]
@@ -419,6 +480,18 @@ mod tests {
     use rongta_usb::trust::{
         ACE_ACCESS_ALLOWED_CALLBACK, ACE_ACCESS_ALLOWED_OBJECT, ACE_INHERIT_ONLY,
     };
+
+    #[test]
+    fn the_port_argument_cannot_leave_its_quotes() {
+        assert_eq!(gui_arguments(None).unwrap(), "");
+        assert_eq!(
+            gui_arguments(Some("RongtaUSB PORT:ID-5&1&0")).unwrap(),
+            " --port \"RongtaUSB PORT:ID-5&1&0\""
+        );
+        for bad in ["", "a\" --demo", "a\\", "a\nb", "a\0"] {
+            assert!(gui_arguments(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     /// `NT SERVICE\TrustedInstaller`.
     const SID_TRUSTED_INSTALLER: &str =

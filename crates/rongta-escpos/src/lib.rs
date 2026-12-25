@@ -3,13 +3,29 @@
 //! This replaces the command-generation parts of the original `PrinterTool`
 //! dialogs ("80Cmd Test", "Set Printer", ...) with a small, testable library.
 
+mod bitmap;
+pub mod codepage;
 mod commands;
+pub mod decode;
+mod font;
+#[cfg(test)]
+mod fuzz;
+pub mod guard;
+pub mod qr;
+pub mod qr_content;
+pub mod receipt;
+pub mod render;
 pub mod rp332;
+pub mod sheets;
 mod status;
+pub mod symbols;
 
+pub use bitmap::Bitmap;
 pub use commands::{
-    Align, BarcodeKind, CutMode, EscPos, EscPosError, QrErrorCorrection, COLUMN_BITMAP_MAX_DOTS,
-    QR_MAX_DATA, RASTER_BAND_ROWS, RASTER_MAX_ROWS, RASTER_MAX_WIDTH_BYTES,
+    barcode_width, code128_auto, largest_barcode_width, largest_qr_module, qr_width, Align,
+    BarcodeKind, BarcodeText, BarcodeTextFont, BarcodeTextPosition, CutMode, DrawerPin, EscPos,
+    EscPosError, Pdf417, QrErrorCorrection, SymbolWidth, BARCODE_MAX_WIDTH, BARCODE_MIN_WIDTH,
+    QR_MAX_DATA, QR_MAX_MODULE, RASTER_BAND_ROWS, RASTER_MAX_ROWS, RASTER_MAX_WIDTH_BYTES,
 };
 pub use rp332::{nv_logo_define, NvLogo};
 pub use status::{

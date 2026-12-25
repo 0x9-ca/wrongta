@@ -5,6 +5,7 @@ members = [
     "crates/rongta-escpos",
     "crates/rongta-settings",
     "crates/rongta-app",
+    "crates/rongta-image",
     "crates/rongta-gui",
     "crates/rongta-driver",
     "crates/rongta-ui",

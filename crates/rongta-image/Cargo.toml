@@ -1,0 +1,24 @@
+[package]
+name = "rongta-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Image files and the values of receipts, as the GUI and the CLI read them"
+
+# A crate of its own so that wrongta_ui.dll, which links rongta-app and runs
+# inside other programs, does not contain image decoders.
+[dependencies]
+rongta-app = { path = "../rongta-app" }
+rongta-escpos = { workspace = true }
+rongta-usb = { workspace = true }
+# Reads the data of a receipt. arbitrary_precision keeps numbers as they are
+# written: 3.20 has to print as 3.20 and not as 3.2.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }

@@ -1,0 +1,18 @@
+@# Vouchers from a table, one for every row. Look at the first one:
+@#
+@#   wrongta-tool print voucher.txt --data vouchers.csv --set "shop=Corner Bakery" --rows 1 --preview voucher.png
+@#
+@# The headings of the table are the names here. "Valid until" is
+@# {{valid_until}}. A value that is the same on every voucher can be given
+@# with --set.
+@center @bold @size 2x2 VOUCHER
+@center {shop}
+
+@center @bold @size 3x3 {amount}
+@center {purpose}
+
+@row Number | {number}
+@row Valid until | {valid_until}
+
+@center @barcode code128 {number}
+@cut

@@ -11,18 +11,34 @@
 
 use rongta_usb::usb_ids::{check_opt_in, format_usb_id, OPT_IN_KEY, OPT_IN_VALUE};
 
-/// Read the allowed USB IDs using the same checks as the tools.
+/// Read the allowed USB IDs using the same checks as the tools. Empty as
+/// well when the stored list is not used, see [`ignored_list_warning`].
 pub fn opted_in_ids() -> Vec<(u16, u16)> {
     rongta_usb::opted_in_usb_ids()
 }
 
+/// Why the stored list is not used, although it may hold IDs, and what to do
+/// about it. [`opted_in_ids`] is empty then, just as if no ID had ever been
+/// allowed.
+pub fn ignored_list_warning() -> Option<String> {
+    let error = rongta_usb::read_opted_in_usb_ids().err()?;
+    Some(format!(
+        "{error}. Only Rongta's own USB IDs are handled. {}",
+        error.advice()
+    ))
+}
+
 /// Replace the stored list with `ids` (empty removes the value). Every ID
-/// must pass `check_opt_in`. Needs an elevated administrator. The list is
-/// read back through the readers' own checks before this returns Ok.
+/// must pass `check_opt_in`. Needs an elevated administrator. A stored list
+/// that cannot be read is not replaced, because `ids` was made without it.
+/// The list is read back through the readers' own checks before this returns
+/// Ok.
 pub fn set_opted_in_ids(ids: &[(u16, u16)]) -> Result<(), String> {
     for &id in ids {
         check_opt_in(id)?;
     }
+    rongta_usb::read_opted_in_usb_ids()
+        .map_err(|e| format!("Nothing was changed. {e}. {}", e.advice()))?;
     rongta_monreg::registry::save_opt_in_ids(ids)
         .map_err(|e| format!(r"cannot write HKLM\{OPT_IN_KEY}\{OPT_IN_VALUE}: {e}"))?;
     let mut stored = opted_in_ids();

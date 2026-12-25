@@ -7,12 +7,17 @@
 
 use std::ptr::{null, null_mut};
 
-use rongta_monreg::legacy::Removal;
+use rongta_monreg::legacy::{Removal, RemovalError};
 use rongta_monreg::{registry, MONITOR_KEY};
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use rongta_usb::OptInError;
+use windows_sys::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_LINK, KEY_READ,
+    RegSetKeySecurity, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_LINK, KEY_READ,
     KEY_SET_VALUE, KEY_WOW64_64KEY, REG_LINK, REG_OPTION_CREATE_LINK, REG_OPTION_NON_VOLATILE,
     REG_OPTION_OPEN_LINK, REG_SZ, REG_CREATED_NEW_KEY,
 };
@@ -20,6 +25,10 @@ use windows_sys::Win32::System::Registry::{
 const ROOT: &str = r"SOFTWARE\wrongta";
 const PORTS: &str = r"SOFTWARE\wrongta\Ports";
 const TARGET: &str = r"SOFTWARE\wrongta-registry-it-target";
+/// A record below Ports, and the keys below Ports this test makes links.
+const RECORD: &str = r"SOFTWARE\wrongta\Ports\RongtaUSB PORT:SN-1";
+const LINKED_RECORD: &str = r"SOFTWARE\wrongta\Ports\Linked";
+const LINKED_SETTINGS: &str = r"SOFTWARE\wrongta\Ports\RongtaUSB PORT:SN-1\Settings";
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -185,7 +194,10 @@ fn is_elevated(probe: &str) -> bool {
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        delete_link(PORTS);
+        // Links first, so that deleting the tree cannot reach their target.
+        for link in [LINKED_SETTINGS, LINKED_RECORD, PORTS] {
+            delete_link(link);
+        }
         delete_tree(ROOT);
         delete_tree(TARGET);
     }
@@ -264,14 +276,124 @@ fn the_real_removal_deletes_only_ports_and_refuses_a_link() {
     assert_eq!(get_sz(TARGET, "keep").as_deref(), Some("me"));
     let refused = registry::remove_legacy_ports();
     assert!(
-        matches!(refused, Err(rongta_monreg::legacy::RemovalError::Link(_))),
+        matches!(refused, Err(RemovalError::Link(_))),
         "a link must be refused, got {refused:?}"
     );
     assert!(exists(PORTS), "the link is left alone");
     assert_eq!(get_sz(TARGET, "keep").as_deref(), Some("me"), "target value untouched");
     assert_eq!(get_sz(&format!(r"{TARGET}\Child"), "keep").as_deref(), Some("me too"), "target sub key untouched");
     assert!(exists(ROOT));
-    eprintln!("registry_ci: real removal, root kept, no-op second call, link refused: all checked");
+
+    delete_link(PORTS);
+    assert!(!exists(PORTS), "this test removed its link");
+    a_link_or_a_deeper_key_below_ports_is_refused();
+    delete_tree(PORTS);
+    the_stored_ids_are_read_or_refused_with_a_reason(id);
+    an_untrusted_root_is_not_used(id);
+    delete_tree(PORTS);
+    eprintln!(
+        "registry_ci: real removal, root kept, no-op second call, links, deeper keys and an \
+         untrusted root refused, reading of the allowed IDs: all checked"
+    );
+}
+
+/// Case 3: a link below Ports, or a key deeper than earlier versions wrote,
+/// stops the removal before anything is deleted.
+fn a_link_or_a_deeper_key_below_ports_is_refused() {
+    let new_key = |path: &str| create(path, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS);
+    set_sz(&new_key(RECORD), "UsbPort", "USB001");
+    let untouched = || {
+        assert_eq!(get_sz(RECORD, "UsbPort").as_deref(), Some("USB001"), "nothing is deleted");
+        assert_eq!(get_sz(TARGET, "keep").as_deref(), Some("me"), "target value untouched");
+        let child = format!(r"{TARGET}\Child");
+        assert_eq!(get_sz(&child, "keep").as_deref(), Some("me too"), "target sub key untouched");
+    };
+    for (link, shown) in [
+        (LINKED_RECORD, r"Ports\Linked"),
+        (LINKED_SETTINGS, r"Ports\RongtaUSB PORT:SN-1\Settings"),
+    ] {
+        create_link(link, TARGET);
+        match registry::remove_legacy_ports() {
+            Err(RemovalError::Link(what)) => assert_eq!(what, shown),
+            other => panic!("the link {shown} must be refused, got {other:?}"),
+        }
+        untouched();
+        assert!(exists(link), "the link is left alone");
+        delete_link(link);
+        assert!(!exists(link), "this test removed its link");
+        untouched();
+    }
+
+    drop(new_key(&format!(r"{RECORD}\Settings\Deep")));
+    let refused = registry::remove_legacy_ports();
+    assert!(matches!(refused, Err(RemovalError::Unexpected(_))), "{refused:?}");
+    assert!(exists(&format!(r"{RECORD}\Settings\Deep")));
+    untouched();
+}
+
+/// Case 4: what the programs read back is what was stored, and a value that
+/// cannot be used gives a reason and no ID.
+fn the_stored_ids_are_read_or_refused_with_a_reason(id: (u16, u16)) {
+    let opt_in = rongta_usb::usb_ids::OPT_IN_VALUE;
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Ok(vec![id]));
+    let root = open(ROOT, 0, KEY_ALL_ACCESS).expect("the root is open to administrators");
+    set_sz(&root, opt_in, "04B8:0202");
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Err(OptInError::WrongType));
+    set_sz(&root, opt_in, &"x".repeat(rongta_usb::usb_ids::MAX_OPT_IN_BYTES));
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Err(OptInError::TooLarge));
+    assert_eq!(rongta_usb::opted_in_usb_ids(), Vec::new());
+    registry::save_opt_in_ids(&[]).expect("an empty list removes the value");
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Ok(Vec::new()));
+    registry::save_opt_in_ids(&[id]).unwrap();
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Ok(vec![id]));
+}
+
+/// Case 5: a root that ordinary users can write is reported and neither
+/// used nor changed.
+fn an_untrusted_root_is_not_used(id: (u16, u16)) {
+    let opt_in = rongta_usb::usb_ids::OPT_IN_VALUE;
+    // KEY_READ and KEY_SET_VALUE for Users.
+    set_dacl(ROOT, "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;0x2001b;;;BU)");
+    set_sz(&create(RECORD, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS), "UsbPort", "USB001");
+    let before = get_raw(ROOT, opt_in);
+    assert!(before.is_some());
+
+    let report = registry::store_root_report().unwrap().expect("root exists");
+    assert!(!report.0, "a root that users can write must not be trusted: {}", report.1);
+    assert_eq!(rongta_usb::read_opted_in_usb_ids(), Err(OptInError::Untrusted));
+    assert_eq!(rongta_usb::opted_in_usb_ids(), Vec::new());
+    for ids in [&[id][..], &[]] {
+        let refused = registry::save_opt_in_ids(ids).unwrap_err();
+        assert_eq!(refused.to_string(), rongta_monreg::untrusted_store_message());
+    }
+    let refused = registry::remove_legacy_ports();
+    assert!(matches!(refused, Err(RemovalError::Io(..))), "{refused:?}");
+
+    assert_eq!(get_raw(ROOT, opt_in), before);
+    assert_eq!(get_sz(RECORD, "UsbPort").as_deref(), Some("USB001"));
+    assert_eq!(registry::store_root_report().unwrap(), Some(report), "never re-secured");
+}
+
+/// Replace the DACL of the key at `path`.
+fn set_dacl(path: &str, sddl: &str) {
+    let key = open(path, 0, KEY_ALL_ACCESS).expect("the key is open to administrators");
+    let sddl_w = wide(sddl);
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: NUL-terminated SDDL and a valid out pointer.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "invalid SDDL {sddl}");
+    // SAFETY: an open key and a valid descriptor.
+    let rc = unsafe { RegSetKeySecurity(key.0, DACL_SECURITY_INFORMATION, sd) };
+    // SAFETY: allocated by the conversion with LocalAlloc.
+    unsafe { LocalFree(sd) };
+    assert_eq!(rc, ERROR_SUCCESS, "cannot set the DACL of HKLM\\{path}");
 }
 
 fn create_link(path: &str, target: &str) {

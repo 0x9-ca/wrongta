@@ -25,8 +25,6 @@ pub const ACE_ACCESS_ALLOWED: u8 = 0;
 pub const ACE_ACCESS_ALLOWED_OBJECT: u8 = 5;
 /// `ACCESS_ALLOWED_CALLBACK_ACE_TYPE`.
 pub const ACE_ACCESS_ALLOWED_CALLBACK: u8 = 9;
-/// `ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE`.
-pub const ACE_ACCESS_ALLOWED_CALLBACK_OBJECT: u8 = 11;
 /// `INHERIT_ONLY_ACE`: the ACE does not apply to the object itself.
 pub const ACE_INHERIT_ONLY: u8 = 0x08;
 
@@ -34,6 +32,12 @@ pub const ACE_INHERIT_ONLY: u8 = 0x08;
 /// the object's security: `FILE_WRITE_DATA`/`FILE_ADD_FILE`,
 /// `FILE_APPEND_DATA`/`FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD`,
 /// `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE`, `GENERIC_ALL`.
+///
+/// `FILE_WRITE_ATTRIBUTES` (0x100) and `FILE_WRITE_EA` (0x10) are left out:
+/// their holder cannot change what a file contains, but could turn an empty
+/// folder into a junction. The same constant is used for the spooler's
+/// folders, and which of them grant these rights on real Windows systems has
+/// to be known first, or an installation that works would be refused.
 pub const FILE_WRITE_RIGHTS: u32 = 0x0000_0002
     | 0x0000_0004
     | 0x0000_0040

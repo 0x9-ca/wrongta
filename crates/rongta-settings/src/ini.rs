@@ -12,12 +12,21 @@
 //! Files written by this version start with [`FORMAT_MARKER`]. Files without
 //! it were written by earlier versions (or by hand) and use their text
 //! syntax: values are taken literally after trimming (quotes included) and
-//! only `\\`, `\n` and `\r` are escapes. [`decode_lenient`] loads such
+//! only `\\`, `\n` and `\r` are escapes. [`load`] reads such
 //! files value by value, so one value that no longer validates (a tab, a
 //! text over the byte limit) does not discard the whole profile.
+//!
+//! Section names and keys may be written in any case. Comments start with `;`
+//! or `#` and need a line of their own or follow a section header. After a
+//! value they would be part of it, because both characters are valid in a
+//! network name.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
 
 use crate::{
-    def, in_queue, parse_value, Kind, PrinterSettings, Section, SettingValue, RETIRED_KEYS,
+    parse_value, shown, Kind, PrinterSettings, Section, SettingDef, SettingValue, RETIRED_KEYS,
     SETTING_DEFS,
 };
 
@@ -37,7 +46,23 @@ pub fn encode_without_secrets(settings: &PrinterSettings) -> String {
 
 /// Comment line that marks the text syntax of this version (see the module
 /// documentation).
+///
+/// Version 0.4.0 reads every other marker as the oldest syntax and says
+/// nothing. Do not raise the number for a change that 0.4.0 would misread;
+/// add a new key instead, which it reports.
 pub const FORMAT_MARKER: &str = "; rongta-settings format 2";
+
+/// The number in [`FORMAT_MARKER`].
+const FORMAT: u32 = 2;
+
+/// Largest settings file [`read_file`] accepts. A complete one is under 3 KB.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Most messages of one kind [`load`] returns for a file.
+const MAX_MESSAGES: usize = 100;
+
+/// Problem of a file without any known key.
+pub const NO_SETTINGS: &str = "the file contains no settings";
 
 fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String {
     let mut out = format!("{FORMAT_MARKER}\n\n");
@@ -64,6 +89,7 @@ fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String 
                     }
                 }
                 SettingValue::Number(n) => n.to_string(),
+                SettingValue::Signed(n) => n.to_string(),
                 SettingValue::Text(s) => encode_text(s),
             };
             out.push_str(&format!("{}={}\n", def.id, encoded));
@@ -115,7 +141,9 @@ fn decode_text(value: &str) -> Result<String, String> {
                 Some('t') => out.push('\t'),
                 Some('\\') => out.push('\\'),
                 Some('"') => out.push('"'),
-                Some(other) => return Err(format!("invalid escape \\{other}")),
+                Some(other) => {
+                    return Err(format!("invalid escape \\{}", shown(&other.to_string())))
+                }
                 None => return Err("value ends with a lone backslash".into()),
             },
             '"' if quoted => {
@@ -160,165 +188,261 @@ fn decode_legacy_text(value: &str) -> String {
     out
 }
 
-/// True when `text` carries [`FORMAT_MARKER`].
-fn has_format_marker(text: &str) -> bool {
-    text.lines().any(|line| line.trim() == FORMAT_MARKER)
+/// The number of the first `; rongta-settings format N` comment, written in
+/// any case and spacing.
+fn format_number(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let mut words = line.trim().strip_prefix(';')?.split_whitespace();
+        let mut is = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+        if is("rongta-settings") && is("format") {
+            words.next()?.parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
-/// Parse an INI file. Unknown sections, unknown keys and invalid values are
-/// rejected so a typo never silently configures something else; missing
-/// keys keep their default. Values follow the same rules as
-/// [`crate::parse_value`]. Files without [`FORMAT_MARKER`] use the text
-/// syntax of earlier versions.
+/// Read a settings file as text, refusing one that is far too large or not
+/// UTF-8 before anything parses it. A missing file keeps its
+/// [`io::ErrorKind::NotFound`].
+pub fn read_file(path: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason);
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid("the file is too large to be a settings file"));
+    }
+    String::from_utf8(bytes).map_err(|_| invalid("the file is not UTF-8 text; save it as UTF-8"))
+}
+
+/// Parse an INI file. Unknown sections, unknown keys, invalid values, keys
+/// that are set twice and files without any setting are rejected so a typo
+/// never silently configures something else; missing keys keep their default.
+/// Values follow the same rules as [`crate::parse_value`]. Files without
+/// [`FORMAT_MARKER`] use the text syntax of earlier versions.
 pub fn decode(text: &str) -> Result<PrinterSettings, String> {
-    decode_with_notes(text).map(|(settings, _)| settings)
-}
-
-/// Parse the file strictly and report each queue or retired key that was skipped.
-pub(super) fn decode_with_notes(text: &str) -> Result<(PrinterSettings, Vec<String>), String> {
-    let mut notes = Vec::new();
-    let mut settings = PrinterSettings::default();
-    let mut first = None;
-    walk(
-        text,
-        &mut settings,
-        &mut |e| {
-            first = Some(e);
-            false
-        },
-        &mut |note| notes.push(note),
-    );
-    match first {
-        Some(e) => Err(e),
-        None => Ok((settings, notes)),
+    let loaded = load(text);
+    match loaded.problems.into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok(loaded.settings),
     }
 }
 
-/// Like [`decode`], but a line that cannot be used is skipped instead of
-/// failing the whole file: the setting keeps its default and the returned
-/// list says why. Meant for loading saved profiles, which may come from an
-/// earlier version with looser rules.
-pub fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
-    let mut settings = PrinterSettings::default();
-    let mut problems = Vec::new();
-    let mut moved = Vec::new();
-    walk(
-        text,
-        &mut settings,
-        &mut |e| {
-            problems.push(e);
-            true
-        },
-        &mut |note| moved.push(note),
-    );
-    let mut warnings = moved;
-    warnings.extend(problems);
-    (settings, warnings)
+/// What [`load`] found in a settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    /// The values that could be used, defaults for the rest.
+    pub settings: PrinterSettings,
+    /// The settings whose value came from the file.
+    pub present: Vec<&'static str>,
+    /// What is wrong with the file, in the order it was found. Saving the
+    /// settings over the file would lose what these lines hold.
+    pub problems: Vec<String>,
+    /// Keys that were skipped on purpose because the Windows queue keeps
+    /// these settings now. Every profile of 0.3.0 and earlier has some;
+    /// nothing is wrong with the file.
+    pub notes: Vec<String>,
 }
 
-/// Decode `text` into `settings`, reporting each problem to `problem`, which
-/// returns whether to go on, and each skipped queue or retired key to
-/// `moved`.
+impl Loaded {
+    /// `current` with the values of the file. A file can hold only some
+    /// settings, for example an export without the Wi-Fi key. The others keep
+    /// the value they have.
+    pub fn merged_into(&self, current: &PrinterSettings) -> PrinterSettings {
+        let mut merged = current.clone();
+        for id in &self.present {
+            if let Some(value) = self.settings.get(id) {
+                // It was valid in the file, so it is valid here.
+                let _ = merged.set(id, value.clone());
+            }
+        }
+        merged
+    }
+}
+
+/// Messages about one file, with a limit: a wrong file can have a million bad
+/// lines.
+#[derive(Default)]
+struct Messages {
+    list: Vec<String>,
+    dropped: usize,
+}
+
+impl Messages {
+    fn push(&mut self, message: String) {
+        if self.list.len() < MAX_MESSAGES {
+            self.list.push(message);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.dropped > 0 {
+            self.list.push(format!("and {} more", self.dropped));
+        }
+        self.list
+    }
+}
+
+/// Read a saved profile value by value: a line that cannot be used is skipped
+/// with a problem and its setting keeps the default. Meant for profiles that
+/// may come from an earlier version with looser rules.
 ///
 /// Queue settings ([`crate::SettingDef::in_queue`]) and the retired
 /// `feed_lines` and `line_spacing` are skipped without validating their
 /// values because only the Windows queue stores them. A profile therefore
 /// never changes them.
-fn walk(
-    text: &str,
-    settings: &mut PrinterSettings,
-    problem: &mut dyn FnMut(String) -> bool,
-    moved: &mut dyn FnMut(String),
-) {
-    let current_syntax = has_format_marker(text);
+///
+/// When a key is set twice, the later valid value is used and the line it
+/// replaces is reported.
+pub fn load(text: &str) -> Loaded {
+    // Windows PowerShell and Notepad can put a byte order mark in front.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut settings = PrinterSettings::default();
+    let mut problems = Messages::default();
+    let mut notes = Messages::default();
+    let format = format_number(text);
+    if let Some(newer) = format.filter(|n| *n > FORMAT) {
+        problems.push(format!(
+            "the file has settings format {newer} of a newer Wrongta version; this version reads \
+             format {FORMAT}, and saving here would drop what it does not know"
+        ));
+    }
+    let current_syntax = format.is_some_and(|n| n >= FORMAT);
     let mut section: Option<Section> = None;
-    for (line_no, raw) in text.lines().enumerate() {
-        let line_no = line_no + 1;
+    let mut set_on: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut has_settings = false;
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            match Section::from_key(name.trim()) {
-                Some(s) => section = Some(s),
-                None => {
-                    // Lenient: keys below are still matched by their id.
-                    section = None;
-                    if !problem(format!("line {line_no}: unknown section [{name}]")) {
-                        return;
+        if let Some(header) = line.strip_prefix('[') {
+            // After a header that cannot be used, the keys below are still
+            // matched by their id.
+            section = match section_name(header) {
+                Some(name) => {
+                    let known = Section::from_key(name);
+                    if known.is_none() {
+                        problems.push(format!("line {line_no}: unknown section [{}]", shown(name)));
                     }
+                    known
                 }
-            }
+                None => {
+                    problems.push(format!("line {line_no}: expected [section]"));
+                    None
+                }
+            };
             continue;
         }
-        if let Some((key, _)) = line.split_once('=') {
-            let key = key.trim();
-            if in_queue(key) {
-                moved(format!(
-                    "line {line_no}: {key} was skipped because the Windows print queue now \
-                     keeps this setting"
-                ));
-                continue;
-            }
-            if RETIRED_KEYS.contains(&key) {
-                moved(format!(
-                    "line {line_no}: {key} was skipped because the Windows print queue now \
-                     keeps the feed after print"
-                ));
-                continue;
-            }
+        let Some((key, value)) = line.split_once('=') else {
+            problems.push(format!("line {line_no}: expected key=value"));
+            continue;
+        };
+        let key = key.trim();
+        // Not repeated in the message: in a line like `wifi_key secret=x` the
+        // text before the sign holds the key itself.
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            problems.push(format!(
+                "line {line_no}: the text before '=' is not a setting name"
+            ));
+            continue;
         }
-        if let Err(e) = decode_line(line, line_no, section, current_syntax, settings) {
-            if !problem(e) {
-                return;
-            }
+        if let Some(retired) = RETIRED_KEYS.iter().find(|k| k.eq_ignore_ascii_case(key)) {
+            has_settings = true;
+            notes.push(format!(
+                "line {line_no}: {retired} was skipped because the Windows print queue now \
+                 keeps the feed after print"
+            ));
+            continue;
         }
+        let Some(def) = SETTING_DEFS.iter().find(|d| d.id.eq_ignore_ascii_case(key)) else {
+            problems.push(format!("line {line_no}: unknown setting {}", shown(key)));
+            continue;
+        };
+        has_settings = true;
+        if def.in_queue() {
+            notes.push(format!(
+                "line {line_no}: {} was skipped because the Windows print queue now \
+                 keeps this setting",
+                def.id
+            ));
+            continue;
+        }
+        match decode_value(def, value.trim(), section, current_syntax, &mut settings) {
+            Ok(()) => {
+                if let Some(first) = set_on.insert(def.id, line_no) {
+                    problems.push(format!(
+                        "line {first}: {} is set again on line {line_no}",
+                        def.id
+                    ));
+                }
+            }
+            Err(e) => problems.push(format!("line {line_no}: {e}")),
+        }
+    }
+    if !has_settings {
+        problems.push(NO_SETTINGS.to_string());
+    }
+    Loaded {
+        settings,
+        present: set_on.into_keys().collect(),
+        problems: problems.finish(),
+        notes: notes.finish(),
     }
 }
 
-/// Decode one `key=value` line into `settings`.
-fn decode_line(
-    line: &str,
-    line_no: usize,
+/// The name in a section header, given the text after the `[`. A comment may
+/// follow the header.
+fn section_name(header: &str) -> Option<&str> {
+    let (name, rest) = header.split_once(']')?;
+    let rest = rest.trim_start();
+    (rest.is_empty() || rest.starts_with([';', '#'])).then(|| name.trim())
+}
+
+/// Decode the value of one `key=value` line into `settings`.
+fn decode_value(
+    def: &SettingDef,
+    value: &str,
     section: Option<Section>,
     current_syntax: bool,
     settings: &mut PrinterSettings,
 ) -> Result<(), String> {
-    let (key, value) = line
-        .split_once('=')
-        .ok_or_else(|| format!("line {line_no}: expected key=value"))?;
-    let key = key.trim();
-    let value = value.trim();
-    let def = def(key).ok_or_else(|| format!("line {line_no}: unknown setting {key}"))?;
-    if let Some(section) = section {
-        if def.section != section {
-            return Err(format!(
-                "line {line_no}: {key} belongs in [{}], not [{}]",
-                def.section.key(),
-                section.key()
-            ));
-        }
+    if let Some(section) = section.filter(|s| *s != def.section) {
+        return Err(format!(
+            "{} belongs in [{}], not [{}]",
+            def.id,
+            def.section.key(),
+            section.key()
+        ));
     }
-    let text_value;
-    let value = if matches!(def.kind, Kind::Text { .. }) {
-        text_value = if current_syntax {
-            decode_text(value).map_err(|e| format!("line {line_no}: {key}: {e}"))?
-        } else {
-            decode_legacy_text(value)
-        };
-        text_value.as_str()
+    let parsed = if !matches!(def.kind, Kind::Text { .. }) {
+        parse_value(def.id, value)?
+    } else if current_syntax {
+        let text = decode_text(value).map_err(|e| format!("{}: {e}", def.id))?;
+        parse_value(def.id, &text)?
     } else {
-        value
+        parse_value(def.id, &decode_legacy_text(value))?
     };
-    let parsed = parse_value(key, value).map_err(|e| format!("line {line_no}: {e}"))?;
-    settings
-        .set(key, parsed)
-        .map_err(|e| format!("line {line_no}: {e}"))
+    settings.set(def.id, parsed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settings of a file, and its messages in one list. A file without
+    /// settings gives none here.
+    fn decode_lenient(text: &str) -> (PrinterSettings, Vec<String>) {
+        let loaded = load(text);
+        let mut warnings = loaded.notes;
+        warnings.extend(loaded.problems.into_iter().filter(|p| p != NO_SETTINGS));
+        (loaded.settings, warnings)
+    }
 
     #[test]
     fn sections_and_escapes() {
@@ -328,6 +452,16 @@ mod tests {
         assert!(text.contains("[base]"));
         assert!(text.contains("wifi_ssid=a b\\\\c"));
         assert_eq!(decode(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn names_the_settings_that_the_file_has() {
+        let loaded = load("[base]\ncode_page=16\ndensity=oops\npaper_width=58\n[paper]\n");
+        // Neither the queue's setting nor the value that cannot be used.
+        assert_eq!(loaded.present, ["paper_width"]);
+        assert!(load("").present.is_empty());
+        let all = load(&PrinterSettings::default().to_ini()).present;
+        assert_eq!(all.len(), SETTING_DEFS.iter().filter(|d| !d.in_queue()).count());
     }
 
     #[test]
@@ -389,7 +523,7 @@ mod tests {
     fn encoded_files_carry_the_format_marker() {
         let text = PrinterSettings::default().to_ini();
         assert!(text.starts_with(FORMAT_MARKER), "{text}");
-        assert!(has_format_marker(&text));
+        assert_eq!(format_number(&text), Some(FORMAT));
     }
 
     #[test]
@@ -433,16 +567,16 @@ mod tests {
     }
 
     #[test]
-    fn strict_import_reports_skipped_keys_in_file_order() {
+    fn skipped_keys_are_reported_in_file_order() {
         let text = "[base]\ncode_page=16\ndensity=3\n[paper]\nfeed_lines=3\n";
-        let (settings, notes) = PrinterSettings::from_ini_with_notes(text).unwrap();
+        let Loaded { settings, notes, .. } = load(text);
         assert_eq!(settings.get_u32("density"), 3);
         assert_eq!(settings, decode(text).unwrap());
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("line 2: code_page"));
         assert!(notes[1].starts_with("line 5: feed_lines"));
         for invalid in ["[unknown]", "[base]\nunknown=1", "density=3", "[base]\ndensity=99"] {
-            assert!(PrinterSettings::from_ini_with_notes(&format!("{text}{invalid}")).is_err());
+            assert!(decode(&format!("{text}{invalid}")).is_err());
         }
     }
 
@@ -491,5 +625,208 @@ mod tests {
         let settings = decode("[base]\ndensity=3\n").unwrap();
         assert_eq!(settings.get_u32("density"), 3);
         assert_eq!(settings.get_u32("speed"), 0);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        let mut settings = PrinterSettings::default();
+        settings.set_text("wifi_ssid", " shop ").unwrap();
+        let text = format!("\u{feff}{}", settings.to_ini());
+        assert_eq!(decode(&text).unwrap(), settings);
+        assert_eq!(decode_lenient(&text), (settings, Vec::new()));
+        // Also in front of a file without the marker.
+        assert_eq!(decode("\u{feff}density=3").unwrap().get_u32("density"), 3);
+        assert_eq!(decode("\u{feff}[base]\ndensity=3").unwrap().get_u32("density"), 3);
+    }
+
+    #[test]
+    fn the_format_marker_is_read_as_a_number() {
+        let ssid = "[communication]\nwifi_ssid=\" shop \"\n";
+        for marker in ["; Rongta-Settings  Format 2", ";rongta-settings format 2", "; rongta-settings format 2 (edited)"] {
+            let settings = decode(&format!("{marker}\n{ssid}")).unwrap();
+            assert_eq!(settings.get_str("wifi_ssid"), " shop ", "{marker}");
+        }
+        for old in ["; rongta-settings format 1", "; rongta-settings", "; my printer"] {
+            let settings = decode(&format!("{old}\n{ssid}")).unwrap();
+            assert_eq!(settings.get_str("wifi_ssid"), "\" shop \"", "{old}");
+        }
+        // A newer format is read as well as possible, but never in silence.
+        let newer = format!("; rongta-settings format 3\n{ssid}");
+        assert!(decode(&newer).unwrap_err().contains("newer Wrongta version"));
+        let loaded = load(&newer);
+        assert_eq!(loaded.settings.get_str("wifi_ssid"), " shop ");
+        assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+    }
+
+    #[test]
+    fn a_file_without_settings_is_refused() {
+        let exported = PrinterSettings::default().to_ini();
+        // With bare carriage returns the whole file is one comment.
+        let carriage_returns = exported.replace('\n', "\r");
+        for text in ["", "\n\n", "; note\n# note\n", "[base]\n", &carriage_returns] {
+            assert_eq!(decode(text).unwrap_err(), "the file contains no settings", "{text:?}");
+            let loaded = load(text);
+            assert_eq!(loaded.settings, PrinterSettings::default());
+            assert_eq!(loaded.problems, ["the file contains no settings"]);
+            // An empty profile can be saved again without a warning.
+            assert_eq!(decode_lenient(text), (PrinterSettings::default(), Vec::new()));
+        }
+        assert_eq!(
+            decode(&exported.replace('\n', "\r\n")).unwrap(),
+            PrinterSettings::default()
+        );
+        // Keys that are skipped on purpose count.
+        assert!(decode("feed_lines=3").is_ok() && decode("font=1").is_ok());
+    }
+
+    #[test]
+    fn a_key_that_is_set_twice_is_reported() {
+        let text = "[communication]\nnetwork_ip=10.0.0.1\n[communication]\nNetwork_IP=10.0.0.2\n";
+        assert_eq!(decode(text).unwrap_err(), "line 2: network_ip is set again on line 4");
+        let loaded = load(text);
+        assert_eq!(loaded.settings.get_str("network_ip"), "10.0.0.2");
+        assert_eq!(loaded.problems.len(), 1);
+        // One message when one of the two values is not used anyway.
+        for (text, line) in [("density=3\ndensity=x\n", 2), ("density=x\ndensity=3\n", 1)] {
+            let loaded = load(text);
+            assert_eq!(loaded.settings.get_u32("density"), 3);
+            assert_eq!(loaded.problems, [format!("line {line}: density expects a number from 0 to 15")]);
+        }
+    }
+
+    #[test]
+    fn section_headers_and_keys_in_any_case() {
+        let settings = decode("[Base] ; front desk\nDensity=3\n[ PAPER ]\nPaper_Save_Top=ON\n").unwrap();
+        assert_eq!(settings.get_u32("density"), 3);
+        assert!(settings.get_bool("paper_save_top"));
+        // A header that cannot be used does not leave the one before active.
+        for (header, message) in [
+            ("[paper", "line 3: expected [section]"),
+            ("[paper] x", "line 3: expected [section]"),
+            ("[papre]", "line 3: unknown section [papre]"),
+        ] {
+            let loaded = load(&format!("[base]\ndensity=3\n{header}\npaper_save_top=on\n"));
+            assert_eq!(loaded.problems, [message]);
+            assert!(loaded.settings.get_bool("paper_save_top"), "{header}");
+        }
+        // In a value these characters are not a comment.
+        let settings = decode("wifi_ssid=shop ; till #1").unwrap();
+        assert_eq!(settings.get_str("wifi_ssid"), "shop ; till #1");
+    }
+
+    #[test]
+    fn messages_do_not_repeat_secrets_or_control_characters() {
+        for line in ["wifi_key hunter22=x", "wifi_key: hunter22=x", "\u{1b}]0;hunter22\u{7}=1", "=hunter22"] {
+            assert_eq!(
+                decode(line).unwrap_err(),
+                "line 1: the text before '=' is not a setting name"
+            );
+        }
+        let long = "x".repeat(5000);
+        for text in [
+            "[\u{1b}[2J]".to_string(),
+            "[base]\npaper_width=\u{1b}[2J".to_string(),
+            format!("{FORMAT_MARKER}\nwifi_ssid=\\\u{1b}"),
+            format!("[{long}]"),
+            format!("{long}=1"),
+            format!("paper_width={long}"),
+        ] {
+            let message = decode(&text).unwrap_err();
+            assert!(!message.contains(char::is_control), "{message:?}");
+            assert!(message.len() < 250, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_messages_is_limited() {
+        let loaded = load(&"font=1\nbad\n".repeat(5000));
+        assert_eq!((loaded.notes.len(), loaded.problems.len()), (101, 101));
+        assert_eq!(loaded.notes[100], "and 4900 more");
+        assert_eq!(loaded.problems[100], "and 4900 more");
+    }
+
+    #[test]
+    fn skipped_queue_settings_are_notes_and_not_problems() {
+        let loaded = load("[base]\ncode_page=16\ndensity=99\n[paper]\nfeed_lines=3\n");
+        assert_eq!(loaded.notes.len(), 2, "{:?}", loaded.notes);
+        assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+        assert!(loaded.problems[0].starts_with("line 3: density"));
+        assert_eq!(load("[base]\ncode_page=16\ndensity=9\n").problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn negative_numbers_round_trip() {
+        let mut settings = PrinterSettings::default();
+        settings.set("black_mark_cut_position", SettingValue::Signed(-5)).unwrap();
+        let text = settings.to_ini();
+        assert!(text.contains("\nblack_mark_cut_position=-5\n"), "{text}");
+        // Values from 0 up are written as before.
+        assert!(text.contains("\nblack_mark_print_position=10\n"), "{text}");
+        assert_eq!(decode(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn files_are_read_with_a_size_limit() {
+        let dir = std::env::temp_dir().join(format!("rongta-settings-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.ini");
+        let missing = read_file(&path).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let text = PrinterSettings::default().to_ini();
+        assert!(text.len() < 3 * 1024);
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(read_file(&path).unwrap(), text);
+        std::fs::write(&path, vec![b';'; MAX_FILE_BYTES as usize]).unwrap();
+        assert!(read_file(&path).is_ok());
+        std::fs::write(&path, vec![b';'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        assert!(read_file(&path).unwrap_err().to_string().contains("too large"));
+        std::fs::write(&path, b"wifi_ssid=caf\xE9").unwrap();
+        assert!(read_file(&path).unwrap_err().to_string().contains("not UTF-8"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn random_values_round_trip_and_damaged_files_never_panic() {
+        // A fixed seed, so a failure repeats.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        const PIECES: [&str; 16] = [
+            "a", "Z", "0", " ", "\"", "\\", "n", "=", ";", "#", "[", "]", "\u{a0}", "\u{feff}",
+            "\u{2028}", "\u{202e}",
+        ];
+        for _ in 0..3000 {
+            let mut settings = PrinterSettings::default();
+            let ssid: String = (0..random(9)).map(|_| PIECES[random(PIECES.len())]).collect();
+            let key: String = (0..random(20)).map(|_| PIECES[random(12)]).collect();
+            settings.set_text("wifi_ssid", ssid).unwrap();
+            settings.set_text("wifi_key", key.clone()).unwrap();
+            settings.set_u32("density", random(16) as u32).unwrap();
+            let offset = random(201) as i32 - 100;
+            settings.set("black_mark_print_position", SettingValue::Signed(offset)).unwrap();
+            let text = settings.to_ini();
+            assert_eq!(decode(&text).unwrap(), settings, "{text}");
+            assert_eq!(decode(&text.replace('\n', "\r\n")).unwrap(), settings, "{text}");
+            assert!(!settings.to_ini_without_secrets().contains("wifi_key"));
+
+            // Cut the file or replace one character, at a random place.
+            let mut damaged: Vec<char> = text.chars().collect();
+            let at = random(damaged.len());
+            if random(2) == 0 {
+                damaged.truncate(at);
+            } else {
+                damaged[at] = PIECES[random(PIECES.len())].chars().next().unwrap();
+            }
+            let damaged: String = damaged.into_iter().collect();
+            let loaded = load(&damaged);
+            match decode(&damaged) {
+                Ok(strict) => assert_eq!(strict, loaded.settings),
+                Err(problem) => assert_eq!(problem, loaded.problems[0]),
+            }
+        }
     }
 }
