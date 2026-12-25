@@ -1078,3 +1078,239 @@ pub(crate) fn remove_file(path: &Path) -> Result<FileRemoval, String> {
             }
         })
 }
+
+/// Set-up for the tests that need a real Windows file system. They change
+/// files only below the temporary folder, but they need an elevated
+/// administrator, so they run only when asked to.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A folder that only administrators can change, deleted when dropped.
+    pub(crate) struct Folder(pub(crate) PathBuf);
+
+    impl Folder {
+        pub(crate) fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, contents).unwrap();
+            set_owner_administrators(&path).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            // A file that is still loaded stays until the next clean-up.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// True when the tests on Windows may run: `WRONGTA_INSTALLER_IT` is 1.
+    pub(crate) fn enabled() -> bool {
+        let enabled = std::env::var("WRONGTA_INSTALLER_IT").as_deref() == Ok("1");
+        if !enabled {
+            eprintln!("WRONGTA_INSTALLER_IT is not 1, nothing done (CI only)");
+        }
+        enabled
+    }
+
+    /// A new folder for one test. It fails, never skips, without
+    /// administrator rights.
+    pub(crate) fn folder() -> Option<Folder> {
+        if !enabled() {
+            return None;
+        }
+        let path = std::env::temp_dir().join(format!("wrongta-test-{}", unique_suffix()));
+        create_secure_dir(&path).expect("run these tests as administrator");
+        Some(Folder(path))
+    }
+
+    /// Run a Windows command that must succeed.
+    pub(crate) fn run(program: &str, args: &[&str]) {
+        let output = std::process::Command::new(program).args(args).output().unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    }
+}
+
+#[cfg(test)]
+mod on_windows {
+    use super::testing::{folder, run};
+    use super::*;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    };
+
+    /// Keeps a program file mapped, as the loader does for a DLL in use.
+    /// Whether Windows then refuses to replace or delete the file can depend
+    /// on its version, so the tests accept both answers and check the result.
+    struct InUse(HMODULE);
+
+    impl InUse {
+        fn new(path: &Path) -> Self {
+            let name = path_wide(path);
+            // SAFETY: NUL-terminated path; the image is mapped, not run.
+            let module =
+                unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+            assert!(!module.is_null(), "{}", last_os_error());
+            InUse(module)
+        }
+    }
+
+    impl Drop for InUse {
+        fn drop(&mut self) {
+            // SAFETY: loaded above, freed once.
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    fn text(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    /// This test program: a real program file for this machine.
+    fn program() -> Vec<u8> {
+        fs::read(std::env::current_exe().unwrap()).unwrap()
+    }
+
+    fn machine() -> Machine {
+        crate::install::check_architecture().unwrap()
+    }
+
+    #[test]
+    fn a_secure_folder_is_created_and_used_again() {
+        let Some(root) = folder() else { return };
+        let dir = root.0.join("new");
+        ensure_secure_dir(&dir).unwrap();
+        ensure_secure_dir(&dir).unwrap();
+        check_trusted(&open_dir_no_follow(&dir).unwrap(), &dir).unwrap();
+        let file = root.file("file", b"");
+        assert!(ensure_secure_dir(&file).unwrap_err().contains("not a directory"));
+    }
+
+    #[test]
+    fn links_and_folders_of_users_are_refused() {
+        let Some(root) = folder() else { return };
+        let target = root.0.join("target");
+        fs::create_dir(&target).unwrap();
+        let link = root.0.join("link");
+        run("cmd", &["/c", "mklink", "/J", text(&link), text(&target)]);
+        assert!(ensure_secure_dir(&link).unwrap_err().contains("reparse point"));
+        assert!(open_source_dir(&link).is_err());
+        let users = root.0.join("users");
+        fs::create_dir(&users).unwrap();
+        run("icacls", &[text(&users), "/setowner", "*S-1-5-32-545"]);
+        assert!(ensure_secure_dir(&users).unwrap_err().contains("not owned by"));
+    }
+
+    #[test]
+    fn a_payload_that_users_can_change_is_refused() {
+        let Some(root) = folder() else { return };
+        let source = root.file("program.exe", &program());
+        open_payload(&source).unwrap();
+        let link = root.0.join("link.exe");
+        std::os::windows::fs::symlink_file(&source, &link).unwrap();
+        assert!(open_payload(&link).is_err());
+        run("icacls", &[text(&source), "/grant", "*S-1-5-32-545:(W)"]);
+        let error = open_payload(&source).err().unwrap();
+        assert!(error.contains("can be modified by Users (S-1-5-32-545)"), "{error}");
+        // A good file in a folder where users can add and rename files.
+        let open = root.0.join("open");
+        fs::create_dir(&open).unwrap();
+        let source = open.join("program.exe");
+        fs::write(&source, program()).unwrap();
+        set_owner_administrators(&source).unwrap();
+        set_owner_administrators(&open).unwrap();
+        open_payload(&source).unwrap();
+        run("icacls", &[text(&open), "/grant", "*S-1-5-32-545:(M)"]);
+        assert!(open_payload(&source).err().unwrap().contains("can be modified by Users"));
+    }
+
+    #[test]
+    fn the_open_folder_cannot_be_renamed() {
+        let Some(root) = folder() else { return };
+        let (dir, other) = (root.0.join("dir"), root.0.join("other"));
+        fs::create_dir(&dir).unwrap();
+        let handle = open_source_dir(&dir).unwrap();
+        assert!(fs::rename(&dir, &other).is_err());
+        drop(handle);
+        fs::rename(&dir, &other).unwrap();
+    }
+
+    #[test]
+    fn a_program_file_is_installed_also_over_one_in_use() {
+        let Some(root) = folder() else { return };
+        let source = root.file("source.exe", &program());
+        let dir = root.0.join("installed");
+        ensure_secure_dir(&dir).unwrap();
+        let install = |name: &str| install_payload(&source, &dir, name, machine()).unwrap();
+        assert_eq!(install("a.exe"), FileUpdate::Created);
+        assert_eq!(install("a.exe"), FileUpdate::Unchanged);
+        let target = dir.join("a.exe");
+        fs::write(&target, b"old").unwrap();
+        assert_eq!(install("a.exe"), FileUpdate::Replaced);
+        assert_eq!(fs::read(&target).unwrap(), program());
+        // Bytes after the image do not matter to the loader.
+        let mut old = program();
+        old.push(0);
+        fs::write(&target, &old).unwrap();
+        let in_use = InUse::new(&target);
+        let update = install("a.exe");
+        assert_eq!(fs::read(&target).unwrap(), program());
+        drop(in_use);
+        match update {
+            FileUpdate::ReplacedInUse { aside, .. } => {
+                assert_eq!(fs::read(&aside).unwrap(), old);
+                fs::remove_file(&aside).unwrap();
+            }
+            other => assert_eq!(other, FileUpdate::Replaced),
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "a temporary file is left");
+    }
+
+    #[test]
+    fn a_shared_file_is_restored_as_a_whole() {
+        let Some(root) = folder() else { return };
+        let target = root.0.join("shared.dll");
+        replace_with_bytes(&target, b"first", false).unwrap();
+        replace_with_bytes(&target, b"second", false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1, "a temporary file is left");
+
+        fs::write(&target, program()).unwrap();
+        let in_use = InUse::new(&target);
+        match replace_with_bytes(&target, b"third", false) {
+            Ok(()) => assert_eq!(fs::read(&target).unwrap(), b"third"),
+            Err(ReplaceError::InUse(_)) => assert_eq!(fs::read(&target).unwrap(), program()),
+            Err(error) => panic!("{error:?}"),
+        }
+        replace_with_bytes(&target, b"third", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"third");
+        drop(in_use);
+
+        let link = root.0.join("link.dll");
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        for refused in [&link, &root.0] {
+            let error = replace_with_bytes(refused, b"fourth", true).unwrap_err();
+            assert!(matches!(error, ReplaceError::Failed(_)), "{error:?}");
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"third");
+    }
+
+    #[test]
+    fn a_file_in_use_is_deleted_later() {
+        let Some(root) = folder() else { return };
+        let path = root.file("a.dll", &program());
+        assert_eq!(remove_file(&root.0.join("none")), Ok(FileRemoval::NotPresent));
+        let in_use = InUse::new(&path);
+        let removal = remove_file(&path).unwrap();
+        assert!(
+            matches!(removal, FileRemoval::ScheduledForReboot | FileRemoval::Deleted),
+            "{removal:?}"
+        );
+        assert!(!path.exists());
+        drop(in_use);
+        let path = root.file("b.dll", b"");
+        assert_eq!(remove_file(&path), Ok(FileRemoval::Deleted));
+    }
+}

@@ -3440,3 +3440,63 @@ fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> Insta
     }
     report
 }
+
+#[cfg(test)]
+mod on_windows {
+    use super::*;
+    use crate::secure_fs::testing::folder;
+
+    #[test]
+    fn only_an_unchanged_staged_file_is_deleted() {
+        let Some(root) = folder() else { return };
+        let path = root.0.join("staged");
+        let hash = sha256(b"ours");
+        create_new_file(&path, b"ours").unwrap();
+        // Never over a file that is there already.
+        assert!(create_new_file(&path, b"other").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
+        assert!(remove_written(&path, &sha256(b"other")).is_err());
+        assert!(path.exists());
+        remove_written(&path, &hash).unwrap();
+        assert!(!path.exists());
+        // The spooler may have moved it away.
+        remove_written(&path, &hash).unwrap();
+    }
+
+    #[test]
+    fn a_changed_or_deleted_shared_file_is_restored() {
+        let Some(root) = folder() else { return };
+        let saved = [Saved {
+            name: "UNIRES.DLL".into(),
+            bytes: b"original".to_vec(),
+            sha256: sha256(b"original"),
+        }];
+        let names = ["unires.dll".to_string()];
+        let path = root.file("UNIRES.DLL", b"changed");
+        for _ in 0..2 {
+            let problems = restore_files(&root.0, &root.0, &saved, &names);
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            fs::remove_file(&path).unwrap();
+        }
+        let other = ["UNIDRV.DLL".to_string()];
+        let problems = restore_files(&root.0, &root.0, &saved, &other);
+        assert!(problems[0].contains("not in the backup"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_file_held_for_a_moment_is_read_later() {
+        let Some(root) = folder() else { return };
+        let path = root.file("held", b"data");
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(writer);
+        });
+        let names = ["held".to_string(), "none".to_string()];
+        let now = files_now(&root.0, &names);
+        release.join().unwrap();
+        assert_eq!(now[0].1, FileNow::Hash(sha256(b"data")));
+        assert_eq!(now[1].1, FileNow::Absent);
+    }
+}

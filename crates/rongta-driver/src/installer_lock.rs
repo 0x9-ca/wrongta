@@ -81,3 +81,24 @@ impl Drop for InstallerLock {
         }
     }
 }
+
+#[cfg(test)]
+mod on_windows {
+    use super::*;
+
+    #[test]
+    fn only_one_thread_installs() {
+        if !crate::secure_fs::testing::enabled() {
+            return;
+        }
+        let other = || std::thread::spawn(|| InstallerLock::acquire().map(|_| ())).join().unwrap();
+        let lock = InstallerLock::acquire().unwrap();
+        assert!(lock.0.is_some(), "run these tests as administrator");
+        assert!(other().unwrap_err().contains("is running"));
+        // The same thread may take it again: one command can do two steps.
+        drop(InstallerLock::acquire().unwrap());
+        assert!(other().is_err());
+        drop(lock);
+        other().unwrap();
+    }
+}
