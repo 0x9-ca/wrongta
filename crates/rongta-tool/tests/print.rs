@@ -93,6 +93,12 @@ fn text_comes_from_arguments_a_file_or_stdin() {
     );
     assert_eq!(run.code, 0, "{run:?}");
     assert_eq!(std::fs::read(copy).unwrap(), wanted);
+    // The end of the last line is no part of a code either.
+    let wanted = tool.bytes(&["qr", "text", "One\r\nTwo", "--output", "-"]);
+    assert_eq!(
+        tool.bytes(&["qr", "text", "--file", file, "--output", "-"]),
+        wanted
+    );
     // Text cannot smuggle in a command.
     std::fs::write(file, b"\x1bp0").unwrap();
     tool.fails(

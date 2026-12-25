@@ -4,7 +4,7 @@
 //! commands and templates print the same bytes for the same thing.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, IsTerminal, Read};
 
 use clap::ValueEnum;
 use rongta_escpos::qr_content::{self, Contact, WifiSecurity};
@@ -22,7 +22,7 @@ use crate::drawing;
 use crate::error::Outcome;
 use crate::files;
 use crate::json::object;
-use crate::output::{self, note, warning};
+use crate::output::{self, detail, note, warning};
 use crate::target::Target;
 
 /// Largest text file. It is some 100 m of paper.
@@ -51,8 +51,7 @@ pub(crate) fn text(cli: &Cli, target: &Target, args: &TextArgs) -> Outcome {
         None => args.lines.join("\n"),
     };
     // Otherwise the end of the last line would print an empty one.
-    let text = text.strip_suffix('\n').unwrap_or(&text);
-    let text = text.strip_suffix('\r').unwrap_or(text);
+    let text = without_last_line_end(&text);
     let mut style = format!("@{} ", name(args.align));
     for (on, directive) in [
         (args.bold, "@bold "),
@@ -71,6 +70,12 @@ pub(crate) fn text(cli: &Cli, target: &Target, args: &TextArgs) -> Outcome {
     page.end(&args.end);
     let data = page.build(&args.characters.options(&args.paper))?;
     print(cli, target, &args.paper, &data)
+}
+
+/// `text` of a file without the end of its last line.
+fn without_last_line_end(text: &str) -> &str {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.strip_suffix('\r').unwrap_or(text)
 }
 
 pub(crate) fn barcode(cli: &Cli, target: &Target, args: &BarcodeArgs) -> Outcome {
@@ -131,7 +136,11 @@ fn qr_text(content: &QrContent) -> Outcome<String> {
         QrContent::Text(args) => {
             return match (&args.data, &args.file) {
                 (Some(text), _) => Ok(text.clone()),
-                (_, Some(file)) => files::read_text(file, MAX_TEXT),
+                // `echo` and editors end the last line, which is not meant to
+                // be part of the code.
+                (_, Some(file)) => {
+                    Ok(without_last_line_end(&files::read_text(file, MAX_TEXT)?).to_string())
+                }
                 (None, None) => Err("give a text or --file".into()),
             }
         }
@@ -172,6 +181,9 @@ fn contact(args: &ContactArgs) -> Contact<'_> {
 fn wifi_password(args: &WifiArgs) -> Outcome<Option<String>> {
     if !args.password_stdin {
         return Ok(args.password.clone());
+    }
+    if io::stdin().is_terminal() {
+        detail!("Type the password and press Enter. It is shown while you type.");
     }
     let mut line = String::new();
     io::stdin()

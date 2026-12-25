@@ -315,7 +315,8 @@ pub(crate) enum QrContent {
 pub(crate) struct QrTextArgs {
     #[arg(value_name = "TEXT")]
     pub(crate) data: Option<String>,
-    /// File with the text, or stdin for `-`.
+    /// File with the text, or stdin for `-`. The end of its last line is left
+    /// out.
     #[arg(long, value_name = "FILE")]
     pub(crate) file: Option<String>,
 }
@@ -328,7 +329,7 @@ pub(crate) struct WifiArgs {
     pub(crate) ssid: String,
     /// The password. Other programs of this PC can see it while the command
     /// runs, and the shell may keep it in its history. --password-stdin avoids
-    /// both.
+    /// both. Write --password=PASSWORD when it starts with a hyphen.
     #[arg(long)]
     pub(crate) password: Option<String>,
     /// Read the password from the first line of stdin.
