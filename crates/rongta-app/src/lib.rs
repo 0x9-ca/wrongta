@@ -1177,8 +1177,8 @@ impl App {
     /// gets exactly the pulse of the driver's cash drawer setting. No
     /// `ESC @`, so the printer's modes stay as they are.
     ///
-    /// The command comes from the ESC/POS specification. Pin 5 was not
-    /// tested on the RP332.
+    /// The command and pin 5 come from the ESC/POS specification. Neither
+    /// pin was tested on the RP332 with this function.
     pub fn open_drawer(&mut self, backend: &mut dyn Backend, pin: u8) -> Result<(), String> {
         if !matches!(pin, 2 | 5) {
             return Err(format!("a cash drawer is connected to pin 2 or 5, not {pin}"));
@@ -1189,7 +1189,8 @@ impl App {
         self.write(backend, esc.as_bytes())
     }
 
-    /// Beep like the driver's buzzer setting `kind`.
+    /// Beep with the bytes of the driver's buzzer setting `kind`. Not tested
+    /// on the RP332 with this function.
     pub fn beep(&mut self, backend: &mut dyn Backend, kind: Beep) -> Result<(), String> {
         let value = match kind {
             Beep::Short => 1,
