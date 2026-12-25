@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod preview;
+pub(crate) mod text;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
