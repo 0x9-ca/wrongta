@@ -27,6 +27,10 @@ pub enum WriteMode<'a> {
     /// Like `Replace`, with a temporary name that no other program and no
     /// other thread uses, removed on every failure.
     Atomic,
+    /// Create the file. A file that exists already, also one that appears at
+    /// the last moment, stays as it is and gives an error of the kind
+    /// [`io::ErrorKind::AlreadyExists`].
+    New,
 }
 
 // The GUI reports the underlying I/O error and the app includes the operation and path.
@@ -111,6 +115,15 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
         File::open(path)
     })?;
     read_limited(file)
+}
+
+/// Read a text file that the user named, for example a saved setup. Files
+/// over 1 MiB are refused.
+pub fn read_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(read(path)?).map_err(|_| {
+        let reason = "it is not UTF-8 text; save it as UTF-8";
+        io::Error::new(io::ErrorKind::InvalidData, reason)
+    })
 }
 
 fn read_limited(file: File) -> io::Result<Vec<u8>> {
@@ -396,6 +409,7 @@ impl Rights {
         let contents = text.as_bytes();
         let folder = self.folder(dir)?;
         match (&folder, mode) {
+            (_, WriteMode::New) => folder.create(path, contents, path),
             #[cfg(windows)]
             (Folder::Reduced(folder), WriteMode::Direct) => folder.write(path, contents),
             (Folder::Ordinary, WriteMode::Direct) => fs::write(path, contents),
@@ -1401,6 +1415,30 @@ mod tests {
             assert_eq!(fs::read(&temporary).unwrap(), b"new");
             fs::remove_file(&temporary).unwrap();
         }
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        let root = Directory::create("new");
+        let path = root.0.join("report.txt");
+        write(&root.0, &path, "first", WriteMode::New).unwrap();
+        let error = write(&root.0, &path, "second", WriteMode::New).unwrap_err();
+        assert_eq!(error.source.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read_text(&path).unwrap(), "first");
+        assert_eq!(root.names(), ["report.txt"]);
+    }
+
+    #[test]
+    fn only_text_files_are_read_as_text() {
+        let root = Directory::create("text");
+        let path = root.0.join("setup.txt");
+        assert_eq!(
+            read_text(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&path, b"key=\xFF").unwrap();
+        assert!(read_text(&path).unwrap_err().to_string().contains("UTF-8"));
+        assert!(read_text(&root.0).is_err());
     }
 
     #[test]

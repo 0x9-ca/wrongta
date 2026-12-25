@@ -140,6 +140,11 @@ impl Job {
         JobState::new(self.status, queue_paused)
     }
 
+    /// True when Windows was told to cancel the document and still lists it.
+    pub fn is_being_cancelled(&self) -> bool {
+        self.status & DELETING != 0
+    }
+
     /// Time since the document was sent to the queue. It includes the time
     /// spent waiting behind other documents. Zero when the clock was set
     /// back in the meantime.
@@ -168,7 +173,7 @@ impl Job {
                 state.words()
             },
         ];
-        if self.status & DELETING != 0 && state != JobState::Deleting && state != JobState::Finished
+        if self.is_being_cancelled() && state != JobState::Deleting && state != JobState::Finished
         {
             parts.push(JobState::Deleting.words());
         }
