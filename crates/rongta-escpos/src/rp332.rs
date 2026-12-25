@@ -3,11 +3,12 @@
 //! Rongta publishes no command bytes for these settings (the RP33X Series
 //! User Manual V1.4 has none). The frames below are the ones Rongta's own
 //! PrinterTool V2.63.0 sends from its POS setting dialog, read by static
-//! disassembly (no Rongta code was run). Every frame here is rated HIGH in
-//! that reading: the bytes and the parameter encoding come from a handler the
-//! dialog reaches. Whether the RP332 firmware acts on a frame, and whether
-//! the change survives a power cycle, is NOT verified until a printer test
-//! says so. Callers must send each group only on an explicit user action.
+//! disassembly (no Rongta code was run), and the handlers in V2.59.0, the
+//! copy listed in `docs/reverse-engineering.md`, build the same bytes. That
+//! shows what the tool sends, not what the RP332 does with it: whether the
+//! firmware acts on a frame, and whether the change survives a power cycle,
+//! is NOT verified unless the frame's own comment names a printer test.
+//! Callers must send each group only on an explicit user action.
 //!
 //! `1F 77` is never built here and [`check_frame`] refuses it: Rongta uses
 //! it both for Wi-Fi and for the "76 mm paper mode" of other models, so it
@@ -32,11 +33,28 @@ pub const FORBIDDEN_PREFIX: [u8; 2] = [0x1F, 0x77];
 /// Refuse a configuration frame that must never be sent to an RP332.
 ///
 /// Checks the frame start only: `1F 77` inside a parameter (for example an
-/// IP address 31.119.x.x) is data, not a command.
+/// IP address 31.119.x.x) is data, not a command. Bytes that a person typed
+/// or loaded from a file have no known frame start; use [`check_raw`] there.
 pub fn check_frame(frame: &[u8]) -> Result<(), EscPosError> {
     if frame.starts_with(&FORBIDDEN_PREFIX) {
         return Err(EscPosError::Forbidden {
             what: "1F 77 (Wi-Fi / 76 mm paper mode) is never sent to an RP332",
+        });
+    }
+    Ok(())
+}
+
+/// Refuse raw bytes from outside the program (typed hex, a file) that have
+/// `1F 77` anywhere, not only at the start as [`check_frame`] does: it would
+/// be a command after `ESC @` or a line feed as well.
+///
+/// The pair can also be harmless data inside an image or a barcode, which
+/// this check cannot tell apart. A caller that lets the user send such data
+/// anyway must ask explicitly. Never use it on frames built by this crate.
+pub fn check_raw(data: &[u8]) -> Result<(), EscPosError> {
+    if data.windows(FORBIDDEN_PREFIX.len()).any(|w| w == FORBIDDEN_PREFIX) {
+        return Err(EscPosError::Forbidden {
+            what: "the data contains 1F 77 (Wi-Fi / 76 mm paper mode), which must not reach an RP332",
         });
     }
     Ok(())
@@ -328,18 +346,21 @@ pub fn print_width_mode(mm: u8) -> Result<Vec<u8>, EscPosError> {
     ])
 }
 
-/// `1F 1B 1F 19 02 vv`: sound and light alarm, beep (MEDIUM in the reading).
+/// `1F 1B 1F 19 02 vv`: sound and light alarm, beep. The tool sends 01 for
+/// the first entry of its list and 00 for the second. The entries' labels were
+/// not read, so 01 = on is an assumption.
 pub fn alarm_beep(on: bool) -> Vec<u8> {
     vec![0x1F, 0x1B, 0x1F, 0x19, 0x02, u8::from(on)]
 }
 
-/// `1F 1B 1F 19 03 vv`: sound and light alarm, light (MEDIUM in the reading).
+/// `1F 1B 1F 19 03 vv`: sound and light alarm, light. See [`alarm_beep`] for
+/// the meaning of the value.
 pub fn alarm_light(on: bool) -> Vec<u8> {
     vec![0x1F, 0x1B, 0x1F, 0x19, 0x03, u8::from(on)]
 }
 
-/// `1F 1B 1F 19 00 02`: cutter count and mileage query (read only, MEDIUM:
-/// the reply layout was not traced).
+/// `1F 1B 1F 19 00 02`: cutter count and mileage query (read only). The
+/// layout of the reply is not known well enough to decode it.
 pub fn cutter_counter_query() -> Vec<u8> {
     vec![0x1F, 0x1B, 0x1F, 0x19, 0x00, 0x02]
 }
@@ -365,19 +386,23 @@ pub fn ethernet_dhcp(on: bool) -> Vec<u8> {
 
 fn check_ip(ip: [u8; 4]) -> Result<(), EscPosError> {
     // The tool's own check: first octet 1..223 and not 127.
-    if ip[0] == 0 || ip[0] > 223 || ip[0] == 127 {
-        return Err(EscPosError::OutOfRangeSigned {
-            what: "IP address first octet (1-223, not 127)",
-            value: i64::from(ip[0]),
-            min: 1,
-            max: 223,
+    if ip[0] == 127 {
+        return Err(EscPosError::Forbidden {
+            what: "an IP address starting with 127 is a loopback address",
         });
     }
-    Ok(())
+    range("IP address first octet", i64::from(ip[0]), 1, 223)
 }
 
 /// The tool's "Set": two writes, `1F 62 44 00` (DHCP off) and
 /// `1F 69 a b c d 1F 25 00 m1 m2 m3 m4 1F 25 01 g1 g2 g3 g4`.
+///
+/// Stricter than the tool, which checks only the first octet of `ip`: the
+/// printer cannot report its address, so values that can never work are
+/// refused. Those are the network and broadcast address of the subnet, a mask
+/// without room for a second device, and a gateway that no device can have
+/// (0.0.0.0 stands for no gateway). A gateway outside the subnet is accepted:
+/// it is of no use, but the printer still works inside its subnet.
 pub fn ethernet_static(
     ip: [u8; 4],
     mask: [u8; 4],
@@ -389,6 +414,26 @@ pub fn ethernet_static(
     if m == 0 || m.leading_ones() + m.trailing_zeros() != 32 {
         return Err(EscPosError::Forbidden {
             what: "subnet mask is not a valid prefix mask",
+        });
+    }
+    if m == u32::MAX {
+        return Err(EscPosError::Forbidden {
+            what: "subnet mask 255.255.255.255 leaves no address for another device",
+        });
+    }
+    // A /31 has neither a network nor a broadcast address.
+    let reserved = |a: u32| m.leading_ones() <= 30 && (a & !m == 0 || a & !m == !m);
+    let (address, router) = (u32::from_be_bytes(ip), u32::from_be_bytes(gateway));
+    if reserved(address) {
+        return Err(EscPosError::Forbidden {
+            what: "the IP address is the network or broadcast address of its subnet",
+        });
+    }
+    let no_device = matches!(gateway[0], 0 | 127 | 224..)
+        || (router & m == address & m && reserved(router));
+    if gateway != [0; 4] && no_device {
+        return Err(EscPosError::Forbidden {
+            what: "the gateway is not a device address (use 0.0.0.0 for no gateway)",
         });
     }
     let mut second = vec![0x1F, 0x69];
@@ -754,6 +799,46 @@ mod tests {
     }
 
     #[test]
+    fn ethernet_static_refuses_addresses_that_cannot_work() {
+        let mask = [255, 255, 255, 0];
+        let gateway = [192, 168, 1, 1];
+        for (ip, mask, gateway) in [
+            ([192, 168, 1, 0], mask, gateway),
+            ([192, 168, 1, 255], mask, gateway),
+            ([192, 168, 1, 5], [255; 4], gateway),
+            ([192, 168, 1, 4], [255, 255, 255, 252], [192, 168, 1, 5]),
+            ([192, 168, 1, 5], mask, [127, 0, 0, 1]),
+            ([192, 168, 1, 5], mask, [255; 4]),
+            ([192, 168, 1, 5], mask, [224, 0, 0, 1]),
+            ([192, 168, 1, 5], mask, [0, 0, 0, 1]),
+            // The broadcast and network address of the printer's own subnet.
+            ([192, 168, 1, 5], mask, [192, 168, 1, 255]),
+            ([192, 168, 1, 5], mask, [192, 168, 1, 0]),
+        ] {
+            assert!(ethernet_static(ip, mask, gateway).is_err(), "{ip:?} {mask:?} {gateway:?}");
+        }
+        for (ip, mask, gateway) in [
+            ([192, 168, 1, 5], mask, [0; 4]),
+            // Of no use, but the printer works inside its subnet.
+            ([192, 168, 1, 5], mask, [10, 0, 0, 1]),
+            // The mask of another subnet is not known.
+            ([192, 168, 1, 5], mask, [10, 0, 0, 255]),
+            // .0 and .255 are ordinary addresses in a larger subnet.
+            ([10, 0, 1, 0], [255, 255, 0, 0], [10, 0, 0, 1]),
+            ([10, 0, 1, 255], [255, 255, 0, 0], [10, 0, 0, 1]),
+            ([10, 0, 0, 0], [255, 255, 255, 254], [10, 0, 0, 1]),
+        ] {
+            assert!(ethernet_static(ip, mask, gateway).is_ok(), "{ip:?} {mask:?} {gateway:?}");
+        }
+        let message = |ip| ethernet_static(ip, mask, gateway).unwrap_err().to_string();
+        assert_eq!(
+            message([127, 0, 0, 1]),
+            "refused: an IP address starting with 127 is a loopback address"
+        );
+        assert_eq!(message([224, 0, 0, 1]), "IP address first octet 224 is outside 1..=223");
+    }
+
+    #[test]
     fn nv_logo_corners() {
         for (index, bit, offset) in [(0, 0x80, 7), (31, 1, 38)] {
             let mut rows = [0; 32];
@@ -848,5 +933,12 @@ mod tests {
         assert!(check_frame(&[0x1F, 0x77]).is_err());
         check_frame(&[0x1F]).unwrap();
         check_frame(&[]).unwrap();
+        // Raw bytes from the user are searched as a whole.
+        for bad in [&[0x1B, 0x40, 0x1F, 0x77, 0x00][..], &[0x0A, 0x1F, 0x77], &[0x1F, 0x77]] {
+            assert!(check_raw(bad).is_err(), "{bad:02X?}");
+        }
+        for good in [&[][..], &[0x1F], &[0x77, 0x1F], &[0x1F, 0x00, 0x77]] {
+            check_raw(good).unwrap();
+        }
     }
 }

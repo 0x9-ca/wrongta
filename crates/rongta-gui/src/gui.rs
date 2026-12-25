@@ -3362,6 +3362,23 @@ impl RongtaGui {
                     changed = Some(SettingValue::Number(value));
                 }
             }
+            Kind::Signed {
+                min,
+                max,
+                step,
+                unit,
+            } => {
+                let mut value = current.as_i32().unwrap_or(0);
+                let old = value;
+                ui.add(
+                    egui::Slider::new(&mut value, min..=max)
+                        .step_by(step.max(1) as f64)
+                        .suffix(format!(" {unit}")),
+                );
+                if value != old {
+                    changed = Some(SettingValue::Signed(value));
+                }
+            }
             Kind::Text { secret, .. } => {
                 // Show the text being typed even while it does not validate
                 // yet (e.g. a half-typed IP address); the setting keeps its
@@ -4556,9 +4573,9 @@ fn setting_rows(app: &App, section: Section) -> Vec<SettingRow> {
         .into_iter()
         .filter(|(id, _, _)| !rongta_settings::in_queue(id))
         .map(|(id, label, value)| match rongta_settings::def(id).map(|d| &d.kind) {
-            Some(&Kind::Number { unit, .. }) if !unit.is_empty() => SettingRow {
+            Some(&(Kind::Number { unit, .. } | Kind::Signed { unit, .. })) if !unit.is_empty() => SettingRow {
                 name: label,
-                value: value.as_u32().unwrap_or(0).to_string(),
+                value: value.to_string(),
                 unit,
             },
             _ => SettingRow {

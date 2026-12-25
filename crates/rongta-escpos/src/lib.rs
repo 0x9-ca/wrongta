@@ -8,8 +8,11 @@ pub mod rp332;
 mod status;
 
 pub use commands::{
-    Align, BarcodeKind, CutMode, EscPos, EscPosError, QrErrorCorrection, COLUMN_BITMAP_MAX_DOTS,
-    QR_MAX_DATA, RASTER_BAND_ROWS, RASTER_MAX_ROWS, RASTER_MAX_WIDTH_BYTES,
+    barcode_width, code128_auto, largest_barcode_width, largest_qr_module, qr_width, Align,
+    BarcodeKind, BarcodeText, BarcodeTextFont, BarcodeTextPosition, CutMode, DrawerPin, EscPos,
+    EscPosError, Pdf417, QrErrorCorrection, SymbolWidth, BARCODE_MAX_WIDTH, BARCODE_MIN_WIDTH,
+    COLUMN_BITMAP_MAX_DOTS, QR_MAX_DATA, QR_MAX_MODULE, RASTER_BAND_ROWS, RASTER_MAX_ROWS,
+    RASTER_MAX_WIDTH_BYTES,
 };
 pub use rp332::{nv_logo_define, NvLogo};
 pub use status::{
