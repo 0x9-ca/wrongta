@@ -438,7 +438,7 @@ mod tests {
     fn a_guessed_driver_is_reported_for_a_new_queue() {
         assert_eq!(unknown_model_warning("Q", &with_model("80Series2")), None);
         let text = unknown_model_warning("Q", &with_model("POS\u{202e}58")).unwrap();
-        assert!(text.contains(r#"The printer model "POS\u{202e}58" is unknown"#), "{text}");
+        assert!(text.contains("The printer model \"POS\u{fffd}58\" is unknown"), "{text}");
         assert!(text.contains(r#""Rongta Receipt 80mm""#), "{text}");
         let text = unknown_model_warning("Q", &printer(None, "i")).unwrap();
         assert!(text.contains("did not report its model"), "{text}");

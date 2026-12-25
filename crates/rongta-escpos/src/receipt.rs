@@ -52,6 +52,7 @@
 //! | `@columns W W ...` | widths for the rows that follow; `@columns auto` ends it |
 //! | `@barcode KIND [height=N] [width=N] [text=none\|above\|below\|both] DATA` | a barcode; kinds are `upc-a`, `upc-e`, `ean13`, `ean8`, `code39`, `itf`, `codabar`, `code93` and `code128` |
 //! | `@qr [size=N] [ec=l\|m\|q\|h] DATA` | a QR code with N dots per module |
+//! | `@pdf417 DATA` | a PDF417 code |
 //! | `@image NAME` | a picture from the caller |
 //! | `@logo N` | the logo stored in the printer in slot N |
 //! | `@feed [N\|Nmm\|Ndots]` | blank lines or blank paper |
@@ -78,8 +79,9 @@
 //! [`Template::render`] returns the bytes; [`crate::render`] can show them
 //! before they are sent. The commands of `@cut`, `@logo` and `@drawer` are
 //! the ones the other parts of this program use. All commands are in Rongta's
-//! manuals. Styles, sizes, barcodes, QR codes, `@beep` and code page selection
-//! have not been tested on the RP332.
+//! manuals, except `@pdf417`, whose command is the common ESC/POS one. Styles,
+//! sizes, barcodes, QR codes, PDF417, `@beep` and code page selection have not
+//! been tested on the RP332.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -88,7 +90,7 @@ use crate::bitmap::Bitmap;
 use crate::codepage::{CodePage, TextEncoder};
 use crate::font::Font;
 use crate::symbols::{symbology, Barcode};
-use crate::{qr, Align, BarcodeKind, CutMode, EscPos, QrErrorCorrection, ESC, GS};
+use crate::{qr, Align, BarcodeKind, CutMode, EscPos, Pdf417, QrErrorCorrection, ESC, GS};
 
 /// Blocks inside blocks.
 const MAX_DEPTH: usize = 8;
@@ -255,6 +257,7 @@ enum Content {
         level: QrErrorCorrection,
         data: Pattern,
     },
+    Pdf417(Pattern),
     Image(Pattern),
     Logo(u8),
     FeedLines(u8),
@@ -450,6 +453,7 @@ impl Content {
         match self {
             Content::Text(p)
             | Content::Image(p)
+            | Content::Pdf417(p)
             | Content::Barcode { data: p, .. }
             | Content::Qr { data: p, .. } => vec![p],
             Content::Row(cells, _) => cells.iter().collect(),
@@ -712,6 +716,10 @@ fn parse_content(name: &str, args: &str, columns: Option<&Vec<Column>>) -> Resul
                 level,
                 data: parse_pattern(data.trim())?,
             }
+        }
+        "pdf417" => {
+            required("data")?;
+            Content::Pdf417(parse_pattern(args)?)
         }
         "image" => {
             required("a name")?;
@@ -1217,6 +1225,13 @@ impl<'a> Writer<'a> {
                 self.out
                     .qr(data, size, *level)
                     .map_err(|e| format!("@qr: {e}"))?;
+            }
+            Content::Pdf417(data) => {
+                let data = scope.expand_exact(data)?;
+                self.send_style(self.style);
+                self.out
+                    .pdf417(data.trim().as_bytes(), &Pdf417::default())
+                    .map_err(|e| format!("@pdf417: {e}"))?;
             }
             Content::Image(name) => {
                 let name = scope.expand(name)?;
@@ -1730,6 +1745,9 @@ mod tests {
         let mut qr = EscPos::new();
         qr.qr(b"a=b", 3, QrErrorCorrection::High).unwrap();
         assert_eq!(body("@qr ec=h size=3 a=b"), qr.as_bytes());
+        let mut pdf417 = EscPos::new();
+        pdf417.pdf417(b"M1 a=b", &Pdf417::default()).unwrap();
+        assert_eq!(body("@pdf417 M1 a=b"), pdf417.as_bytes());
         // 70 digits need 29 modules if the printer packs them and 37 if not.
         // On paper of 576 dots only the first would fit with 16 dots each.
         let digits = "1234567890".repeat(7);
@@ -1847,6 +1865,7 @@ mod tests {
                 "dots, the paper has 576",
             ),
             ("@qr", "no data"),
+            ("@pdf417", "@pdf417"),
             (
                 "@qr size=16 https://example.com/a/very/long/path/to/some/page/of/this/web/site",
                 "dots, the paper has 576",

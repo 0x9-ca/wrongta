@@ -62,7 +62,7 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_MESSAGES: usize = 100;
 
 /// Problem of a file without any known key.
-const NO_SETTINGS: &str = "the file contains no settings";
+pub const NO_SETTINGS: &str = "the file contains no settings";
 
 fn encode_filtered(settings: &PrinterSettings, include_secrets: bool) -> String {
     let mut out = format!("{FORMAT_MARKER}\n\n");

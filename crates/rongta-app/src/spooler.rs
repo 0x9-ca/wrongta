@@ -42,7 +42,7 @@
 #[cfg(any(windows, test))]
 mod policy {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Job {
+    pub(crate) enum Job {
         Finished,
         Paused,
         Stopped,
@@ -65,7 +65,7 @@ mod policy {
         (BLOCKED_DEVQ, "the printer driver cannot print the job"),
     ];
 
-    pub(super) fn classify(status: u32, queue_paused: bool) -> Job {
+    pub(crate) fn classify(status: u32, queue_paused: bool) -> Job {
         const PAUSED: u32 = 0x0001;
         const SPOOLING: u32 = 0x0008;
         const PRINTED: u32 = 0x0080;
@@ -193,6 +193,10 @@ mod policy {
     }
 }
 
+// The document list in `jobs` is tested against the rules of this module.
+#[cfg(test)]
+pub(crate) use policy::{classify, Job as JobClass};
+
 /// The name in `names` that the comma separated port list of a queue has.
 #[cfg(any(windows, test))]
 fn used_port<'a>(ports: &str, names: &'a [String]) -> Option<&'a str> {
@@ -307,6 +311,8 @@ pub fn check_idle(_printer: &rongta_usb::UsbPrinter, _status_only: bool) -> Resu
 /// (name, comma separated port list, job count) of every local queue.
 #[cfg(windows)]
 pub use win::local_queues;
+#[cfg(windows)]
+pub(crate) use win::service_state;
 
 #[cfg(windows)]
 mod win {
@@ -466,7 +472,7 @@ mod win {
         Ok(infos.iter().map(|info| info.Status).collect())
     }
 
-    fn service_state() -> Option<u32> {
+    pub(crate) fn service_state() -> Option<u32> {
         // SAFETY: Null names select the local service manager and its active database.
         let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
         if manager.is_null() {

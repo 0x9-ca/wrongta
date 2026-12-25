@@ -16,11 +16,19 @@ use rongta_escpos::{
 use rongta_settings::{def, PrinterSettings, Section, SettingValue};
 use rongta_usb::{DeviceLock, Transport, UsbPrinter, DEFAULT_TIMEOUT, PORT_PREFIX};
 
+pub mod backup;
+pub mod diagnose;
 pub mod elevate;
+pub mod emulator;
 #[cfg(any(windows, test))]
 pub mod installed;
+pub mod jobs;
+pub mod monitor;
+pub mod net;
 pub mod printer_props;
 pub mod queue;
+pub mod report;
+pub mod sim;
 pub mod spooler;
 pub mod user_files;
 

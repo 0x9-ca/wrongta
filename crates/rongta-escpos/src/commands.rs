@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use crate::{ESC, FS, GS};
+use crate::{codepage, ESC, FS, GS};
 
-mod codepage;
 
 /// Horizontal alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,9 +525,9 @@ pub enum EscPosError {
         expected: char,
         found: char,
     },
-    /// The text has a character that none of the code pages used for printing
-    /// contains (see [`EscPos::text_encoded`]).
-    UnsupportedCharacter { character: char },
+    /// The text has characters that none of the printer's code pages contains
+    /// (see [`EscPos::text_encoded`]).
+    Unprintable(codepage::Unprintable),
     /// A numeric parameter is outside the range allowed by the command.
     OutOfRange {
         what: &'static str,
@@ -572,11 +571,7 @@ impl fmt::Display for EscPosError {
                 "invalid {kind:?} barcode data: the last digit is the check digit and must be \
                  {expected}, not {found}"
             ),
-            EscPosError::UnsupportedCharacter { character } => write!(
-                f,
-                "the character {character:?} (U+{:04X}) is not in the printer's code pages",
-                u32::from(*character)
-            ),
+            EscPosError::Unprintable(unprintable) => unprintable.fmt(f),
             EscPosError::OutOfRange {
                 what,
                 value,
@@ -1043,18 +1038,17 @@ impl EscPos {
 
     /// Print `text` in the printer's code pages.
     ///
-    /// ASCII text gives the same bytes as [`EscPos::text`]. Text with other
-    /// characters first leaves Chinese mode (`FS .`) and selects a code page
-    /// that has all of them (`ESC t`), or changes the page within the text
-    /// when no single one does. Both stay selected until the next `ESC @`.
-    /// Fails with [`EscPosError::UnsupportedCharacter`] when a character is
-    /// in none of the pages, for example Cyrillic or Chinese.
+    /// ASCII text gives the same bytes as [`EscPos::text`]. Other characters
+    /// are encoded by [`codepage::encode_text`], which leaves Chinese mode
+    /// (`FS .`) and selects the code pages they need (`ESC t`). Both stay
+    /// selected until the next `ESC @`. Fails with
+    /// [`EscPosError::Unprintable`] when a character is in none of the pages,
+    /// for example Chinese, or is a control code other than tab and line feed.
     ///
     /// The page numbers are those of Rongta's command set and tool. The
     /// printed characters have not been checked on the RP332.
     pub fn text_encoded(&mut self, text: &str) -> Result<&mut Self, EscPosError> {
-        let encoded = codepage::encode(text)
-            .map_err(|character| EscPosError::UnsupportedCharacter { character })?;
+        let encoded = codepage::encode_text(text).map_err(EscPosError::Unprintable)?;
         self.buf.extend_from_slice(&encoded);
         Ok(self)
     }
@@ -1114,11 +1108,12 @@ impl EscPos {
         self
     }
 
-    /// `GS ! n` - character size, width/height multipliers 1..=8.
+    /// `GS ! n` - character size, width/height multipliers 1..=8. The width
+    /// is in the high half of `n`.
     pub fn size(&mut self, width: u8, height: u8) -> &mut Self {
         let w = width.clamp(1, 8) - 1;
         let h = height.clamp(1, 8) - 1;
-        self.buf.extend_from_slice(&[GS, b'!', (h << 4) | w]);
+        self.buf.extend_from_slice(&[GS, b'!', (w << 4) | h]);
         self
     }
 
@@ -2200,14 +2195,30 @@ mod tests {
     }
 
     #[test]
+    fn size_has_the_width_in_the_high_half() {
+        // Rongta's RP80 command set and ESC/POS agree on this. The two were
+        // swapped up to version 0.4.0.
+        let mut p = EscPos::new();
+        p.size(2, 1).size(1, 2).size(3, 8).size(0, 9);
+        assert_eq!(
+            p.as_bytes(),
+            [GS, b'!', 0x10, GS, b'!', 0x01, GS, b'!', 0x27, GS, b'!', 0x07]
+        );
+        let kinds: Vec<_> = crate::decode::decode(p.as_bytes()).map(|c| c.kind).collect();
+        assert_eq!(kinds[0], crate::decode::Kind::Size { width: 2, height: 1 });
+    }
+
+    #[test]
     fn text_encoded_keeps_ascii_and_reports_unknown_characters() {
         let mut p = EscPos::new();
         p.text_encoded("Total 5\n").unwrap();
         assert_eq!(p.as_bytes(), b"Total 5\n");
-        let error = p.text_encoded("\u{416}").unwrap_err();
-        assert_eq!(p.as_bytes(), b"Total 5\n");
-        assert!(error.to_string().contains("U+0416"), "{error}");
+        for (text, code) in [("\u{e9} \u{4e2d}", "U+4E2D"), ("a\x1B@", "U+001B")] {
+            let error = p.text_encoded(text).unwrap_err();
+            assert_eq!(p.as_bytes(), b"Total 5\n");
+            assert!(error.to_string().contains(code), "{error}");
+        }
         p.text_encoded("\u{e9}").unwrap();
-        assert!(p.as_bytes().ends_with(&[FS, b'.', ESC, b't', 19, 0x82]));
+        assert!(p.as_bytes().ends_with(&[FS, b'.', ESC, b't', 0, 0x82]));
     }
 }

@@ -78,6 +78,7 @@ pub fn accepted_values(def: &SettingDef) -> Option<String> {
         }
         Kind::Number { min, max, unit: "", .. } => Some(format!("Range: {min} to {max}.")),
         Kind::Number { min, max, unit, .. } => Some(format!("Range: {min} to {max} {unit}.")),
+        Kind::Signed { min, max, unit, .. } => Some(format!("Range: {min} to {max} {unit}.")),
         _ => None,
     }
 }
@@ -131,6 +132,7 @@ pub fn check_value(def: &SettingDef, text: &str) -> Result<SettingValue, String>
             Kind::Toggle => error.contains("on/off"),
             Kind::Enum(choices) => choices.iter().all(|c| error.contains(c.label)),
             Kind::Number { max, .. } => error.contains(&max.to_string()),
+            Kind::Signed { max, .. } => error.contains(&max.to_string()),
             _ => true,
         };
         match accepted_values(def).filter(|_| !complete) {
