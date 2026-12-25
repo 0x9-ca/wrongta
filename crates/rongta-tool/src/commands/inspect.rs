@@ -1,11 +1,13 @@
 //! `decode` and `render`: printer data without a printer.
 
+use rongta_escpos::qr_content::holds_password;
+
 use crate::cli::{DataSource, RenderArgs};
 use crate::drawing::{draw, png};
 use crate::error::{Failure, Outcome};
 use crate::files;
 use crate::json::object;
-use crate::listing::{self, holds_password, Passwords};
+use crate::listing::{self, Passwords};
 use crate::output::{self, out};
 use crate::safety::mention;
 

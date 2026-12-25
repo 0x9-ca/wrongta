@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Read};
 
 use clap::ValueEnum;
-use rongta_escpos::qr_content::{self, Contact, WifiSecurity};
+use rongta_escpos::qr_content::{self, holds_password, Contact, WifiSecurity};
 use rongta_escpos::receipt::{Data, Options, Template, TemplateError};
 use rongta_escpos::{Align, Bitmap, CutMode, EscPos, Pdf417, GS};
 use rongta_image::{logo, Fit, ImageOptions, RasterWarning, Rotation};
@@ -22,7 +22,6 @@ use crate::drawing;
 use crate::error::Outcome;
 use crate::files;
 use crate::json::object;
-use crate::listing::holds_password;
 use crate::output::{self, detail, note, warning};
 use crate::target::Target;
 

@@ -120,6 +120,16 @@ fn is_hex(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether printer data or text has the password of a Wi-Fi network, so that
+/// it must not be shown or logged without being asked for. The password
+/// follows the start of such a code in plain text, and phones take it in any
+/// case.
+pub fn holds_password(data: &[u8]) -> bool {
+    const START: &[u8] = b"WIFI:";
+    let mut parts = data.windows(START.len());
+    parts.any(|part| part.eq_ignore_ascii_case(START))
+}
+
 fn wifi_escape(text: &str) -> String {
     escape(text, &['\\', ';', ',', ':', '"'])
 }
@@ -322,6 +332,15 @@ pub fn contact(contact: &Contact<'_>) -> Result<String, ContentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wifi_password_is_noticed_in_any_case() {
+        let code = wifi("Cafe", WifiSecurity::Wpa("espresso"), false).unwrap();
+        for text in [code.to_lowercase(), code] {
+            assert!(holds_password(format!("\x1b@{text}\n").as_bytes()));
+        }
+        assert!(!holds_password(b"\x1b@Wi-Fi\n"));
+    }
 
     #[test]
     fn wifi_escapes_and_checks() {

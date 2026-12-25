@@ -2,19 +2,10 @@
 
 use rongta_escpos::decode::{decode, Command};
 use rongta_escpos::guard::{inspect, Policy};
+use rongta_escpos::qr_content::holds_password;
 
 use crate::json::{object, Json};
 use crate::output::{self, out};
-
-/// Start of the text in a QR code that opens a Wi-Fi network. The password
-/// follows in plain text.
-const WIFI: &[u8] = b"WIFI:";
-
-/// Whether `data` has the password of a Wi-Fi network, so that it must not
-/// be shown or logged without being asked for.
-pub(crate) fn holds_password(data: &[u8]) -> bool {
-    data.windows(WIFI.len()).any(|part| part == WIFI)
-}
 
 /// How to print codes that hold a password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +89,6 @@ mod tests {
         // In the text of a receipt as well.
         esc.line("WIFI:T:WPA;S:Cafe;P:espresso;;");
         let data = esc.into_bytes();
-        assert!(holds_password(&data));
         let shown = |passwords| -> String {
             decode(&data)
                 .map(|command| {
@@ -109,6 +99,5 @@ mod tests {
         };
         assert!(shown(Passwords::Show).contains("espresso"));
         assert!(!shown(Passwords::Hide).contains("espresso"));
-        assert!(!holds_password(b"\x1b@Wi-Fi\n"));
     }
 }

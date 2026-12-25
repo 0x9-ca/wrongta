@@ -10,12 +10,13 @@ use rongta_app::emulator::{CloseReason, Emulator, EmulatorEvent, EmulatorOptions
 use rongta_app::user_files::{new_file, Readers};
 use rongta_escpos::decode::{decode, Kind, RealTime};
 use rongta_escpos::guard::inspect;
+use rongta_escpos::qr_content::holds_password;
 
 use crate::cli::EmulateArgs;
 use crate::drawing::{draw_quietly, png};
 use crate::error::{Failure, Outcome};
 use crate::json::object;
-use crate::listing::{findings_json, holds_password, policy_name};
+use crate::listing::{findings_json, policy_name};
 use crate::output::{self, detail, out, warning};
 
 /// Documents that wait until the earlier ones are saved. The senders wait

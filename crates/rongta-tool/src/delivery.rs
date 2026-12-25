@@ -3,12 +3,13 @@
 
 use rongta_app::sim::{demo_printers, Sim, SimBackend, SimState};
 use rongta_app::{default_settings_dir, App, Backend};
+use rongta_escpos::qr_content::holds_password;
 
 use crate::cli::{Cli, SendOptions};
 use crate::error::Outcome;
 use crate::files;
 use crate::json::object;
-use crate::listing::{self, holds_password, Passwords};
+use crate::listing::{self, Passwords};
 use crate::output::{self, note};
 use crate::safety::{check_data, judge};
 use crate::target::{Device, Target};
