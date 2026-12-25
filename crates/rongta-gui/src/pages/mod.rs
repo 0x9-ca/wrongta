@@ -8,7 +8,10 @@
 // Until the window shows a page, its public items have no caller.
 #![allow(dead_code)]
 
+pub(crate) mod codes;
 pub(crate) mod preview;
+pub(crate) mod raw;
+pub(crate) mod text;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -143,11 +146,397 @@ impl Visits {
     }
 }
 
+/// From this width on, [`split`] puts the side part beside the controls.
+const SIDE_BY_SIDE: f32 = 720.0;
+
+/// Whether [`split`] has room for two columns here.
+pub(crate) fn side_by_side(ui: &egui::Ui) -> bool {
+    ui.available_width() >= SIDE_BY_SIDE
+}
+
+/// Lay out a page: the controls and a side part, usually the preview. In a
+/// wide area they stand side by side and scroll on their own. In a narrow one,
+/// or at a large text size, the side part follows under the controls and both
+/// scroll together.
+pub(crate) fn split<S>(
+    ui: &mut egui::Ui,
+    page: &str,
+    state: &mut S,
+    controls: impl FnOnce(&mut egui::Ui, &mut S),
+    side: impl FnOnce(&mut egui::Ui, &mut S),
+) {
+    const GAP: f32 = 16.0;
+    // The scroll bar lies over this margin and not over the controls.
+    let margin = egui::Margin { right: 12, ..egui::Margin::ZERO };
+    let scroll = |ui: &mut egui::Ui, part: &str, contents: &mut dyn FnMut(&mut egui::Ui)| {
+        egui::ScrollArea::vertical().id_salt((page, part)).auto_shrink([false, false]).show(
+            ui,
+            |ui| egui::Frame::new().inner_margin(margin).show(ui, |ui| contents(ui)),
+        );
+    };
+    let (mut controls, mut side) = (Some(controls), Some(side));
+    let room = ui.available_rect_before_wrap();
+    if !side_by_side(ui) {
+        scroll(ui, "page", &mut |ui| {
+            if let Some(controls) = controls.take() {
+                controls(ui, state);
+            }
+            ui.add_space(GAP);
+            if let Some(side) = side.take() {
+                side(ui, state);
+            }
+        });
+        return;
+    }
+    let (left, right) = room.split_left_right_at_fraction(0.55);
+    let left = left.with_max_x(left.max.x - GAP);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+        scroll(ui, "controls", &mut |ui| {
+            if let Some(controls) = controls.take() {
+                controls(ui, state);
+            }
+        });
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+        scroll(ui, "side", &mut |ui| {
+            if let Some(side) = side.take() {
+                side(ui, state);
+            }
+        });
+    });
+}
+
+/// A control with its name in front. In a wrapping row both move to the next
+/// line together, and a screen reader reads the name with the control.
+pub(crate) fn labelled(
+    ui: &mut egui::Ui,
+    name: &str,
+    control: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    // A row that wraps does not know the width of what comes next, so this
+    // remembers it from the last time.
+    let id = ui.scope_id().with(("labelled", name));
+    let last: Option<f32> = ui.data(|d| d.get_temp(id));
+    let in_line = ui.cursor().min.x > ui.max_rect().min.x + 1.0;
+    if in_line && last.is_some_and(|w| w > ui.available_size_before_wrap().x) {
+        ui.end_row();
+    }
+    let shown = ui.horizontal(|ui| {
+        let label = ui.label(name);
+        control(ui).labelled_by(label.id)
+    });
+    let width = shown.response.rect.width();
+    if last.is_none_or(|w| (w - width).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        ui.ctx().request_discard("a control has a new width");
+    }
+    shown.inner
+}
+
+/// A drop-down list with its name in front.
+pub(crate) fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> egui::Response {
+    let shown = options.iter().find(|(v, _)| v == value).map_or("", |(_, text)| *text);
+    labelled(ui, name, |ui| {
+        let mut changed = false;
+        let mut response = egui::ComboBox::from_id_salt(name)
+            .selected_text(shown)
+            // Room for a list without scrolling where the window has it.
+            .height(ui.ctx().content_rect().height() * 0.45)
+            .show_ui(ui, |ui| {
+                for (option, text) in options {
+                    changed |= ui.selectable_value(value, *option, *text).changed();
+                }
+            })
+            .response;
+        if changed {
+            response.mark_changed();
+        }
+        response
+    })
+}
+
+/// The main button of a page, in the look of the window's save buttons.
+pub(crate) fn main_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let text = egui::RichText::new(text).strong().color(egui::Color32::WHITE);
+    egui::Button::new(text).fill(ui.visuals().selection.bg_fill)
+}
+
+/// Add a button that sends something to the printer. It is off while the
+/// printer cannot take it or the page has a `problem`, and says why. True when
+/// it was pressed.
+pub(crate) fn send_button(
+    ui: &mut egui::Ui,
+    env: &PageEnv,
+    button: egui::Button<'_>,
+    problem: Option<&str>,
+) -> bool {
+    let reason = match problem {
+        _ if env.printer.is_none() => "Select a printer in the list first.",
+        _ if !env.ready => "The printer is busy with another operation.",
+        Some(problem) => problem,
+        None => "",
+    };
+    ui.add_enabled(reason.is_empty(), button).on_disabled_hover_text(reason).clicked()
+}
+
+/// A path as the user typed or pasted it, without the quotes that Explorer's
+/// "Copy as path" puts around it.
+pub(crate) fn typed_path(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).trim()
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     //! Helpers for the tests of the pages.
 
     use super::*;
+
+    /// A widget as a screen reader gets it.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Widget {
+        pub(crate) role: egui::Role,
+        /// Its text or, for a control with a label in front, that label.
+        pub(crate) name: String,
+        pub(crate) value: String,
+        pub(crate) rect: egui::Rect,
+        pub(crate) enabled: bool,
+    }
+
+    /// Uses a page like a person does: finds widgets by name, clicks and
+    /// types. The window is as tall as needed, so nothing has to be scrolled.
+    pub(crate) struct User {
+        pub(crate) ctx: egui::Context,
+        pub(crate) size: egui::Vec2,
+    }
+
+    impl User {
+        pub(crate) fn new(width: f32, height: f32) -> Self {
+            use egui::{FontFamily, FontId, TextStyle};
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            // The sizes of the window (docs/ui-readability.md), larger than
+            // those of egui.
+            ctx.all_styles_mut(|style| {
+                for (name, size) in [
+                    (TextStyle::Small, 12.0),
+                    (TextStyle::Body, 14.0),
+                    (TextStyle::Button, 14.0),
+                    (TextStyle::Heading, 20.0),
+                ] {
+                    style.text_styles.insert(name, FontId::new(size, FontFamily::Proportional));
+                }
+                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            });
+            User { ctx, size: egui::vec2(width, height) }
+        }
+
+        /// Draw one frame. Unlike [`draw`], this keeps the actions of every
+        /// pass: input arrives in the first one only.
+        pub(crate) fn frame(
+            &self,
+            mut input: egui::RawInput,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) -> (Vec<PageAction>, Vec<Widget>) {
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size));
+            let mut actions = Vec::new();
+            let mut output = self.ctx.run_ui(input, |ui| actions.extend(page(ui)));
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.expect("accesskit is on");
+            let text = |node: &egui::accesskit::Node| {
+                node.label().or(node.value()).unwrap_or_default().to_string()
+            };
+            let widgets = update.nodes.iter().filter_map(|(_, node)| {
+                // The lines inside a text are no widgets.
+                let bounds = node.bounds().filter(|_| node.role() != egui::Role::TextRun)?;
+                let labels: Vec<String> = node
+                    .labelled_by()
+                    .iter()
+                    .filter_map(|id| update.nodes.iter().find(|(other, _)| other == id))
+                    .map(|(_, label)| text(label))
+                    .collect();
+                let name = if labels.is_empty() { text(node) } else { labels.join(" ") };
+                Some(Widget {
+                    role: node.role(),
+                    name,
+                    value: node.value().unwrap_or_default().to_string(),
+                    rect: egui::Rect::from_min_max(
+                        egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                        egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                    ),
+                    enabled: !node.is_disabled(),
+                })
+            });
+            (actions, widgets.collect())
+        }
+
+        /// What the page shows now.
+        pub(crate) fn look(
+            &self,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) -> Vec<Widget> {
+            self.frame(egui::RawInput::default(), page).1
+        }
+
+        /// The control with this name; labels only if there is no control.
+        pub(crate) fn find(
+            &self,
+            name: &str,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) -> Option<Widget> {
+            let mut widgets = self.look(page);
+            widgets.retain(|w| w.name == name);
+            let control = widgets.iter().position(|w| w.role != egui::Role::Label);
+            (!widgets.is_empty()).then(|| widgets.swap_remove(control.unwrap_or(0)))
+        }
+
+        /// Click the control with this name, which has to be there and on.
+        pub(crate) fn click(
+            &self,
+            name: &str,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) -> Vec<PageAction> {
+            let Some(widget) = self.find(name, page) else {
+                let names: Vec<String> = self.look(page).into_iter().map(|w| w.name).collect();
+                panic!("there is no {name:?} in {names:?}");
+            };
+            assert!(widget.enabled, "{name:?} is off");
+            let pos = widget.rect.center();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, self.size);
+            assert!(window.contains(pos), "{name:?} is outside the window at {pos}");
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut actions = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+                vec![egui::Event::PointerGone],
+            ] {
+                let input = egui::RawInput { events, ..Default::default() };
+                actions.extend(self.frame(input, page).0);
+            }
+            actions
+        }
+
+        /// Replace the text of the field with this name.
+        pub(crate) fn fill(
+            &self,
+            name: &str,
+            text: &str,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) {
+            self.click(name, page);
+            let modifiers = egui::Modifiers::COMMAND;
+            let select_all = egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let input = egui::RawInput { events: vec![select_all], ..Default::default() };
+            self.frame(input, page);
+            // Pasting nothing would leave the old text.
+            let change = if text.is_empty() {
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            } else {
+                egui::Event::Paste(text.into())
+            };
+            self.frame(egui::RawInput { events: vec![change], ..Default::default() }, page);
+        }
+
+        /// Open the drop-down list `name` and take `option`.
+        pub(crate) fn choose(
+            &self,
+            name: &str,
+            option: &str,
+            page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+        ) {
+            self.click(name, page);
+            self.click(option, page);
+        }
+    }
+
+    /// A printer and the rest of an environment in which everything can be
+    /// sent.
+    pub(crate) struct Fixture {
+        pub(crate) printer: UsbPrinter,
+        pub(crate) settings: PrinterSettings,
+        pub(crate) width_dots: u16,
+    }
+
+    impl Default for Fixture {
+        fn default() -> Self {
+            Fixture {
+                printer: rongta_app::sim::demo_printers().swap_remove(0),
+                settings: PrinterSettings::default(),
+                width_dots: 576,
+            }
+        }
+    }
+
+    impl Fixture {
+        pub(crate) fn env(&self) -> PageEnv<'_> {
+            PageEnv {
+                printer: Some(&self.printer),
+                printer_name: "Demo printer",
+                ready: true,
+                settings: &self.settings,
+                width_dots: self.width_dots,
+                settings_dir: Path::new("."),
+                demo: true,
+                synchronous: true,
+            }
+        }
+    }
+
+    /// The bytes of the only action, which has to be a print.
+    pub(crate) fn sent(actions: &[PageAction]) -> (&str, &[u8], bool) {
+        match actions {
+            [PageAction::Send { label, data, private }] => (label, data, *private),
+            other => panic!("expected one print, got {other:?}"),
+        }
+    }
+
+    /// Every control of the page lies inside the width of the window at the
+    /// sizes the page has to work with: a wide window, an area of 620 points,
+    /// and that area with the text twice as large. What is below the lower
+    /// edge can be scrolled to, what is beside the right one cannot.
+    pub(crate) fn assert_nothing_is_cut_off(
+        page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
+    ) {
+        for width in [1100.0, 720.0, 620.0, 310.0] {
+            let user = User::new(width, 560.0);
+            user.look(page);
+            let widgets = user.look(page);
+            assert!(widgets.iter().any(|w| w.role == egui::Role::Button));
+            for w in widgets {
+                assert!(
+                    w.rect.min.x >= -0.5 && w.rect.max.x <= width + 0.5,
+                    "{:?} {:?} takes {:?} of {width}",
+                    w.role,
+                    w.name,
+                    w.rect.x_range(),
+                );
+            }
+        }
+    }
 
     /// Draw `page` once in a window of `size` and return what it asked for.
     pub(crate) fn draw(
@@ -319,6 +708,36 @@ mod tests {
             });
         }
         assert_eq!(opened, [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_pasted_path_loses_its_quotes() {
+        assert_eq!(typed_path(" \"C:\\My files\\a.bin\" "), "C:\\My files\\a.bin");
+        assert_eq!(typed_path("/tmp/a.bin\n"), "/tmp/a.bin");
+        assert_eq!(typed_path("\"open"), "\"open");
+        assert_eq!(typed_path("\""), "\"");
+    }
+
+    /// The row wraps before a control that no longer fits, and a control that
+    /// is wider than the whole row does not leave an empty row.
+    #[test]
+    fn a_name_and_its_control_wrap_together() {
+        let user = testing::User::new(260.0, 400.0);
+        let (mut a, mut b) = (0, 0);
+        let mut page = |ui: &mut egui::Ui| {
+            ui.horizontal_wrapped(|ui| {
+                choice(ui, "First", &mut a, &[(0, "one")]);
+                choice(ui, "Second", &mut b, &[(0, "one"), (1, "two")]);
+            });
+            Vec::new()
+        };
+        let first = user.find("First", &mut page).unwrap();
+        let second = user.find("Second", &mut page).unwrap();
+        assert!(second.rect.min.y >= first.rect.max.y, "{first:?} {second:?}");
+        assert!(second.rect.max.x <= 260.0, "{second:?}");
+        assert!(second.rect.min.y - first.rect.max.y < 20.0, "{first:?} {second:?}");
+        user.choose("Second", "two", &mut page);
+        assert_eq!(b, 1);
     }
 
     #[test]
