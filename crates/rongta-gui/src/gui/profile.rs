@@ -50,7 +50,11 @@ impl RongtaGui {
         {
             self.pending_group = None;
         }
-        self.app.set_setting(id, value)
+        self.app.set_setting(id, value).map_err(|e| {
+            // The library names the setting as a settings file does.
+            let label = rongta_settings::def(id).map_or(id, |def| def.label);
+            e.replacen(id, label, 1)
+        })
     }
 
     pub(super) fn group_valid(&self, group: rongta_settings::ConfigGroup) -> bool {

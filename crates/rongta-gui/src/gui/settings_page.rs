@@ -909,7 +909,7 @@ impl RongtaGui {
         }
         if let Some(value) = changed {
             if let Err(e) = self.edit_setting(def.id, value) {
-                self.report_error(format!("{}: {e}", def.label));
+                self.report_error(e);
             }
         }
     }
@@ -1461,9 +1461,9 @@ mod tests {
         };
         let before = gui.app.settings.get(def.id).cloned();
         let err = gui
-            .app
-            .set_setting(def.id, SettingValue::Text("192.168.".into()));
-        assert!(err.is_err());
+            .edit_setting(def.id, SettingValue::Text("192.168.".into()))
+            .unwrap_err();
+        assert!(err.starts_with(def.label) && !err.contains(def.id), "{err}");
         assert_eq!(gui.app.settings.get(def.id).cloned(), before);
         gui.text_edits.clear();
     }
