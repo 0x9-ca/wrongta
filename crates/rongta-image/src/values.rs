@@ -10,6 +10,13 @@ use std::path::Path;
 
 use serde_json::Value;
 
+/// Largest file with values.
+pub const MAX_FILE: u64 = 4 << 20;
+/// Most receipts of one run, and the most bytes they may take together. A
+/// wrong file must not use up the paper of the shop.
+pub const MAX_RECEIPTS: usize = 500;
+pub const MAX_RECEIPT_BYTES: usize = 64 << 20;
+
 /// The values of a receipt or of a row in a list, by name.
 pub type Values = BTreeMap<String, String>;
 

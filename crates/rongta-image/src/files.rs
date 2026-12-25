@@ -1,9 +1,13 @@
 //! Files that a user has for receipts: text as Windows programs write it, and
 //! the pictures that a template names.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use rongta_escpos::codepage::CodePage;
+use rongta_escpos::Bitmap;
+
+use crate::options::ImageOptions;
 
 /// The text of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,10 +79,50 @@ fn windows_1252(data: &[u8]) -> String {
     lines.join("\r")
 }
 
+/// Pictures that a run or a preview has read already. All receipts of a run
+/// get the same one, also when the file changes meanwhile.
+#[derive(Default)]
+pub struct Pictures(BTreeMap<(String, u16), Bitmap>);
+
+impl Pictures {
+    /// A table can name another picture in every row.
+    const MOST: usize = 100;
+
+    /// The picture `name` in `folder` (see [`picture`]) for paper with
+    /// `width` dots. `read` makes dots of a file.
+    pub fn get(
+        &mut self,
+        folder: &Path,
+        name: &str,
+        width: u16,
+        read: impl FnOnce(&str, &ImageOptions) -> Result<Bitmap, String>,
+    ) -> Result<Bitmap, String> {
+        let key = (name.to_string(), width);
+        if let Some(known) = self.0.get(&key) {
+            return Ok(known.clone());
+        }
+        let path = picture(folder, name)?;
+        let path = path
+            .to_str()
+            .ok_or("the path of the picture cannot be read")?;
+        let dots = read(path, &ImageOptions::for_dots(width.into()))?;
+        if self.0.len() >= Self::MOST {
+            self.0.clear();
+        }
+        self.0.insert(key, dots.clone());
+        Ok(dots)
+    }
+
+    /// Read the files again.
+    pub fn forget(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// The path of the picture `name` in `folder` or below it. The name can come
 /// from a table that somebody else has written, so it must not lead to any
 /// other file, also not through a link.
-pub fn picture(folder: &Path, name: &str) -> Result<PathBuf, String> {
+fn picture(folder: &Path, name: &str) -> Result<PathBuf, String> {
     let outside = || {
         format!(
             "\"{name}\" is not the name of a picture in {} or in a folder below it",

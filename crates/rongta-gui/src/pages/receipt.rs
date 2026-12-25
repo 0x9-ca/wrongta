@@ -20,8 +20,8 @@ use rongta_app::user_files::{self, Readers, WriteMode};
 use rongta_escpos::receipt::{Data, Options, Receipt, Template, TemplateError};
 use rongta_escpos::render::{self, render};
 use rongta_escpos::Bitmap;
-use rongta_image::values::{Table, Values};
-use rongta_image::{files, logo, ImageOptions};
+use rongta_image::values::{self, Table, Values, MAX_RECEIPTS, MAX_RECEIPT_BYTES};
+use rongta_image::{files, logo};
 
 use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
@@ -32,16 +32,10 @@ use super::{
 
 /// Largest design file. The template language has the same limit.
 const MAX_DESIGN: u64 = 1 << 20;
-/// Largest file with a table, and its most rows.
-const MAX_TABLE: u64 = 4 << 20;
+/// Most rows of a table.
 const MAX_ROWS: usize = 10_000;
-/// Most receipts of one run, and the most bytes they may take together.
-const MAX_RUN: usize = 500;
-const MAX_RUN_BYTES: usize = 64 << 20;
 /// More receipts than this are printed only after a question.
 const ASK_ABOVE: usize = 5;
-/// Pictures kept in memory. A table can name another one in every row.
-const MAX_PICTURES: usize = 100;
 
 const BLOCKED: &str = "Wrongta is running as administrator, so it cannot open or save designs or \
                        read their pictures. They are kept in a folder that other programs of this \
@@ -337,7 +331,7 @@ fn read_text(path: &Path, max: u64) -> Result<String, String> {
 struct Pictures {
     /// `None` while the program must not read the user's files.
     dir: Option<PathBuf>,
-    known: Arc<Mutex<BTreeMap<(String, u16), Bitmap>>>,
+    known: Arc<Mutex<files::Pictures>>,
 }
 
 impl Pictures {
@@ -346,22 +340,13 @@ impl Pictures {
             .dir
             .as_ref()
             .ok_or("pictures cannot be read as administrator")?;
-        let key = (name.to_string(), width);
-        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(picture) = known.get(&key) {
-            return Ok(picture.clone());
-        }
-        let path = files::picture(dir, name)?;
-        let path = path
-            .to_str()
-            .ok_or("the path of the picture cannot be read")?;
-        let raster = logo::convert(&logo::load(path)?, &ImageOptions::for_dots(width.into()))?;
-        let picture = raster.into_bitmap()?;
-        if known.len() >= MAX_PICTURES {
-            known.clear();
-        }
-        known.insert(key, picture.clone());
-        Ok(picture)
+        self.lock().get(dir, name, width, |path, options| {
+            logo::convert(&logo::load(path)?, options)?.into_bitmap()
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, files::Pictures> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -532,7 +517,7 @@ fn build_run(
         }
         run.opens_drawer |= receipt.opens_drawer;
         total += receipt.bytes.len();
-        if total > MAX_RUN_BYTES {
+        if total > MAX_RECEIPT_BYTES {
             return Err("These receipts are too large for one run. Print fewer at a time.".into());
         }
         run.receipts.push(receipt.bytes);
@@ -923,7 +908,7 @@ impl ReceiptPage {
                 part.unwrap_or_default().to_string_lossy().into_owned()
             };
             Ok(if table {
-                let table = Table::parse(&read_text(&path, MAX_TABLE)?).map_err(|e| sentence(&e))?;
+                let table = Table::parse(&read_text(&path, values::MAX_FILE)?).map_err(|e| sentence(&e))?;
                 if table.rows.len() > MAX_ROWS {
                     return Err(format!("The file has more than {MAX_ROWS} rows."));
                 }
@@ -953,7 +938,7 @@ impl ReceiptPage {
                 Some(Ok(Opened::Table(name, table))) => {
                     self.table_name = name;
                     self.from = 1;
-                    self.to = table.rows.len().min(MAX_RUN);
+                    self.to = table.rows.len().min(MAX_RECEIPTS);
                     self.table = Some(table);
                     self.message = None;
                 }
@@ -1163,12 +1148,7 @@ impl ReceiptPage {
         if self.text.contains("@image") {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Read the pictures again").clicked() {
-                    let mut known = self
-                        .pictures
-                        .known
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    known.clear();
+                    self.pictures.lock().forget();
                     self.pictures_read += 1;
                 }
                 if let Some(dir) = &self.pictures.dir {
@@ -1410,8 +1390,8 @@ impl ReceiptPage {
             if self.from > self.to {
                 return Some("The first row is behind the last one.".into());
             }
-            if self.to - self.from >= MAX_RUN {
-                return Some(format!("Choose at most {MAX_RUN} rows for one run."));
+            if self.to - self.from >= MAX_RECEIPTS {
+                return Some(format!("Choose at most {MAX_RECEIPTS} rows for one run."));
             }
         } else if let Some(name) = self.counted() {
             let value = self.values.get(name).map_or("", String::as_str);
@@ -1466,7 +1446,7 @@ impl ReceiptPage {
             let fields = self.plain_fields();
             ui.horizontal_wrapped(|ui| {
                 labelled(ui, "Copies", |ui| {
-                    ui.add(egui::DragValue::new(&mut self.copies).range(1..=MAX_RUN))
+                    ui.add(egui::DragValue::new(&mut self.copies).range(1..=MAX_RECEIPTS))
                 });
                 // As in the design, so that they differ from the fields.
                 let names: Vec<String> = fields
@@ -2086,10 +2066,10 @@ mod tests {
         let mut desk = Desk::new("limit");
         desk.choose("Design", "Queue ticket (example)");
         let rows = |n: usize| format!("number\n{}", "7\n".repeat(n)).into_bytes();
-        desk.drop_file("t.csv", &rows(MAX_RUN + 1));
+        desk.drop_file("t.csv", &rows(MAX_RECEIPTS + 1));
         // The first rows are chosen, and more at a time are refused.
         assert!(desk.is_on("Print 500 receipts"));
-        desk.page.to = MAX_RUN + 1;
+        desk.page.to = MAX_RECEIPTS + 1;
         desk.shows("Choose at most 500 rows for one run.");
         assert!(!desk.is_on("Print 501 receipts"));
         desk.page.to = 6;

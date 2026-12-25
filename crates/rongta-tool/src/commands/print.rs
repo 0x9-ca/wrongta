@@ -1,13 +1,13 @@
 //! `print`: receipts from a template and a file with values. `examples`:
 //! templates to start with.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rongta_escpos::receipt::{Data, Receipt, Template};
-use rongta_escpos::Bitmap;
-use rongta_image::values::{self, find, is_shortened, Record, Values};
-use rongta_image::ImageOptions;
+use rongta_image::files::Pictures;
+use rongta_image::values::{
+    self, find, is_shortened, Record, Values, MAX_RECEIPTS, MAX_RECEIPT_BYTES,
+};
 
 use super::layout;
 use crate::ask::{consent, consent_by_option};
@@ -22,14 +22,6 @@ use crate::target::Target;
 
 /// Largest template. The template language has the same limit.
 const MAX_TEMPLATE: u64 = 1 << 20;
-/// Largest file with values.
-const MAX_VALUES: u64 = 4 << 20;
-/// Most receipts of one run, and the most bytes they may take together. A
-/// wrong file must not use up the paper of the shop.
-const MAX_RECEIPTS: usize = 500;
-const MAX_BYTES: usize = 64 << 20;
-/// Pictures kept in memory. A table can name another one in every row.
-const MAX_PICTURES: usize = 100;
 
 /// The files of docs/examples.
 const EXAMPLES: [(&str, &str); 5] = [
@@ -157,7 +149,7 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
     let (source, records) = match &args.data {
         Some(file) => {
             let name = files::source_name(file);
-            let records = values::records(file, &files::read_receipt_text(file, MAX_VALUES)?)
+            let records = values::records(file, &files::read_receipt_text(file, values::MAX_FILE)?)
                 .map_err(|e| format!("cannot use {name}: {e}"))?;
             (name, records)
         }
@@ -166,7 +158,8 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
     let several = records.len() > 1;
     let chosen = choose(records, args.rows)?;
     let options = args.characters.options(&args.paper);
-    let mut pictures = Pictures::new(&args.template);
+    let folder = picture_folder(&args.template);
+    let mut pictures = Pictures::default();
     let mut receipts = Vec::with_capacity(chosen.len());
     let mut bytes = 0;
     for (row, record) in chosen {
@@ -179,14 +172,19 @@ fn build(args: &PrintArgs, template: &Template, set: &Values) -> Outcome<Vec<(us
             .map_err(|e| format!("{place}{e}"))?;
         let receipt = template
             .render(&data, &options, &mut |name, width| {
-                pictures.get(name, width)
+                let folder = folder
+                    .as_deref()
+                    .ok_or("a template from stdin has no folder to take pictures from")?;
+                pictures.get(folder, name, width, |path, options| {
+                    layout::dots(path, options).map_err(|failure| failure.message)
+                })
             })
             .map_err(|e| format!("{place}{}, {e}", files::source_name(&args.template)))?;
         for warning in &receipt.warnings {
             warning!("{place}template {warning}");
         }
         bytes += receipt.bytes.len();
-        if bytes > MAX_BYTES {
+        if bytes > MAX_RECEIPT_BYTES {
             return Err("the receipts are too large for one run. Choose fewer with --rows".into());
         }
         receipts.push((row, receipt));
@@ -282,48 +280,19 @@ fn choose(records: Vec<Record>, rows: Option<RowRange>) -> Outcome<Vec<(usize, R
     Ok((1..).zip(records).skip(from - 1).take(chosen).collect())
 }
 
-/// The pictures of `@image`, from the folder of the template or below it.
-struct Pictures {
-    /// `None` for a template from stdin.
-    folder: Option<PathBuf>,
-    known: BTreeMap<String, Bitmap>,
-}
-
-impl Pictures {
-    fn new(template: &str) -> Self {
-        let folder = (template != "-").then(|| match Path::new(template).parent() {
-            Some(folder) if folder != Path::new("") => folder.to_path_buf(),
-            _ => PathBuf::from("."),
-        });
-        Pictures {
-            folder,
-            known: BTreeMap::new(),
-        }
-    }
-
-    fn get(&mut self, name: &str, width: u16) -> Result<Bitmap, String> {
-        if let Some(picture) = self.known.get(name) {
-            return Ok(picture.clone());
-        }
-        let folder = self
-            .folder
-            .as_deref()
-            .ok_or("a template from stdin has no folder to take pictures from")?;
-        let path = rongta_image::files::picture(folder, name)?;
-        let path = path.to_str().ok_or("the path cannot be read as text")?;
-        let options = ImageOptions::for_dots(width.into());
-        let picture = layout::dots(path, &options).map_err(|failure| failure.message)?;
-        if self.known.len() >= MAX_PICTURES {
-            self.known.clear();
-        }
-        self.known.insert(name.into(), picture.clone());
-        Ok(picture)
-    }
+/// Where the pictures of `@image` are: beside the template or below it. A
+/// template from stdin has no folder.
+fn picture_folder(template: &str) -> Option<PathBuf> {
+    (template != "-").then(|| match Path::new(template).parent() {
+        Some(folder) if folder != Path::new("") => folder.to_path_buf(),
+        _ => PathBuf::from("."),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn rows_are_chosen_and_limited() {
