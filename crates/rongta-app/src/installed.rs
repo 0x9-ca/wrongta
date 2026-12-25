@@ -43,7 +43,7 @@ fn ace_grants_untrusted_write(ace_type: u8, ace_flags: u8, mask: u32, sid: Optio
 #[cfg(windows)]
 pub(crate) use win::{checked_tool, Installed};
 #[cfg(windows)]
-pub use win::launch_gui;
+pub use win::{launch_gui, launch_gui_for};
 
 #[cfg(windows)]
 mod win {
@@ -374,10 +374,16 @@ mod win {
     }
 
     pub fn launch_gui() -> Result<(), String> {
+        launch_gui_for(None)
+    }
+
+    /// [`launch_gui`] with the printer of `port` selected (`--port`).
+    pub fn launch_gui_for(port: Option<&str>) -> Result<(), String> {
+        let arguments = super::gui_arguments(port)?;
         let installed = checked(Program::Gui)?;
         let Installed { dir, exe, .. } = &installed;
         let application = wide(exe);
-        let mut command_line = wide(&format!("\"{exe}\""));
+        let mut command_line = wide(&format!("\"{exe}\"{arguments}"));
         let directory = wide(dir);
         // SAFETY: This Windows structure accepts zero initialization.
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -413,12 +419,38 @@ mod win {
     }
 }
 
+/// The arguments of `wrongta-gui` that select the printer of `port`, with a
+/// leading space. Port names are quoted; one that could end the quotes is
+/// refused, although no port name of this project can hold such characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_arguments(port: Option<&str>) -> Result<String, String> {
+    let Some(port) = port else {
+        return Ok(String::new());
+    };
+    if port.is_empty() || port.ends_with('\\') || port.contains(|c: char| c == '"' || c.is_control()) {
+        return Err(format!("{port:?} is not a port name"));
+    }
+    Ok(format!(" --port \"{port}\""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rongta_usb::trust::{
         ACE_ACCESS_ALLOWED_CALLBACK, ACE_ACCESS_ALLOWED_OBJECT, ACE_INHERIT_ONLY,
     };
+
+    #[test]
+    fn the_port_argument_cannot_leave_its_quotes() {
+        assert_eq!(gui_arguments(None).unwrap(), "");
+        assert_eq!(
+            gui_arguments(Some("RongtaUSB PORT:ID-5&1&0")).unwrap(),
+            " --port \"RongtaUSB PORT:ID-5&1&0\""
+        );
+        for bad in ["", "a\" --demo", "a\\", "a\nb", "a\0"] {
+            assert!(gui_arguments(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     /// `NT SERVICE\TrustedInstaller`.
     const SID_TRUSTED_INSTALLER: &str =

@@ -1117,6 +1117,22 @@ impl App {
     /// starts with `1F 77`, also after a leading `ESC @`. The pair is not
     /// searched for further on, where it can be part of an image.
     pub fn write(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
+        self.write_logged_as(backend, data, format_hex(data))
+    }
+
+    /// [`App::write`] for data that holds a secret, for example the password
+    /// in a Wi-Fi QR code: the log names only its size.
+    pub fn write_private(&mut self, backend: &mut dyn Backend, data: &[u8]) -> Result<(), String> {
+        let entry = format!("TX {} bytes (not shown, they hold a password)", data.len());
+        self.write_logged_as(backend, data, entry)
+    }
+
+    fn write_logged_as(
+        &mut self,
+        backend: &mut dyn Backend,
+        data: &[u8],
+        entry: String,
+    ) -> Result<(), String> {
         check_data(data)?;
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
@@ -1137,7 +1153,7 @@ impl App {
                 )
             }
         })?;
-        self.log.push(LogEntry::sent(format_hex(data)));
+        self.log.push(LogEntry::sent(entry));
         Ok(())
     }
 
@@ -3843,6 +3859,17 @@ mod tests {
         assert_eq!(format_hex(&[0x1B, 0x40]), "TX 1B 40");
         assert_eq!(hex_text(&[0xAB; 53]), ["AB"; 53].join(" "));
         assert_eq!(hex_text(&[0xAB; 54]), ["AB"; 53].join(" ") + " ...");
+    }
+
+    #[test]
+    fn a_private_write_logs_no_content() {
+        let (mut app, mut backend) = app_with_one("private-write");
+        app.log.clear();
+        app.write_private(&mut backend, b"WIFI:P:hunter2;").unwrap();
+        assert_eq!(app.log.len(), 1);
+        assert!(app.log[0].message.contains("15 bytes"), "{:?}", app.log);
+        assert!(!app.log[0].message.contains("57 49"), "{:?}", app.log);
+        assert!(app.write_private(&mut backend, &[0x1F, 0x77]).is_err());
     }
 
     #[test]
