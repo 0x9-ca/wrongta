@@ -217,6 +217,8 @@ pub fn check_idle(_printer: &rongta_usb::UsbPrinter, _status_only: bool) -> Resu
 /// (name, comma separated port list, job count) of every local queue.
 #[cfg(windows)]
 pub use win::local_queues;
+#[cfg(windows)]
+pub(crate) use win::service_state;
 
 #[cfg(windows)]
 mod win {
@@ -371,7 +373,7 @@ mod win {
         Ok(infos.iter().map(|info| info.Status).collect())
     }
 
-    fn service_state() -> Option<u32> {
+    pub(crate) fn service_state() -> Option<u32> {
         // SAFETY: Null names select the local service manager and its active database.
         let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
         if manager.is_null() {
