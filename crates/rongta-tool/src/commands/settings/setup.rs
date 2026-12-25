@@ -218,14 +218,17 @@ pub(crate) fn restore(cli: &Cli, target: &Target, args: &RestoreArgs) -> Outcome
     }
 
     // Every part is tried, and an error in one does not hide the other.
-    let restored = queue.map_or(Ok(()), |(name, plan)| apply_queue(&name, &plan));
+    let restored = queue.as_ref().map_or(Ok(()), |(name, plan)| apply_queue(name, plan));
+    let changed_queue = queue.filter(|(_, plan)| !plan.is_empty()).map(|(name, _)| name);
+    if let (Ok(()), Some(name)) = (&restored, &changed_queue) {
+        note!("restored the settings of the print queue {name:?}");
+    }
     if changes.is_empty() {
         profile.document();
     } else {
-        profile.save().map_err(|failure| match &restored {
-            Err(e) => format!("{failure}\n{e}").into(),
-            Ok(()) => failure,
-        })?;
+        profile
+            .save()
+            .map_err(|failure| not_saved(failure, &restored, changed_queue.as_deref()))?;
     }
     if !groups.is_empty() && matches!(target, Target::Host(_)) {
         note!(
@@ -242,6 +245,19 @@ pub(crate) fn restore(cli: &Cli, target: &Target, args: &RestoreArgs) -> Outcome
     restored
 }
 
+/// `failure`, because of which the settings of the printer were not saved,
+/// together with what became of the print queue before that.
+fn not_saved(failure: Failure, restored: &Outcome, changed_queue: Option<&str>) -> Failure {
+    match (restored, changed_queue) {
+        (Err(e), _) => failure.with_hint(&e.message),
+        (Ok(()), Some(name)) => failure.with_hint(&format!(
+            "The print queue {name:?} already has the settings of the backup. Only the settings \
+             of the printer were not saved. Run the command again when the problem is solved"
+        )),
+        (Ok(()), None) => failure,
+    }
+}
+
 fn apply_queue(name: &str, plan: &QueuePlan) -> Outcome {
     apply_plan(name, plan, &mut QueueResult::default()).map_err(|e| {
         let failure = format!("the print queue {name:?} was not restored completely: {e}").into();
@@ -251,4 +267,24 @@ fn apply_queue(name: &str, plan: &QueuePlan) -> Outcome {
             failure
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_save_does_not_hide_what_became_of_the_queue() {
+        let message = |restored: Outcome, queue| {
+            let failure = "cannot write till.ini: the disk is full".into();
+            not_saved(failure, &restored, queue).message
+        };
+        let alone = message(Ok(()), None);
+        assert_eq!(alone, "cannot write till.ini: the disk is full");
+        let changed = message(Ok(()), Some("Till 1"));
+        assert!(changed.starts_with(&alone), "{changed}");
+        assert!(changed.contains("\"Till 1\" already has the settings"), "{changed}");
+        let both = message(Err("the queue is gone".into()), Some("Till 1"));
+        assert_eq!(both, format!("{alone}\nthe queue is gone"));
+    }
 }
