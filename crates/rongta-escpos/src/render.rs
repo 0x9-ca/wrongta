@@ -1459,6 +1459,8 @@ mod tests {
     #[test]
     fn text_keeps_its_columns() {
         assert_eq!(draw(b"a\tb\n").text(), "a       b\n");
+        // On a tab stop, a tab goes on to the next one.
+        assert_eq!(draw(b"\x1BD\x04\x08\0abcd\te\n").text(), "abcd    e\n");
         assert_eq!(
             draw(b"\x1Ba\x02total\n").text(),
             format!("{:>48}\n", "total")

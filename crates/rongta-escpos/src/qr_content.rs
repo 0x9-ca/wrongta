@@ -414,7 +414,7 @@ mod tests {
             email("a@b.at", "", "\u{fc}").unwrap(),
             "mailto:a@b.at?body=%C3%BC"
         );
-        for bad in ["", "a", "@b", "a@", "a@b@c", "a b@c", "a@b,c@d"] {
+        for bad in ["", "a", "@b", "a@", "a@b@c", "a b@c", "a,b@c", "a@b,c@d"] {
             assert!(email(bad, "", "").is_err(), "{bad}");
         }
         assert!(email("a@b.at", "x\nBcc: y", "").is_err());

@@ -671,6 +671,37 @@ mod tests {
     }
 
     #[test]
+    fn drawn_codes_are_the_ones_a_reader_was_tried_on() {
+        // ZXing (zxing-cpp 3.2.2) read each of these codes back with the right
+        // text and level. The versions cover all sizes of the length field.
+        // If this fails after a wanted change, for example of the choice of
+        // the mask, try a reader again before changing the number.
+        let lengths: Vec<usize> = (1..=7089).collect();
+        let mut fingerprint = 0xCBF2_9CE4_8422_2325u64;
+        for level in LEVELS {
+            for letters in [&b"0123456789"[..], b"A0B1 $%*+-./:", b"abcdefg"] {
+                for version in [1, 2, 7, 10, 27, 40] {
+                    let text = |len| -> Vec<u8> {
+                        let letters = letters.iter().cycle();
+                        letters.copied().take(len).collect()
+                    };
+                    // The shortest text for this version.
+                    let shortest = lengths.partition_point(|len| {
+                        modules(&text(*len), level).is_ok_and(|n| n < size_of(version))
+                    });
+                    let code = QrCode::new(&text(lengths[shortest]), level).unwrap();
+                    assert_eq!(code.size(), size_of(version));
+                    for dark in &code.dark {
+                        fingerprint =
+                            (fingerprint ^ u64::from(*dark)).wrapping_mul(0x100_0000_01B3);
+                    }
+                }
+            }
+        }
+        assert_eq!(fingerprint, 0x90D5_387F_3D84_61C5);
+    }
+
+    #[test]
     fn error_correction_bytes_complete_each_block() {
         // Data and check bytes together are a multiple of the generator.
         let mut rng = Rng::new(0x5EED_0005);

@@ -1588,6 +1588,7 @@ mod tests {
         );
         assert_eq!(body("@underline=2 @inverse a"), b"\x1B-\x02\x1DB\x01a\n");
         assert_eq!(body("@right @font b a"), b"\x1Ba\x02\x1BM\x01a\n");
+        assert_eq!(body("@bold=on a"), body("@bold a"));
         assert_eq!(body("@feed\n@feed 5"), b"\x1Bd\x01\x1Bd\x05");
         assert_eq!(
             body("@feed 40mm\n@feed 7dots"),
@@ -1745,6 +1746,8 @@ mod tests {
     fn code128_sets() {
         assert_eq!(code128("123456").unwrap(), b"{C\x0C\x22\x38");
         assert_eq!(code128("12345").unwrap(), b"{B1{C\x17\x2D");
+        assert_eq!(code128("1234a").unwrap(), b"{C\x0C\x22{Ba");
+        assert_eq!(code128("a1234").unwrap(), b"{Ba{C\x0C\x22");
         assert_eq!(code128("No.123456").unwrap(), b"{BNo.{C\x0C\x22\x38");
         assert_eq!(code128("a12345b").unwrap(), b"{Ba12345b");
         assert_eq!(code128("a123456b{").unwrap(), b"{Ba{C\x0C\x22\x38{Bb{{");
