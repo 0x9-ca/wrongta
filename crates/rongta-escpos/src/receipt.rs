@@ -1672,6 +1672,9 @@ mod tests {
             page,
             format!("a|b {}mid{}  1.00\n", " ".repeat(17), " ".repeat(18))
         );
+        // 47 characters for two columns: the first one gets the odd one.
+        let page = text("@columns *r *r\n@row a | b", &Data::new());
+        assert_eq!(page, format!("{}a {}b\n", " ".repeat(23), " ".repeat(22)));
         let page = text("@columns 4 4\n@columns auto\n@row a | b", &Data::new());
         assert_eq!(page.trim_end().len(), 48);
     }
@@ -1781,6 +1784,8 @@ mod tests {
         assert_eq!(asked, [("logo.png".to_string(), 384)]);
         let image = b"\x1Ba\x01\x1Dv0\x00\x02\x00\x02\x00\xFF\x80\x01\x80";
         assert!(receipt.bytes.windows(image.len()).any(|w| w == image));
+        let mut full = |_: &str, width| Ok(Bitmap::new(width, vec![0; 48]).unwrap());
+        assert!(template.render(&data, &options, &mut full).is_ok());
         let mut wide = |_: &str, _| Ok(Bitmap::new(385, vec![0; 49]).unwrap());
         let error = template.render(&data, &options, &mut wide).unwrap_err();
         assert_eq!(

@@ -607,6 +607,8 @@ mod tests {
     fn alignment_patterns() {
         assert_eq!(alignment_centres(2), [6, 18]);
         assert_eq!(alignment_centres(7), [6, 22, 38]);
+        assert_eq!(alignment_centres(16), [6, 26, 50, 74]);
+        assert_eq!(alignment_centres(19), [6, 30, 58, 86]);
         assert_eq!(alignment_centres(32), [6, 34, 60, 86, 112, 138]);
         assert_eq!(alignment_centres(40), [6, 30, 58, 86, 114, 142, 170]);
     }
