@@ -7,7 +7,8 @@
 2. Support multiple identical USB printers with a separate queue for each.
 3. Use Microsoft's UniDrv and the USB printing components supplied with Windows.
 
-This document describes v0.4.0. References to v0.2.0 and earlier cover
+This document describes the source code it is stored with. The last version
+tested on a printer is v0.4.0. References to v0.2.0 and earlier cover
 releases through the `v0.2.0` tag.
 
 ## Why no custom kernel driver is needed
@@ -20,21 +21,63 @@ commands. Windows handles queued printing through UniDrv and its USB ports.
 
 ```
 rongta-usb       device enumeration, identity, overlapped I/O, device lock
-rongta-escpos    ESC/POS encoding and status decoding
+rongta-escpos    ESC/POS encoding, status decoding, stream checks, preview
 rongta-settings  settings table, ESC/POS encoding, INI persistence, GPD model
 rongta-app       application state shared by the front ends (backend trait)
-rongta-monreg    legacy monitor names, validators and USB ID opt-in store
+rongta-image     image files to printer dots, list of stored logos
+rongta-monreg    names of the old port monitor, port names, USB ID opt-in store
 rongta-driver    UniDrv GPD generation and Windows driver/queue installation
 rongta-ui        OEM UI plug-in for Windows properties -> wrongta_ui.dll
 rongta-tool      CLI + driver/queue management       -> wrongta-tool.exe
 rongta-gui       egui desktop application            -> wrongta-gui.exe
 ```
 
+`rongta-image` is a crate of its own because `wrongta_ui.dll` links
+`rongta-app` and runs inside other programs. The DLL therefore contains no
+image decoders.
+
 Wrongta removed the `rongta-mon` crate in v0.4.0. `rongta-monreg` retains
 the name `RongtaUSB Printer Monitor` and the DLL name `rongta_mon.dll`
 so the tool can recognise and remove an old registration.
 
 `wrongta_ui.dll` exports only `DllGetClassObject` and `DllCanUnloadNow`.
+
+The following tables describe the libraries. The README says what the CLI and
+the GUI offer.
+
+### Modules of `rongta-escpos`
+
+| Module | Purpose |
+|--------|---------|
+| `commands` | Encoders with their [checks](#checks-before-encoding). |
+| `status` | Decodes the answers to `DLE EOT`. |
+| `rp332` | Rongta's [configuration frames](reverse-engineering.md#rp332-configuration-frames) and the stored logo commands. They are kept apart from standard ESC/POS because most of the frames are known only from Rongta's program and not from a manual or a printer test. |
+| `codepage` | Tables from Unicode to the printer's code pages. Encoder, templates and preview share them, so all three agree about every character. |
+| `decode` | Splits a byte stream into commands and skips data with a declared length. `guard` and `render` both build on it. |
+| `guard` | Finds commands that could do lasting harm in a [finished stream](#checks-on-a-finished-stream). It only reports, because a library cannot ask the user. |
+| `render` | Draws a stream as a picture or as plain text. This is a preview and no proof: the letters are its own, and the values after `ESC @` are those of the ESC/POS standard. |
+| `symbols`, `qr` | Calculate and draw barcodes and QR codes. The printer builds both itself, so these serve only the preview and the check of the width. |
+| `qr_content` | Checked and escaped texts for QR codes: Wi-Fi, web page, phone call, SMS, e-mail and contact. |
+| `receipt` | Receipts from a line-based text template. Values cannot send commands, and a name without a value is an error. |
+| `sheets` | Test sheets that show what a printer really does with widths, code pages, fonts, codes and density. None has been printed on an RP332. |
+
+### Modules of `rongta-app`
+
+The crate root holds `App`, the `Backend` trait and the profiles.
+
+| Module | Purpose |
+|--------|---------|
+| `spooler` | Decides from the Windows queues whether a printer may be accessed ([rules](#concurrency-the-device-lock)). |
+| `user_files` | Reads and writes [settings files](#settings-files) with the right user rights. |
+| `queue`, `printer_props` | The document settings and the printer properties of a queue. Windows keeps them in two places with two interfaces. |
+| `installed`, `elevate` | Check the installed programs, and run the installed tool as administrator. A tool of another version is refused before the prompt. `run_account` tells whether an elevated program runs as another account and so has other settings. |
+| `net` | Printers reached over [raw TCP](#network-printers). |
+| `jobs` | Lists queues and documents, and cancels, pauses, resumes or restarts one document. It uses the rules of `spooler`, so a document shown as finished never blocks a command. |
+| `diagnose` | Turns collected facts into advice why a printer does not print. The rules are a pure function, separate from the code that reads Windows, so they are tested on any host. |
+| `monitor` | Turns the same facts into one verdict for monitoring systems, as Nagios or Prometheus text. |
+| `report` | Text of a support report. It leaves out Wi-Fi data, document and user names, print data and full serial numbers. |
+| `backup` | The settings of a printer and one queue as a single text file. Reading is strict, and nothing is written without a further call. |
+| `sim`, `emulator` | Simulated printers, inside the program or as a network printer on this PC, for tests and demos. They follow the protocol and do not model an RP332. |
 
 ## Stable device identity (`rongta-usb`)
 
@@ -54,27 +97,56 @@ device interface path. The replacement computes an identity per device:
 The 1284 query:
 
 * opens the device overlapped with access 0 and issues the IOCTL with a
-  1.5 s bound (cancel and reap on timeout), retrying once;
+  1.5 s bound (cancel and reap on timeout). The first request has a buffer
+  of 4096 bytes. If it fails, a second request has 1024 bytes, because
+  Microsoft warns that a large buffer makes the request fail with some
+  printers;
 * strips the response's 2-byte big-endian length prefix. Both conventions
   (length including or excluding the prefix) are accepted: the declared
   length is counted from after the prefix and clamped to the bytes
   returned. When the length includes the prefix and the device returned more
   bytes than that, up to 2 bytes after the ID's end are therefore read too;
   NULs and control characters among them are stripped, but other bytes can
-  end up in the last field. Similar to CUPS (which byte-swaps when the
-  length exceeds its buffer or is below 14), a big-endian length larger than
-  the whole response is re-read as little-endian; only when neither fits and
-  the buffer starts like `KEY:` is it taken to have no prefix;
+  end up in the last field;
+* re-reads the length as little-endian when the big-endian value is larger
+  than the response or below 14, the bound CUPS uses. The little-endian
+  value counts only if it is at least 14 and fits the response, so a short
+  but correct ID still works. Only when neither fits and the buffer starts
+  like `KEY:` is it taken to have no prefix;
+* takes a response without any 1284 field for no answer;
 * takes values literally (IEEE 1284 defines no hex encoding), removes all
-  control characters including NUL, and caps each field at 256 characters;
-* caches successful replies by normalised interface path and
-  `DEVPKEY_Device_LastArrivalDate`. Each process reuses a cached reply
-  without querying the device again while the arrival time matches.
-  Enumeration prunes paths that have disappeared. Without a valid FILETIME,
-  every enumeration queries the device and a failed query can change the
-  identity to Instance.
+  control characters including NUL, and caps each field at 256 characters.
+  Other hidden characters, such as zero-width characters and controls for
+  right-to-left text, become U+FFFD. In an ID that is not UTF-8, each byte
+  above 7F becomes one private use character. Serial numbers that differ
+  only in such characters therefore stay different;
+* ignores an empty value when an earlier field already gave one, so
+  `SN:42;SERN:;` keeps the serial number 42.
 
-An uncached device that does not answer can add about 3 s to enumeration.
+An answer is cut when its declared length exceeds the response and its last
+field has no closing `;`. An answer that fills the 1024 byte buffer counts as
+cut too. The last field, often the serial number, can then be incomplete, so
+the device is asked once more. A complete answer wins over a cut one, and a
+longer cut answer over a shorter one. A device that always answers in the
+same way keeps its identity.
+
+Each process caches answers by normalised interface path and
+`DEVPKEY_Device_LastArrivalDate`. A complete answer is reused without device
+I/O while the arrival time matches. A device that gave a cut answer or none
+is asked again by the next enumeration, and a worse answer never replaces a
+better one. Enumeration prunes paths that have disappeared. Without a valid
+FILETIME, every enumeration queries the device and a failed query can change
+the identity to Instance.
+
+A device that does not answer adds about 3 s to every enumeration until it
+does. It is marked with `id_query_failed` and uses its Instance identity.
+`UsbPrinter::unanswered_twin` finds such a device with the same USB ID as a
+printer selected by serial number, because nobody can tell whether the two
+share that number. `enumerate_for_check` does not ask a device again that
+gave no complete answer within the last 30 s. The identity check in
+`UsbBackend` calls the plain `enumerate`, so a silent printer also delays
+each command to another printer.
+
 The CLI enumerates printers for selection and the GUI uses its last Refresh.
 Both enumerate again after opening the device to check its identity.
 
@@ -82,6 +154,8 @@ Both enumerate again after opening the device to check its identity.
 other IDs from `KNOWN_USB_PRINTER_IDS` that an administrator has allowed.
 The table includes devices from other brands, so allowing an ID also
 enables direct commands and queue creation for those devices.
+`not_allowed_printers` names connected printers whose known ID nobody has
+allowed. It uses only what Windows recorded and opens no device.
 
 Wrongta uses `RongtaUSB PORT:SN-<token>` or `RongtaUSB PORT:ID-<token>`
 for printer selection and profile names. Windows assigns the USB port
@@ -101,10 +175,20 @@ used by the queue independently (see [Ports](windows-integration.md#ports)).
 * Identity matching and the CLI's `--port` selector are case-sensitive.
   The installer compares queue ports and legacy names case-insensitively.
 
-If connected printers have the same serial token after ASCII case folding,
-`enumerate()` flags each with `serial_conflict` and uses its Instance
-identity. This also covers collisions after sanitising. The check covers
-only connected printers.
+No two connected printers get the same Wrongta port name. The check ignores
+letter case, because profile files are named after the ports, and it covers
+only connected printers:
+
+* Printers with the same serial token are flagged with `serial_conflict` and
+  use their Instance identity. This also covers collisions after sanitising.
+* Windows keeps USB instances unique only within one USB ID, so two models
+  with the same USB serial number can share one. They are flagged with
+  `instance_conflict`, and the USB ID becomes part of the name, as in
+  `RongtaUSB PORT:ID-VID_0FE6&PID_811E&00000001`. If only one of them is
+  addressed by its instance, that one keeps its name.
+
+A printer without a conflict keeps the name it has on its own, because its
+profile is stored under that name.
 
 ## I/O
 
@@ -116,9 +200,18 @@ with `GetOverlappedResult(bWait = TRUE)` and waits for completion before
 returning so the kernel can safely finish using the buffers and stack
 `OVERLAPPED`. This final wait can extend beyond the timeout.
 
-A single `write` or `read` returns the count if any bytes transferred,
-even on error. `write_all_counted` retries short writes and returns the
-total byte count together with the first error or a successful result.
+A single `write` returns the count if any bytes transferred, even on error.
+`write_all_counted` retries short writes and returns the total byte count
+together with the first error or a successful result. A USB device may send
+an empty packet, which completes a read without data. `read` then reads on
+until data arrives or the timeout is over.
+
+The timeout covers one write request, however large it is, and a printer
+with a full buffer accepts data only as fast as it prints. `App::write`
+therefore adds one second for each full 16 KiB. Shorter data keeps the
+configured timeout. The data still goes out in one request. When a large
+write fails, the message says that the printer may still be waiting for
+image data and has to be switched off and on.
 
 ## Concurrency: the device lock
 
@@ -130,16 +223,36 @@ hexadecimal FNV-1a-64 hash of the normalised interface path.
 The DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)(A;;0x00100001;;;AU)`
 allows non-elevated front ends to open the mutex with `SYNCHRONIZE |
 MUTEX_MODIFY_STATE`. A helper thread owns the mutex so any thread can drop
-the guard. `WAIT_ABANDONED` counts as acquisition and `Duration::ZERO`
-requests a single attempt without waiting.
+the guard. `Duration::ZERO` requests a single attempt without waiting.
+
+`WAIT_ABANDONED` counts as acquisition, and `DeviceLock::was_abandoned` then
+returns true. The previous holder has died, and the printer may still be
+waiting for the rest of an image. Only a program that was already waiting
+when the holder died learns this. Otherwise Windows deletes the mutex with
+its last handle, and nothing is left that tells of the crash. The printer
+cannot be asked, because it could take the request for image data.
 
 The GUI and CLI wait up to their I/O timeout for the lock. They report
 "busy" on timeout or "cannot lock" on other errors and abandon the operation.
 
 Windows' USB port monitor does not take this lock. After acquiring it,
-`UsbBackend` calls `rongta_app::spooler::check_idle` before opening the
-device. For a known USB port, the check examines jobs in every local
-queue that uses the port and decides once per queue.
+`UsbBackend` works in this order:
+
+1. `rongta_app::spooler::check_idle` examines the queues, for a quick answer.
+2. The backend opens the device and enumerates again to
+   [verify its identity](#application-layer-rongta-app). From here on it uses
+   the printer's current USB port, because Windows can have assigned another
+   one since the last refresh.
+3. `check_idle` runs again as the last step, because the enumeration can take
+   seconds.
+
+A logo upload or clear runs it once more between the printer's status answer
+and the write.
+
+The check examines jobs in every local queue that prints to the printer's
+Windows USB port or to one of its old `RongtaUSB PORT:` names, and decides
+once per queue. The old names also count when Windows has assigned no USB
+port, because an old port monitor writes to the printer without the lock.
 
 * A job with the printing flag or any unknown status flag blocks both
   commands and status queries. If Windows still marks a stopped job as
@@ -183,17 +296,18 @@ observation and reported no fault for the job or printer. Wrongta refused
 the status query, and the slips printed intact after the paper was
 replaced.
 
-If a queue blocks access and Windows is not printing normally in that
-queue, the refusal message lists each cause Windows reports for the
-stopped job, even if its printing flag remains set. The printer may be
-out of paper or offline, user action may be needed, a printer error may
-have occurred, or the printer driver may be unable to print the job.
-When Windows reports no such cause, the busy message gives the queue
-name and job count. Because Windows does not always report these
-problems, the busy message also advises users to check the paper, cover
-and power if the printer has stopped and to remove any printed document
-that remains in the queue. For a queue with several ports, the message
-names the queue because the stopped job can belong to another port.
+If a queue blocks access and Windows is not printing normally in that queue,
+the refusal message lists each cause Windows reports for the stopped job, even
+if its printing flag remains set. The printer may be out of paper or offline,
+user action may be needed, a printer error may have occurred, or the printer
+driver may be unable to print the job. When Windows reports no such cause, the
+busy message gives the port, the queue names and the job counts. If "Use
+Printer Offline" is on for the queue and its jobs only wait, a message of its
+own says so. Because Windows does not always report these problems, the busy
+message also advises users to check the paper, cover and power if the printer
+has stopped and to remove any printed document that remains in the queue. For
+a queue with several ports, the message names the queue because the stopped
+job can belong to another port.
 
 A job that starts or resumes after the check can still interleave with a
 command.
@@ -252,16 +366,23 @@ Rules:
 
 * **Stored-only settings** (`Apply::Stored`) have no encoder in the
   configuration stream. "Print stored logo" uses `logo_slot` separately
-  to select the image for `FS p n 0`. The GPD derives its cut option from
+  to select the image. It sends `ESC @`, `FS p n 0`, a feed of four lines
+  and a partial cut in one write. The GPD derives its cut option from
   the built-in defaults. Changing `auto_cut` in a profile has no effect on
   the queue.
 * **Configuration groups** (`Apply::Config`, `ConfigGroup`: black mark,
-  paper save, print width mode, Ethernet, MAC, alarm) use the frames of
-  Rongta's PrinterTool (`rongta_escpos::rp332`). They are sent only by an
-  explicit Apply of the whole group, every frame is built and checked before
-  the first write, and no frame may start with `1F 77`. Paper save and
-  print width mode are confirmed on the RP332 (`ConfigGroup::confirmed`).
-  Persistence after power-off is untested.
+  paper save, print width mode, Ethernet, MAC, alarm) use the
+  [frames of Rongta's PrinterTool](reverse-engineering.md#rp332-configuration-frames).
+  They are sent only by an explicit Apply of the whole group. Every frame is
+  built and checked before the first write, and the frames go out 100 ms
+  apart. If one fails after others were sent, the error says that the group
+  is only partly applied. Paper save and print width mode are confirmed on
+  the RP332 (`ConfigGroup::confirmed`). Persistence after power-off is
+  untested. The two black mark positions accept -100 to 100 mm.
+* **Static Ethernet addresses** that can never work are refused, because the
+  printer cannot report its address: loopback and multicast addresses, the
+  network or broadcast address of the subnet, and a mask without room for a
+  second device. A gateway outside the subnet is accepted with a hint.
 * **Unsupported settings** (`Apply::Unsupported`: density, speed, heat,
   `print_mode`, the old `paper_save`, `network_port`, Wi-Fi) have no working
   command on the RP332 and are never sent. The `1F 68` frame writes the
@@ -288,6 +409,11 @@ Rules:
   `PrinterSettings::action_escpos`. For queued jobs the GPD takes its
   defaults from `PrinterSettings::default()` and Windows supplies the
   selected options at `PAGE_FINISH` and `DOC_FINISH`.
+* **Queue options are append-only.** Print tickets, printer properties and
+  scripts select an option by its feature name and `V` plus the value. The
+  test `queue_option_names_keep_their_meaning` pins every name with the bytes
+  it sends. A new option also changes the GPD, see
+  [Changing a generated driver](#changing-a-generated-driver).
 * **Secret settings** (`wifi_key`) never reach the registry. `to_ini`
   still writes them to the user's own file; `to_ini_without_secrets` omits
   them.
@@ -297,13 +423,21 @@ Rules:
   canonical form.
 * **INI format**: files start with `; rongta-settings format 2`. Text values
   that start or end with whitespace, or start with a quote, are written in
-  double quotes with the escapes `\\ \n \r \t \"`. Unknown escapes,
-  unknown toggle words (anything other than on/off/true/false/yes/no/1/0)
-  and invalid values are errors. Files without the marker line use the text
-  syntax of earlier versions (value taken literally, quotes included; only
-  `\\ \n \r` are escapes). Saved profiles are loaded leniently: a value that
-  no longer validates (a raw tab, a text over the byte limit) is skipped
-  with a warning instead of discarding the file; imports stay strict.
+  double quotes with the escapes `\\ \n \r \t \"`. Files without the marker
+  line use the text syntax of earlier versions (value taken literally, quotes
+  included; only `\\ \n \r` are escapes). Section names and keys may be in any
+  case, a byte order mark is ignored, and a comment needs a line of its own
+  or follows a section header.
+* **Imports are strict.** Unknown sections, keys, escapes and toggle words
+  (anything other than on/off/true/false/yes/no/1/0), invalid values, a key
+  set twice, a file without any setting and a newer format number are errors.
+* **Saved profiles are read line by line.** A line that cannot be used is
+  reported and its setting keeps the default. When a key is set twice, the
+  later valid value is used. Queue settings in a profile of an earlier
+  version are skipped with a note and do not count as a problem.
+* **The format number stays at 2** for any change that v0.4.0 would misread,
+  because v0.4.0 reads every other marker as the oldest syntax without a
+  message. It does report a new key.
 
 ## ESC/POS (`rongta-escpos`)
 
@@ -319,13 +453,70 @@ Rules:
   | 2 | cover open | paper fed by the feed button | printing stopped: paper end | error |
   | 3 | recoverable error (model specific) | autocutter error | unrecoverable error | auto-recoverable error |
   | 4 | roll paper near end (bits 2-3, either accepted) | | roll paper end (bits 5-6, either accepted) | |
-* Barcodes use `GS k` function B (`m = 65 + symbology`) with a length byte.
-  Data is validated per symbology. Code128 data may carry a `{A`/`{B`/`{C`
-  prefix; without one, code set B is used.
-* QR data is limited to 7089 bytes.
-* Direct raster printing uses `GS v 0` bands of at most 2047 rows, at most
-  128 bytes (1024 dots) wide. Every builder validates before appending
-  anything.
+
+### Checks before encoding
+
+An encoder checks its input first and appends nothing on an error.
+
+* **Barcodes** use `GS k` function B (`m = 65 + symbology`) with a length
+  byte, so the encoded data has at most 255 bytes. The module width is
+  limited to 2 to 6.
+  * EAN and UPC: a wrong check digit is refused and the error names the right
+    one. `with_check_digit` appends a missing one. UPC-E numbers are sent as
+    the UPC-A number they stand for, because Rongta's RP80 command set accepts
+    only 11 or 12 digits. A UPC-A number without a UPC-E form is refused.
+  * CODE39 data must not contain `*`, except around the whole text. ITF needs
+    an even number of digits, and CODABAR a start and a stop letter from A
+    to D.
+  * CODE128 data that starts with `{A`, `{B` or `{C` uses the selector syntax
+    and is checked. All other data is sent in code set B with `{` doubled.
+    `code128_auto` finds the shortest mix of the sets B and C.
+* **Width**: according to Rongta's command set, the printer prints nothing
+  when a barcode is wider than the print area. `barcode_width` and `qr_width`
+  calculate the width, and `largest_barcode_width` and `largest_qr_module`
+  the largest size that fits. The results have not been measured on paper.
+* **QR codes** hold at most 7089 bytes, and fewer at a higher error
+  correction level or with mixed characters. Data that no code can hold at
+  the chosen level is refused.
+* **PDF417** uses functions 65 to 70, 80 and 81 of `GS ( k` from the ESC/POS
+  specification. Rongta documents no PDF417 for the RP332, and it has not
+  been tested there.
+* **Text**: `text` sends UTF-8 bytes unchanged, which prints correctly only
+  for ASCII. `text_encoded` leaves Chinese mode (`FS .`) and selects the
+  [code pages](#modules-of-rongta-escpos) that hold the characters (`ESC t`).
+  A character on no page is an error. The page numbers are Rongta's, and no
+  page has been checked on paper.
+* **Character size** (`GS ! n`) has the width in the high half of `n` and the
+  height in the low half, as the ESC/POS specification says. v0.4.0
+  swapped the two.
+* **Raster images** (`GS v 0`) go out in bands of at most 2047 rows and are
+  at most 128 bytes (1024 dots) wide. A single block may have up to 2303 rows,
+  the limit of Rongta's RP80 command set.
+* **Buzzer** (`ESC B`): `beep` accepts 1 to 9 for the number and the length
+  of the beeps, as Rongta documents. **Drawer** pulses (`ESC p`) are 2 to
+  510 ms long in steps of 2 ms.
+
+### Checks on a finished stream
+
+`guard::inspect` decodes a whole stream, so it finds a command wherever it
+starts and does not mistake pixels for one. Each finding calls for a policy,
+and the strictest one applies to the stream:
+
+| Policy | Findings |
+|--------|----------|
+| Refuse | `1F 77` where the printer could take it for a command; a stream that ends inside a command |
+| Confirm | configuration frames (`GS ( E`, `GS ( F` and everything else that starts with `1F`); writes to stored memory such as `FS q`; `DLE DC4` and `DLE ENQ`; `ESC = 0`, after which the printer ignores its input |
+| Warn | unknown commands; the bytes of a real-time command inside an image or code |
+| Send | none |
+
+The caller asks the user. `App::write` does not call `inspect`. It refuses
+only empty data and data that starts with `1F 77`, also after a leading
+`ESC @`. It does not search the rest, where the two bytes can be part of an
+image or an address. Wrongta builds no `1F 77` command itself: on other
+models it is a Wi-Fi command or the 76 mm paper mode.
+
+An RP332 ignored real-time commands inside `FS q` data (see below). Inside
+`GS v 0`, which every Windows page uses, this has not been tested.
 
 ### Stored logos
 
@@ -355,11 +546,12 @@ accept these effects to start `FS q` at the beginning of a line, while
 "Send now" and `settings apply` omit `ESC @` so that the modes set by the
 queue stay in place.
 
-Wrongta sends an upload or clear command only after the printer reports
-that it is online. If either operation is interrupted, switch the printer
-off and on before anything is printed because it may still be waiting for
-image data. This risk is inferred from the data length specified by the
-`FS q` image dimensions, and such a wait has not been observed.
+Wrongta sends an upload or clear command only after the printer reports that
+it is online and a further look at the queues finds no print job. If either
+operation is interrupted, switch the printer off and on before anything is
+printed because it may still be waiting for image data. This risk is inferred
+from the data length specified by the `FS q` image dimensions, and such a wait
+has not been observed.
 
 Wrongta accepts up to 64 logos, matching Rongta's own tool. Rongta's
 manual specifies a maximum width of 576 dots for 80 mm paper. Rongta's
@@ -367,9 +559,9 @@ RP80 command set limits height to 288 units of eight dots each (2,304
 dots). Because the RP332's logo memory capacity is untested, Wrongta
 limits the total image data to 65,536 bytes, including padding.
 
-After the single call to `write_all`, the app waits for printer status.
-A successful status check cannot verify the stored images. Use "Print
-stored logo" to check a slot.
+After the single call to `write_all`, the app waits up to 45 seconds for the
+printer status. A successful status check cannot verify the stored images.
+Use "Print stored logo" to check a slot.
 
 The PNG copies in the settings folder show the last upload that Wrongta
 completed and saved. For example, `logos/<printer>/01-of-03.png` holds
@@ -408,6 +600,20 @@ happens if `FS q` starts in the middle of a line.
 
 Interrupted uploads and larger logos remain untested.
 
+## Images (`rongta-image`)
+
+The crate reads PNG, JPEG and BMP files and recognises them by their content.
+It refuses images with more than 16384 pixels per side or 67,108,864 pixels
+in total, images that need more than 256 MiB when decoded and JPEG files
+larger than 64 MiB. It turns a photo as its EXIF data says, puts it on white
+paper and scales it down to the printable width. Images that are still taller
+than 8000 dots are refused.
+
+`ImageOptions` holds the size, rotation, brightness and dithering. The
+default compares each dot with a fixed threshold. For a print area other than
+576 dots, the image data starts with `GS W` after `ESC @`. This has not been
+tested on an RP332 with narrow paper.
+
 ## Application layer (`rongta-app`)
 
 * No implicit selection in the library and the CLI: a printer is selected
@@ -419,14 +625,20 @@ Interrupted uploads and larger logos remain untested.
   The Windows queue settings tab always shows the queue of the selected
   printer. Nothing is selected only when a printer with unsaved edits has
   gone away, and the Settings tab then says that no printer is selected.
-* For direct I/O, `UsbBackend` waits up to `App.timeout` for the lock,
-  checks the queues and opens the device. It then verifies the identity
-  and Wrongta port name at the selected path by enumerating again. A
-  mismatch prompts a refresh. A replacement printer with the same
-  socket-based identity can pass this check.
+* For direct I/O, `UsbBackend` waits up to `App.timeout` for the lock and
+  works in the order given under
+  [Concurrency](#concurrency-the-device-lock). It verifies the identity
+  and Wrongta port name at the selected path by enumerating again while the
+  device is open. A mismatch prompts a refresh. A replacement printer with
+  the same socket-based identity can pass this check.
+* A printer can get another port name while it stays connected, for example
+  when a second one with the same serial number is connected. It stays
+  selected and keeps unsaved edits. Settings saved under its other name are
+  mentioned and not loaded, because they can belong to the second printer.
 * A status query drains pending input before each `DLE EOT n` request.
   Each register requires exactly one valid byte. An invalid answer gets
-  one retry and an I/O error ends the query immediately.
+  one retry, and the next register is read in any case. A timeout or another
+  I/O error ends the query immediately.
 * The GUI's "Send now (lasts until the next job)" button and the CLI's
   `settings apply` send only the ESC/POS mode settings in the profile.
   They omit queue settings and physical actions. They also omit `ESC @`
@@ -439,43 +651,101 @@ Interrupted uploads and larger logos remain untested.
   configuration setting, it directs the user to the group's Apply button
   in the GUI so the user can see the exact bytes and a warning before
   the GUI sends anything.
-* Windows profiles live in `%APPDATA%\Wrongta`. Other hosts use
-  `$XDG_CONFIG_HOME/wrongta` or `~/.config/wrongta`. The fallback without
-  these environment variables is a relative `wrongta` folder.
-  The file name is `RongtaUSB_PORT_<token>.ini` when the
-  token contains at most 96 characters from `[A-Z0-9-.]`. Other names use
-  `<readable prefix>~<16 hex FNV-1a of the port name>.ini`.
-  The app tries the current profile, legacy names, `default.ini` and
-  built-in defaults in order. It checks the v0.2.0 instance file with
-  `&` replaced by `_` for `ID-` tokens containing only `[A-Za-z0-9-.&]`.
-  For a connected printer it also checks the legacy file for its USB
-  instance, even when its current name uses `SN-`.
-* When Wrongta runs as administrator and other programs of the same
-  user do not (a split token), it uses the user's ordinary rights to
-  create `%APPDATA%\Wrongta` and to write directly to settings files there.
-  Otherwise, any program running as that user could redirect the folder
-  and cause Wrongta to overwrite a file only administrators may change.
-  Wrongta uses a copy of the process token with the Administrators group
-  disabled, all privileges except `SeChangeNotifyPrivilege` disabled and
-  the integrity level set to medium.
-  If it cannot prepare or use that token, it reports an error and writes
-  no settings file.
-  With these rights, Wrongta refuses settings files that are links and
-  saves only to a local disk because a share on the same PC would
-  restore administrator rights for the write. Wrongta reports an error
-  for every network folder, including user profiles stored on a company
-  server, so start Wrongta normally to save settings there.
-  Wrongta reads settings with the process's rights. With UAC off or
-  without elevation, Wrongta writes profiles with the process's rights.
-  The restriction never applies to reports, machine-wide settings or
-  exports to paths the user enters.
-* The GUI and CLI use INI profiles for application settings. They no
-  longer synchronise with the old registry store or use `.lastsync`
-  snapshots. Windows keeps nine document settings in the queue's print
-  ticket. `rongta-app` saves the resulting DEVMODE with `SetPrinter`
-  at level 9 for the current user or level 8 for the default for every
-  user. Cash drawer and panel button settings are printer properties
-  shared by every user. The app uses `MSFT_PrinterProperty` to change them.
+
+### Settings files
+
+Windows profiles live in `%APPDATA%\Wrongta`. Other hosts use
+`$XDG_CONFIG_HOME/wrongta` or `~/.config/wrongta`. An empty or relative
+variable is ignored, and the last fallback is a relative `wrongta` folder.
+The file name is `RongtaUSB_PORT_<token>.ini` when the token contains at most
+96 characters from `[A-Z0-9-.]`. Other names use
+`<readable prefix>~<16 hex FNV-1a of the port name>.ini`.
+
+The app tries the current profile, legacy names, `default.ini` and
+built-in defaults in order. It checks the v0.2.0 instance file with
+`&` replaced by `_` for `ID-` tokens containing only `[A-Za-z0-9-.&]`.
+For a connected printer it also checks the legacy file for its USB
+instance, even when its current name uses `SN-`. It never reads
+`%APPDATA%\Rongta`, the folder of v0.3.0 and earlier, because Rongta's own
+programs may use it too.
+
+A saved profile is the only copy of values the printer cannot report back,
+so a save never leaves half a file and never drops content unseen:
+
+* **Atomic save.** The new content goes to a temporary file in the same
+  folder, is flushed to the disk and renamed over the old file. Another
+  program finds either the old or the new content.
+* **Reading.** Files may have up to 1 MiB, in UTF-8 or in UTF-16 with a byte
+  order mark. A line with other bytes loses only its own value. An access
+  that Windows refuses because another program holds the file is repeated for
+  about 0.3 s.
+* **Refusal.** A file that exists and cannot be read is never replaced, also
+  not by an import or a reset. If the printer has no file of its own yet and
+  the profile it would inherit cannot be read, the save is refused too.
+* **Backup copies.** Before a save replaces a file that was not read whole or
+  is not the one that was loaded, the old file is kept as `<name>.bak-1` to
+  `.bak-5`. An identical copy is used again, and the oldest is replaced when
+  all five exist. A copy can contain the Wi-Fi key.
+* **Merge.** Values that another program changed in the file since it was
+  loaded are kept, unless they were changed here too. An import or a reset
+  replaces the whole profile and keeps a copy instead. Two programs that save
+  at the same moment do not wait for each other, and the last one wins.
+
+When Wrongta runs as administrator and other programs of the same
+user do not (a split token), it uses the user's ordinary rights to
+create `%APPDATA%\Wrongta` and to read and replace settings files during a
+save. Otherwise, any program running as that user could redirect the folder
+and cause Wrongta to overwrite a file only administrators may change.
+Wrongta uses a copy of the process token with the Administrators group
+disabled, all privileges except `SeChangeNotifyPrivilege` disabled and
+the integrity level set to medium.
+If it cannot prepare or use that token, it reports an error and writes
+no settings file.
+With these rights, Wrongta refuses settings files that are links and
+saves only to a local disk because a share on the same PC would
+restore administrator rights for the write. Wrongta reports an error
+for every network folder, including user profiles stored on a company
+server, so start Wrongta normally to save settings there.
+Profiles are loaded with the process's rights. With UAC off or
+without elevation, Wrongta writes profiles with the process's rights.
+In that case a link stays a link and its target is replaced, and a read-only
+file is refused.
+The restriction never applies to reports, machine-wide settings or
+exports to paths the user enters.
+
+### Queue settings
+
+The GUI and CLI use INI profiles for application settings. They no
+longer synchronise with the old registry store or use `.lastsync`
+snapshots. Windows keeps nine document settings in the queue's print
+ticket. `rongta-app` saves the resulting DEVMODE with `SetPrinter`
+at level 9 for the current user or level 8 for the default for every
+user. If a user has settings of their own for the queue and they cannot be
+read, a change for that user is refused, because it would build on the wrong
+values. Cash drawer and panel button settings are printer properties
+shared by every user. The app uses `MSFT_PrinterProperty` to change them.
+
+### Network printers
+
+`net::NetBackend` prints to addresses the user entered, by raw TCP on port
+9100 unless the address names another port. Port names have the form
+`tcp:<host>:<port>`, so profiles and locks never meet those of USB printers.
+There is no search for printers. It has not been tested with the Ethernet
+interface of an RP332. It differs from USB in these points:
+
+* The device lock covers only Wrongta programs on this PC. Print jobs from
+  Windows queues and other PCs go unnoticed.
+* Whatever answers at the address gets the data. There is no identity to
+  check.
+* A successful write means that this PC accepted the data. Data goes out in
+  pieces of 4096 bytes, and each one must be accepted within the timeout.
+* Closing waits. If a socket is closed while it holds unread input, the
+  connection is reset, and the printer may then discard print data it has not
+  read yet. The backend says that no more data follows and reads the
+  printer's answers until none has come for 250 ms or the timeout is over.
+* The Ethernet settings can cut off the connection they arrive on. Front ends
+  should offer configuration groups only for USB printers. The backend itself
+  does not refuse them.
 
 ## GUI (`wrongta-gui`)
 
@@ -506,10 +776,8 @@ ticked.
   fatal.
 * Switching printers with unsaved edits asks first. Printers that share a
   serial are flagged.
-* For direct printing, the GUI limits decoded images to 16384 pixels per
-  side and composites them onto white. It scales wide images down to the
-  printable width and rejects images that still exceed 8000 dots in height.
-  It sends the image in `GS v 0` bands of at most 2047 rows.
+* Image files are converted by [`rongta-image`](#images-rongta-image) with
+  its default options for the paper width.
 * On the Windows queue settings tab, "Save for me" updates personal
   preferences. "Save for every user (administrator)" elevates only
   `%ProgramFiles%\Wrongta\wrongta-tool.exe` to change queue defaults or
@@ -575,17 +843,12 @@ steps.
    matches no connected printer, even when the CLI runs without a terminal.
    The printer may be off or Windows may have assigned it another port.
 2. Select the driver variants for the connected printers, or all variants
-   if none are detected. Keep a driver that is already installed only when
-   `driver_files::existing_driver_problems` finds no difference: its
-   registration names exactly the expected files in the version-3 folder,
-   the UniDrv files carry a valid Microsoft signature and match the
-   processor architecture, and the generated files match byte for byte. The
-   UniDrv files are not compared by hash, because Windows updates replace
-   them. An installed driver that differs or
-   cannot be read stops the installation, because replacing it could affect
-   the queues that use it. Check the owner and DACL of the driver
-   directories on every run. If drivers are missing, also check the shared
-   files and any pending UniDrv replacements in `3\New` before writing
+   if none are detected. The impact printers RP76, RP76II and RP76III get no
+   driver and no queue, because the drivers send thermal raster commands.
+   Review each installed driver as described under
+   [Installed drivers](#installed-drivers). Check the owner and DACL of the
+   driver directories on every run. If drivers are missing, also check the
+   shared files and any pending UniDrv replacements in `3\New` before writing
    driver files.
 3. Stage the generated `WRONGTA_*.GPD` files and missing dependencies in
    the spooler's driver directory. Reuse identical Wrongta files and
@@ -594,11 +857,8 @@ steps.
    directory DACL.
    Register each driver with `AddPrinterDriverW` and verify its registration
    and files. On failure, attempt to remove the affected new driver and
-   restore changed files. Recovery can stop the Print Spooler to restore
-   files in use. Once Windows accepts the stop request or reports that the
-   service is already stopped, recovery always attempts a restart, even if
-   the wait times out or the restore fails. Cleanup removes only staging
-   files written by this run. A failed driver step stops installation
+   [restore changed files](#restoring-shared-files). Cleanup removes only
+   staging files written by this run. A failed driver step stops installation
    before queue setup.
 4. Remove `HKLM\SOFTWARE\wrongta\Ports` in the 64-bit registry view.
    Development builds after v0.3.0 used this key for port records.
@@ -606,10 +866,85 @@ steps.
    unexpectedly large or deep trees, checks that the key is gone and reports the
    removed names. The parent key and USB ID list remain intact. Failure
    produces a warning and queue setup continues.
-5. Require a valid Windows USB port for each printer. Keep an existing
-   Rongta queue on that port or create one with `AddPrinterW` if none
-   matches. Only moves confirmed at the CLI prompt change existing port
-   assignments. Queues on legacy `RongtaUSB PORT:` ports stay in place.
+5. Require a valid Windows USB port for each printer. Keep an existing Rongta
+   queue on that port or create one with `AddPrinterW` if none matches. A
+   queue that Windows is still deleting does not count. Only moves confirmed
+   at the CLI prompt change existing port assignments. Queues on legacy
+   `RongtaUSB PORT:` ports stay in place. Warn when a new queue uses the 80 mm
+   driver only because the printer model is unknown, and when a kept queue
+   uses a driver for another paper width or dot density than the printer has.
+
+Only one installation or removal runs at a time, across all sessions. A
+second one changes nothing and says so. The mutex `Global\Wrongta-Installer`
+is open only to SYSTEM and Administrators. It prevents accidents and is no
+security boundary: if the mutex cannot be used, or an account other than
+SYSTEM and Administrators owns one with this name, the installation continues
+without it.
+
+### Installed drivers
+
+The installer never replaces an installed driver. Windows removes a driver
+only when no queue uses it, and deleting a queue loses its name, sharing,
+permissions and settings. `installed::review_driver` therefore compares each
+installed driver with this version and keeps every one that works:
+
+| Installed driver | Result |
+|------------------|--------|
+| The registration names exactly the expected files, and the generated files match byte for byte. | Kept. |
+| Only the GPD differs, and its hash is in `published::PUBLISHED_GPDS`. | Kept, with a warning that later changes to the driver are not active. |
+| Anything else, including the drivers of v0.2.0 and v0.3.0. | The installation stops. |
+
+* The UniDrv files must carry a valid Microsoft signature and match the
+  processor architecture. They are not compared by hash, because Windows
+  updates replace them.
+* A driver with the optional UI plug-in and one without it both count as
+  intact. The plug-in DLL is not compared with the package, because it
+  differs in every build.
+* The GPDs of v0.2.0 and v0.3.0 have no InputBin feature. Windows 11 26H2
+  cannot create a queue with them (error 1003).
+* The error names each difference and the queues that use the driver. If only
+  a shared Windows file is wrong, it advises against removing the driver,
+  because that would not help.
+* A driver that differs is only a warning when no printer is connected and no
+  queue uses it.
+* A file that another program holds is tried again for 3 seconds.
+
+### Changing a generated driver
+
+The bytes of the four generated GPDs are frozen. A test compares their
+SHA-256 with `PUBLISHED_GPDS`. The GPD is generated from `SETTING_DEFS`, so a
+changed label, default, option or command of a queue setting is enough to
+make it fail. Help texts are not part of the GPD.
+
+A change has this price:
+
+* Every PC with a published driver keeps the old GPD. The new one arrives only
+  after all queues with the driver and the driver itself are removed.
+* An installer from before the change refuses the new driver, so going back
+  to an older version costs the queues too.
+
+If a change is worth it, add the new hashes with the version that will
+publish them to `PUBLISHED_GPDS`, keep the old entries and describe the
+upgrade in [windows-integration.md](windows-integration.md#upgrading-from-v040).
+Without its old entry, a driver counts as changed by somebody, and the next
+`install` stops on that PC.
+
+A second test pins the INI of the UI plug-in. `review_driver` knows no older
+INI, so a change stops the next `install` on every PC that has the plug-in.
+
+### Restoring shared files
+
+When a shared version-3 file changed during the add, the installer writes the
+saved bytes to a new file and renames it over the changed one, so an
+interruption never leaves half a file. For a file in use, it stops the
+Print Spooler and tries for 5 more seconds. Then it renames the file aside,
+puts the saved copy in its place and has Windows delete the old one at the
+next restart. If the spooler cannot be stopped, the installer renames the
+file aside while the spooler runs and asks for a restart of Windows.
+
+Once Windows accepts the stop request or reports that the service is already
+stopped, recovery always attempts a restart, even if the wait times out or
+the restore fails. The backup folder is kept after a failure.
 
 ### Install folder
 
@@ -667,7 +1002,10 @@ names and limits the result to 128 characters.
 
 The `uninstall` command attempts to remove every local queue using a
 Rongta driver. It opens each with `PRINTER_ALL_ACCESS` and reports partial
-results. Drivers, program files, settings and USB flags remain in place.
+results. It cancels no print job, so a queue with jobs can stay listed until
+they are gone, and it reports such a queue as not finished. Printers of
+Remote Desktop clients are left alone. Drivers, program files, settings and
+USB flags remain in place.
 
 `monitor status` checks the registered name and DLL file name.
 `monitor uninstall` and `uninstall --monitor` remove an old Wrongta
@@ -695,6 +1033,12 @@ feature and option, so no Rongta resource DLL is needed.
   from the GPD. Each job initialises the printer and sends its mode
   settings, overriding temporary changes sent directly by the GUI or CLI.
 * There is no separate PaperWidth or CutMode feature and no italic command.
+* Orientation offers portrait and landscape. Paper Source has the single
+  option "Automatic", because `AddPrinter` fails with error 1003 without an
+  InputBin feature.
+* Every paper size is 26182 dots long. That is 3.28 m at 203 dpi and 3.69 m
+  at 180 dpi. Longer output continues on a new page, with a feed and a cut
+  in between as Paper Cut says.
 * The raster path mirrors the vendor's `58NormalENG.GPD`. It uses `GS v 0`
   with `H_BYTE` data in 24-row bands, `NO_MOVE` cursor handling and `ESC J`
   to skip blank bands.
@@ -711,15 +1055,23 @@ The driver uses UniDrv's property pages by default. The hidden
 
 * For a local queue with a single Windows USB port, `printer_for_usb_port`
   enumerates printers and requires exactly one match. The page also
-  accepts a single valid legacy `RongtaUSB PORT:` name. Pooled queues,
-  remote connections and unresolved ports are read-only.
+  accepts a single valid legacy `RongtaUSB PORT:` name. For pooled queues,
+  remote connections and unresolved ports the page says why it cannot show
+  settings, and its list stays empty. If the connected printer has a known
+  USB ID that nobody has allowed, the page names the command that allows it.
 * The page lists settings from the current user's INI profile and omits
   queue settings and actions. When the profile is editable, the page
   directs users to the Windows queue settings tab in the Wrongta Printer
-  Tool. `rongta_app::save_port_setting` validates an edit and preserves
-  the other settings. It rejects secrets,
-  queue settings and actions, and refuses to rewrite a profile that loaded
-  with warnings. The Wi-Fi key row shows "(not stored)".
+  Tool. Settings without a working command on the RP332 cannot be changed,
+  and the Wi-Fi key row shows "(not stored)".
+* `rongta_app::save_port_setting` starts from the file as it is at that
+  moment, validates the edit and preserves the other settings. It rejects
+  secrets, queue settings and actions, and refuses to rewrite a profile that
+  was not read whole. A profile under a v0.2.0 name is first saved whole
+  under the current name.
+* OK and Apply also store a value that was typed without pressing Set. If the
+  value is invalid, the property sheet stays open. Selecting another row asks
+  what to do with it.
 * "Open full tool" launches only `%ProgramFiles%\Wrongta\wrongta-gui.exe`
   (known-folder API) with `CreateProcessW`, using the absolute path and the
   install folder as working directory. Before that, the folder and exe must
@@ -779,8 +1131,13 @@ so the driver needs no vendor render DLL.
   allowed USB ID can impersonate another printer by reporting its identity.
   When Windows assigns a port by socket, a replacement in that socket can
   receive jobs intended for the original printer.
-* Each unresponsive USB device without a cached ID can delay enumeration
-  by about 3 s, including when the property page looks up a USB port.
+* Each USB device that does not answer the ID request can delay every
+  enumeration by about 3 s, including when the property page looks up a USB port.
+* A USB device chooses the text in its device ID. Hidden characters are
+  removed or made visible, so the text cannot reorder or split the line it is
+  shown in.
+* Raw TCP printing has no authentication and no encryption. Whatever answers
+  at the address receives the print data.
 * `wrongta_ui.dll` may run in elevated property-sheet hosts. It treats
   page state as an ID and verifies the GUI path, ownership and permissions
   before launch. It saves validated edits in the user's INI profile.
@@ -805,9 +1162,8 @@ so the driver needs no vendor render DLL.
 * Versions before v0.3.0 could store a plaintext Wi-Fi key under the old
   monitor's registry key, which every user can read. Installation deletes
   that value. If the deletion fails, installation reports it and the key
-  remains readable.
-  Current INI profiles and CLI exports can also contain the Wi-Fi key in
-  plain text.
+  remains readable. Current INI profiles, their `.bak-N` copies and CLI
+  exports can also contain the Wi-Fi key in plain text.
 * Release binaries are unsigned unless signing is configured in CI. The README
   explains when signing matters under "Code signing". The separate
   tag-only `sign` job in the `release-signing` environment never
@@ -819,7 +1175,9 @@ so the driver needs no vendor render DLL.
   `apt` and run; and the environment protects the key only if it is
   restricted to `v*` tags with required reviewers and `v*` tags are
   protected by a ruleset. Verify `SHA256SUMS.txt` or the build-provenance
-  attestation (best-effort; it can be missing).
+  attestation (best-effort; it can be missing). Without a certificate the job
+  passes the packages on unsigned, unless the repository variable
+  `SIGNING_REQUIRED` is set to anything other than `false`.
 * Release binaries are built for MSVC targets with
   `/DEPENDENTLOADFLAG:0x800`, so the elevated GUI and CLI resolve their
   static imports from System32 only (honoured on Windows 10 1607 and later);
@@ -847,32 +1205,80 @@ so the driver needs no vendor render DLL.
   `msvcrt.dll` and OS DLLs. GNU ld cannot emit Control Flow Guard tables or
   `DEPENDENTLOADFLAG`.
 
-All targets compile the full workspace. CI builds the three MSVC targets
-on Linux and parses every shipped PE. It fails when a binary
-statically imports a known C/C++ runtime DLL (a denylist: `vcruntime*`,
-`msvcp*`, `api-ms-win-crt-*`, `ucrtbase`, mingw runtimes, `concrt*`; other
-non-OS DLLs and delay-load imports are not checked), when the CFG bit is
-missing, or when `DependentLoadFlags` lacks 0x800. CI skips Clippy, rustfmt
-and package signature verification. Clippy is a manual step
-(`cargo clippy --workspace --locked --target <target>`).
+All targets compile the full workspace.
+
+`tools/windows_resources.rs` gives both programs a version resource and a
+manifest with `asInvoker`. `wrongta_ui.dll` has neither. With the manifest,
+Windows does not redirect writes of the 32-bit build to the VirtualStore.
+
+## Continuous integration
+
+`.github/workflows/build.yml` runs for pushes to `main`, `v*` tags, pull
+requests and manual starts. The Rust and `cargo-xwin` versions are pinned.
+
+| Job | Runner | Work |
+|-----|--------|------|
+| `test` | Linux | Python tests of `tools/`, `cargo test --workspace`, `cargo lint`. For a tag it first compares the tag with the version in `Cargo.toml`. |
+| `windows-test` | Windows | `cargo test --workspace` and `cargo lint` |
+| `registry-test` | Windows, elevated | the [gated tests](#testing) |
+| `build` | Linux | x86, x64 and ARM64 packages, after `test` |
+| `smoke-test` | Windows x64 and ARM64 | starts the packaged programs, after `build` |
+| `sign`, `release` | Linux | only for `v*` tags, after all other jobs |
+
+* `cargo lint` is an alias in `.cargo/config.toml`. Compiler warnings and
+  Clippy's correctness and suspicious lints are errors. Style, complexity and
+  performance lints are off. On another system,
+  `cargo xwin clippy --workspace --all-targets --target x86_64-pc-windows-msvc`
+  checks the Windows-only code. CI does not run rustfmt.
+* `tools/check_pe.py` checks every shipped binary: the processor type,
+  ASLR, no-execute data, the CFG bit, `DependentLoadFlags` 0x800, no delayed
+  imports, no static import of a known C/C++ runtime DLL, and the
+  subsystem. `wrongta_ui.dll` must have exactly its two exports, and the
+  programs an `asInvoker` manifest and the version of the release. The list
+  of runtime DLLs is a denylist, so an unknown DLL outside Windows passes.
+* `tools/smoke_test.sh` checks the checksums of the package and starts the
+  programs without a printer. The x64 and ARM64 programs run natively. The
+  x86 programs run on 64-bit Windows, where the test expects them to refuse.
+  For x64, the job also loads `wrongta_ui.dll`.
+* The PDB files are kept as the separate artifact `symbols-<arch>`. They are
+  not part of the package or the release, and GitHub deletes them after a
+  while.
+* A tag must be `v` plus the version in `Cargo.toml`. A tag with a hyphen,
+  such as `v0.5.0-rc.1`, becomes a pre-release.
+* `advisories.yml` compares `Cargo.lock` with the published vulnerabilities
+  once a week. It is separate so that a new advisory never blocks a build.
+  GitHub disables the schedule after 60 days without activity in the
+  repository.
+* Dependabot opens one pull request a month for the actions and one for
+  `Cargo.lock`. The pinned tool versions are changed by hand.
 
 ## Testing
 
-* Host tests cover identity parsing, 1284 response decoding, token
-  sanitizing and serial conflicts, port naming, VID/PID table integrity,
-  ESC/POS encoding and status decoding, the settings/INI model, GPD command
-  bytes and feature placement, driver file checks, queue planning, legacy
-  registry cleanup, OEM UI port policy and page ownership, CLI selection,
-  and GUI jobs and settings. The `rongta-monreg` tests also check the
-  source for code that writes to the old `Ports` key.
-* CI runs the host tests on Linux and builds the x86, x64 and ARM64 MSVC
-  packages. An elevated Windows runner tests removal of the old `Ports`
-  key and of old Wi-Fi keys against the real registry, and saving settings
-  files with the user's ordinary rights. The x86 and ARM64 packages have never
-  been run.
-* Version 0.4.0 was tested successfully on Windows 11 26H2 (x64) with two
-  USB-connected Rongta RP332 printers: driver installation, one queue per
-  printer on its Windows USB port, printing through both queues, the settings
+* **Host tests** (`cargo test --workspace`) need no Windows and no printer.
+  They cover identity parsing and conflicts, 1284 answers, port naming,
+  ESC/POS encoding, decoding, the stream guard and the preview, status
+  decoding, the settings and INI model, profile files, network printing with
+  a local listener, image conversion, GPD commands and complete print jobs
+  built from the GPD, the review of installed drivers, queue planning, legacy
+  registry cleanup, OEM UI port policy and page ownership, CLI selection, and
+  GUI jobs and settings. The `rongta-monreg` tests also check the source for
+  code that writes to the old `Ports` key.
+* **Tests on Windows** without a gate cover USB I/O with named pipes in place
+  of a printer, and the device lock with several holders and with a holder
+  that dies.
+* **Gated Windows tests** need an elevated administrator and do nothing
+  unless their variable is `1`. CI sets the variables only on its own
+  runner, and `tools/expect_tests.sh` fails the job when a test did nothing.
+
+  | Variable | Test |
+  |----------|------|
+  | `WRONGTA_REGISTRY_IT` | removal of the old `Ports` key and of old Wi-Fi keys, and the trust rules for the USB ID list. Writes to `HKLM`. |
+  | `WRONGTA_USER_RIGHTS_IT` | saving settings files with the user's ordinary rights, and refusal of links and network folders |
+  | `WRONGTA_INSTALLER_IT` | the installer's file, permission, restore and lock code, only below the temporary folder |
+
+* **On a printer**, v0.4.0 was tested successfully on Windows 11 26H2 (x64)
+  with two USB-connected Rongta RP332 printers: driver installation, one queue
+  per printer on its Windows USB port, printing through both queues, the settings
   app, queue settings for the current user and for every user, the cash drawer
   and panel button settings, the paper save and print width mode groups, and
   [stored logos](#stored-logos) on one RP332.
@@ -881,10 +1287,34 @@ and package signature verification. Clippy is a manual step
   roll was removed. With the cover open, `DLE EOT 1` reported "offline".
   Direct access always uses overlapped I/O, so the status queries, the
   configuration groups and the logo uploads exercised it as well.
-* The README lists [what has not been tested
-  yet](../README.md#not-tested-yet). For this document the open points are
-  mainly the 1284 IOCTL response format and length-prefix heuristics,
-  cancelling a blocked write, partial-write counts, cross-session `DeviceLock`
-  behaviour and its DACL, warnings for unmatched queues and moves between USB
-  ports, the OEM UI page and its GUI launch with pinned handles, and the exact
-  per-page feed and cut order, paper sizes and blank-band spacing on UniDrv.
+* **Nothing newer than v0.4.0 has run on a printer.** No test installs a
+  driver or creates a queue, neither on the host nor in CI.
+
+The README lists [what has not been tested
+yet](../README.md#not-tested-yet). For this document the open points are
+mainly:
+
+* the length-prefix rules and the second request for 1284 IDs, cancelling a
+  blocked write and partial-write counts;
+* `DeviceLock` across sessions and the installer lock;
+* installing over a driver of an older published version, restoring shared
+  driver files, warnings for unmatched queues and moves between USB ports;
+* the OEM UI page and its GUI launch with pinned handles;
+* the exact feed and cut order on several pages, the 58 mm and 76 mm paper
+  sizes and the spacing of blank bands. Jobs through both queues printed;
+* barcode, QR and PDF417 sizes, code pages, the buzzer, the drawer commands
+  sent without a queue, images on narrow paper and network printing.
+
+## Known follow-ups
+
+These points need a hardware test, a [driver change](#changing-a-generated-driver)
+or both. The settings' help texts mention the ones a user can notice.
+
+| Point | Present state | Needed |
+|-------|---------------|--------|
+| Buzzer option | "Short beep" sends `ESC B 1 50` and "Long beep" `ESC B 3 120`. Rongta documents 1 to 9 for both values. | test, then a driver change |
+| Code page option 17 | It is labelled "PC866 (Cyrillic #2)". Rongta's tables have WPC1253 (Greek) as 17 and PC866 as 7. | test with the code page sheet, then a driver change |
+| Chinese mode default | It is on, and the printer stays in it after a job. Accented letters of other programs can then print as Chinese characters. | driver change |
+| Left margin | The page keeps its width, so the right edge is cut off by the size of the margin. | driver change |
+| Page length at 180 dpi | All variants use 26182 dots, so a page is longer at 180 dpi than at 203 dpi. | driver change |
+| Replacing a driver in place | The installer cannot do it, so every driver change costs the queues. | test on Windows |

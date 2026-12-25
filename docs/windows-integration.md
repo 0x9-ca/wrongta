@@ -18,10 +18,12 @@ short form (it is the only document in the release zip).
 Before adding a driver, the installer backs up the existing version-3 files
 that the driver names in
 `%ProgramFiles%\Wrongta\driver-backup-<pid>-<nanoseconds>`. It refuses to
-reuse an existing backup folder and keeps the backup if the add fails.
-If the installer stops the Print Spooler to restore driver files in use,
-it always tries to restart the service, even if the stop times out or
-the restore fails.
+reuse an existing backup folder and keeps the backup if the add fails. The
+design document describes
+[how changed files are restored](design.md#restoring-shared-files).
+
+Only one installation or removal can run at a time. A second one changes
+nothing and says that another is running.
 
 The installer selects each Microsoft UniDrv file (`UNIDRV.DLL`,
 `UNIDRVUI.DLL`, `UNIRES.DLL` and `STDNAMES.GPD`) separately. It prefers a
@@ -34,7 +36,9 @@ the vendor package is used.
 
 The installer generates a UniDrv GPD for each paper width and dot density
 needed by the connected printers it handles. If there are none, it installs
-all four variants.
+all four variants. The impact printers RP76, RP76II and RP76III get no driver
+and no queue, because the drivers send commands for thermal printers. Use
+Rongta's driver for them.
 
 Each GPD starts with `*Include: "StdNames.gpd"`, and the driver registers
 Microsoft's `STDNAMES.GPD` as a dependent file. Without the
@@ -51,11 +55,13 @@ may fail too.
 | Rongta Receipt 80mm 180dpi | 80 mm | 180 | 512 |
 
 The model is matched from the IEEE-1284 ID string, first its `MDL:` field and
-then its `MFG:` field, case-insensitively, by the exact model name or an alias
-contained in the field and not followed by a digit (e.g. `rp8`). If no model
-matches, the queue uses the 80 mm/203 dpi driver.
-`wrongta-tool driver models` lists the models and variants, and `wrongta-tool
-driver gpd --paper 80 --dpi 203` prints a generated GPD.
+then its `MFG:` field, case-insensitively. An exact model name comes first,
+then the longest alias contained in the field and not followed by a digit. The
+RP332 has no entry of its own. It reports `80Series2`, an alias of the RP80,
+and gets the 80 mm/203 dpi driver. An unknown model gets the same driver, and
+`install` prints a warning. `wrongta-tool driver models` lists the models and
+variants, and `wrongta-tool driver gpd --paper 80 --dpi 203` prints a
+generated GPD.
 
 Queue names are `Rongta <model> (<serial or device token>)`, restricted to
 ASCII letters, digits, space and `- _ . + # ( )` (as a character class,
@@ -70,13 +76,18 @@ The GPD is generated from the same table as the GUI
 `<XX>`. Printer properties and printing preferences offer:
 
 * Paper Size (sends `GS W` with the dot count for the variant's resolution
-  and sets the raster width), code page, font,
-  Chinese mode, alignment, inverse, panel buttons and left
-  margin. (Bold and underline are not options: the GPD only defines the
-  `CmdBoldOn/Off` and `CmdUnderlineOn/Off` device-font commands, which
-  UniDrv sends for device-font text.) These mode settings are sent at the start of every
-  document (`DOC_SETUP`). Every variant offers all three paper sizes (58, 76
-  and 80 mm), whatever the printer's head width.
+  and sets the raster width), code page, font, Chinese mode, alignment,
+  inverse, panel buttons and left margin. (Bold and underline are not options:
+  the GPD only defines the `CmdBoldOn/Off` and `CmdUnderlineOn/Off`
+  device-font commands, which UniDrv sends for device-font text.) These mode
+  settings are sent at the start of every document (`DOC_SETUP`). Every
+  variant offers all three paper sizes (58, 76 and 80 mm), whatever the
+  printer's head width.
+* Every paper size is 26182 dots long, which is 3.28 m at 203 dpi and 3.69 m
+  at 180 dpi. Longer output continues on a new page.
+* Orientation: portrait or landscape.
+* Paper Source: only "Automatic". Windows cannot create a queue for a driver
+  without this feature.
 * Paper Cut: "Partial cut after each page" or "Full cut after each page"
   (`PAGE_FINISH`), "Partial cut at end of document" (`DOC_FINISH`),
   or "Do not cut" (sends nothing). The default comes from the
@@ -149,17 +160,12 @@ Uploading or clearing replaces every stored logo, including logos saved by
 other programs. Wrongta cannot read them back to save a copy first. Rongta
 recommends at most 10 writes per day, counting both uploads and clears.
 
-Wrongta sends an upload or clear command only after the printer reports
-that it is online. If either operation is interrupted, switch the printer
-off and on before anything is printed because it may still be waiting for
-image data. This risk is inferred from the data length specified by the
-`FS q` image dimensions, and such a wait has not been observed.
-
-Wrongta accepts up to 64 logos, matching Rongta's own tool. Rongta's
-manual specifies a maximum width of 576 dots for 80 mm paper. Rongta's
-RP80 command set limits height to 288 units of eight dots each (2,304
-dots). Because the RP332's logo memory capacity is untested, Wrongta
-limits the total image data to 65,536 bytes, including padding.
+Both send `ESC @` and `FS q` in one write. `ESC @` discards text that another
+program left in the printer without a line feed, and it resets the print
+modes, so a receipt that is printing at that moment can be affected. If an
+upload is interrupted, switch the printer off and on before anything is
+printed. The design document has the
+[reasons, limits and test results](design.md#stored-logos).
 
 The PNG copies in the settings folder show the last upload that Wrongta
 completed and saved. For example, `logos/<printer>/01-of-03.png` holds
@@ -171,8 +177,8 @@ them. A successful clear also deletes the saved copies on this PC.
 
 `wrongta_ui.dll` implements the UniDrv OEM UI interface (`IPrintOemUI`) and
 adds a **Rongta** page to the printer property sheet. It is listed in the
-generated `WRONGTA_*.INI` (only with `install --ui-plugin`) as `OEMConfigFile1=wrongta_ui.dll`, so Unidrv loads it
-together with the driver.
+generated `WRONGTA_*.INI` (only with `install --ui-plugin`) as
+`OEMConfigFile1=wrongta_ui.dll`, so Unidrv loads it together with the driver.
 
 * The page omits queue settings and actions. When the page is editable,
   it directs users to the **Windows queue settings** tab in the Wrongta
@@ -181,9 +187,17 @@ together with the driver.
   saves them in the user's printer profile.
 * A local queue on a single Windows USB port is editable when exactly one
   connected Rongta printer matches that port. The page also accepts a
-  single valid legacy `RongtaUSB PORT:` name. Pooled queues, remote
-  connections and queues with unresolved ports are read-only.
-* The Wi-Fi key row shows "(not stored)" and cannot be edited.
+  single valid legacy `RongtaUSB PORT:` name. For pooled queues, remote
+  connections and unresolved ports the page gives the reason and shows no
+  settings, because defaults would look like the printer's settings.
+* If the connected printer's USB ID is not allowed yet, the page names the
+  command that allows it. It also says when the printer did not answer its ID
+  request, because its settings can then be under another name.
+* The Wi-Fi key row shows "(not stored)" and cannot be edited. Neither can
+  settings the RP332 has no working command for.
+* "Set" stores a typed value. OK and Apply store it as well and keep the
+  property sheet open if the value is invalid.
+* A profile that could not be read whole cannot be changed from this page.
 * "Open full tool" starts only `%ProgramFiles%\Wrongta\wrongta-gui.exe`.
   The page refuses to launch the program if the folder or executable is a
   link or junction, or if any account outside SYSTEM, Administrators and
@@ -202,61 +216,40 @@ list with `--port`. Windows queue matching ignores letter case.
 If Windows cannot distinguish printers by USB serial number, their queues
 follow the USB sockets. Keep each printer in its assigned socket.
 
-Before opening a printer directly, the GUI and CLI check local queues on
-its USB port. Wrongta decides once per queue. A printing flag,
-an unknown status flag or any other active state blocks all direct access
-because even a status query could insert bytes into print data.
-Otherwise, finished jobs, paused jobs and jobs in paused queues allow
-direct access. A job marked as deleted, printed or complete counts as
-finished unless it is spooling or restarting. Windows can mark a job as
-retained while it is still printing, so a job marked only as retained
-blocks both commands and status queries in an unpaused queue. If such a
-job remains in the queue after it has printed, remove it to restore
-access. Wrongta ignores the retained flag when other flags are set.
+Before a direct command, the GUI and CLI check the local queues that print to
+the printer:
 
-If the printer option "Hold mismatched documents" is on, Windows holds
-a job whose settings do not match the printer. A held job alone allows
-a real-time status query, as does a job stopped by a printer fault. A
-spooling or restarting job counts as stopped if Windows reports a
-fault for it. Windows can skip a held job and start the next one.
+* A job that is printing, or whose state is unclear, blocks everything, also
+  the status query, because a single extra byte could damage the receipt.
+* A waiting, held or stopped job blocks every command. The status query is
+  still possible if a printer fault stopped the job or if Windows only holds
+  it, so you can check for missing paper.
+* Finished jobs, paused jobs and paused queues block nothing.
+* The message names the port, the queues and the cause if Windows reports one.
+  Windows does not always notice missing paper or an open cover, so check both
+  if the printer has stopped.
+* If a printed document stays in the queue because it is kept after printing,
+  remove it there.
 
-A waiting job (status exactly `0`) blocks the query even behind a held
-job unless a printer fault has stopped an earlier job that Windows
-does not hold. In a queue with one port, this exception lets you check
-whether the printer has run out of paper while later jobs wait. In a
-queue with several ports, any waiting job blocks the query because
-Windows can send it to this port.
-Any held, stopped, waiting or active job blocks all other commands.
+The [design document](design.md#concurrency-the-device-lock) has the exact
+rules and the results of a test without paper. Windows printing does not take
+Wrongta's device lock, so a job that starts or resumes after the check can
+overlap with a command.
 
-Wrongta does not query the printer while a job has the printing flag
-set. Windows may have sent only part of the job, so a query could
-corrupt it. Without a query, Wrongta cannot read the paper status from
-the printer and can identify an out-of-paper condition only if Windows
-reports it for the job. The rule for stopped jobs applies only after
-Windows clears the printing flag.
+## Upgrading from v0.4.0
 
-In an RP332 test with the paper out and more jobs waiting, Windows kept
-the printing flag set on the first job for the full 150 seconds of
-observation and reported no fault for the job or printer. Wrongta refused
-the status query, and the slips printed intact after the paper was
-replaced.
+Close the GUI and run `wrongta-tool install` from the new package. It replaces
+the program files and keeps the queues with their settings. The drivers stay as
+well, because the generated GPDs are the same as in v0.4.0. Profiles are used
+as they are. This upgrade has not been tested on Windows yet.
 
-If a queue blocks access and Windows is not printing normally in that
-queue, the message lists each cause Windows reports for the stopped job.
-The printer may be out of paper or offline, user action may be needed, a
-printer error may have occurred, or the printer driver may be unable to
-print the job. If Windows reports no such cause, the busy message gives
-the port, queue and job count. Because Windows does not always report
-these problems, the busy message also advises users to check the paper,
-cover and power if the printer has stopped and to remove any printed
-document that remains in the queue. For a queue with several ports, the
-message names the queue because the stopped job can belong to another
-port.
-
-If the spooler is unreachable, Wrongta treats the port as idle only when
-Windows confirms that the Print Spooler service has stopped. Windows
-printing does not take Wrongta's device lock, so a job that starts or
-resumes after the check can overlap with a command.
+`install` also keeps the driver of an older published version when the
+generated driver has changed since then. The queues keep working, and a warning
+says that the changes are not active. To get the new driver, remove the queues
+that use the old one and the driver itself, then run `install` again. The
+design document explains [which drivers are
+kept](design.md#installed-drivers) and [what a changed driver
+costs](design.md#changing-a-generated-driver).
 
 ## Upgrading from v0.3.0 and earlier
 
@@ -265,8 +258,8 @@ sockets. Before checking the drivers, `install` offers to move queues
 when both standard input and standard output are terminals. For each
 connected printer without a queue on its USB port, `install` asks whether
 to move a compatible Rongta queue there if the spooler lists the port.
-It offers only queues that use the printer's driver variant and a single USB port
-that Windows cannot match to any connected printer.
+It offers only queues that use the printer's driver variant and a single USB
+port that Windows cannot match to any connected printer.
 
 Accept the default answer of no if the queue's own printer is only
 switched off or unplugged, because moving the queue would redirect its
@@ -292,16 +285,23 @@ Versions before v0.3.0 could store a Wi-Fi key in plain text below the old
 monitor's registry key, which every user of the PC can read. `install` deletes
 only that value, because the vendor's driver uses the same key. It does so
 before the driver step, so the value is deleted even when a driver from
-another version stops the installation. If the deletion fails, `install` names the location in
-a warning and continues.
+another version stops the installation. If the deletion fails, `install`
+names the location in a warning and continues.
 
 After the driver step succeeds, `install` removes the
 `HKLM\SOFTWARE\wrongta\Ports` key, which only development builds after v0.3.0
 used. The records of published versions are under the old monitor's registry
-key, which `install` leaves in place. The removal uses the 64-bit registry view, refuses
-links and preserves the parent key. If removal fails, installation continues with a warning. Wrongta
-no longer writes port records. It neither reads nor writes the legacy
-`ToolPath` value.
+key, which `install` leaves in place. The removal uses the 64-bit registry
+view, refuses links and preserves the parent key. If removal fails,
+installation continues with a warning. Wrongta no longer writes port records.
+It neither reads nor writes the legacy `ToolPath` value.
+
+Versions up to v0.3.0 used other names:
+
+| Up to v0.3.0 | Now | What to do |
+|--------------|-----|------------|
+| `rongta-gui.exe`, `rongta-tool.exe` in `%ProgramFiles%\Rongta` | `wrongta-gui.exe`, `wrongta-tool.exe` in `%ProgramFiles%\Wrongta` | Change scripts and shortcuts, then delete the old folder. |
+| Profiles in `%APPDATA%\Rongta` | `%APPDATA%\Wrongta` | Wrongta does not read the old folder. Each user can copy the `.ini` files to the new one. The file names stay the same. The old files can contain the Wi-Fi key in plain text, so delete them afterwards. |
 
 The `%ProgramData%\Rongta` folder used by Wrongta v0.2.0 and earlier is
 no longer in use. The installer leaves it in place because users can
@@ -316,8 +316,8 @@ uninstaller.
 
 ## Usage
 
-Neither the GUI nor the CLI has an application manifest, so Windows does
-not automatically prompt for elevation.
+The manifest of the GUI and the CLI asks for no more rights than the caller
+has (`asInvoker`), so Windows does not prompt for elevation.
 
 Run an elevated prompt with the `wrongta-tool.exe` matching the Windows
 architecture (x64 on 64-bit Intel/AMD Windows, ARM64 on ARM64 Windows, x86 on
@@ -334,6 +334,8 @@ wrongta-tool uninstall
 wrongta-tool uninstall --monitor
 ```
 
+The [README](../README.md) covers the other commands.
+
 * `install` copies the program files to `%ProgramFiles%\Wrongta`, installs
   the drivers and sets up queues for connected printers. It handles USB ID
   `0FE6:811E` automatically. Use `install --include-id VID:PID` to allow
@@ -344,14 +346,16 @@ wrongta-tool uninstall --monitor
 * If Windows has yet to assign a USB port, check that the printer uses
   "USB Printing Support" in Device Manager and run `install` again.
   Repeat `install` after connecting another printer.
-* On a repeated run, `install` keeps an installed driver when its
-  registration and files match the ones this version would install, and goes
-  on to the queues. If a driver differs, `install` stops after copying the
-  program files and before installing any drivers or creating any queues.
-  The error names each difference. Use Print Management or `printui /s /t2`
-  to remove that driver before retrying. Windows may require you to remove
-  the queues that use it first. `wrongta-tool uninstall` leaves the drivers
-  installed.
+* On a repeated run, `install` keeps an installed driver when its registration
+  and files match the ones this version would install, or when it is an
+  unchanged driver of an [older published
+  version](design.md#installed-drivers). It then goes on to the queues. If a
+  driver differs in any other way, `install` stops after copying the program
+  files and before installing any drivers or creating any queues. The error
+  names each difference and the queues that use the driver. Use Print
+  Management or `printui /s /t2` to remove that driver before retrying.
+  Windows may require you to remove the queues that use it first.
+  `wrongta-tool uninstall` leaves the drivers installed.
 * The CLI skips printers whose Wrongta port names differ only in letter
   case and reports an installation error.
 * If a program file is in use during replacement, the installer renames
@@ -367,6 +371,9 @@ Uninstalling:
 * `uninstall` asks for no confirmation and removes only queues whose driver
   is a "Rongta Receipt ..." driver. If any removal fails, it stops before the
   `--monitor` step.
+* It cancels no print job. Windows removes a queue with jobs only when they
+  are gone, and `uninstall` reports such a queue as not finished. Queues that
+  Remote Desktop brings from another PC are left alone.
 * `uninstall --monitor` then performs the same cleanup as `monitor uninstall`.
   Windows can return `ERROR_PRINT_MONITOR_IN_USE` if any queue still uses
   the old monitor, including a queue with another driver.
@@ -390,8 +397,8 @@ Run the GUI elevated to manage queues on the **Windows printers** tab.
 
 ## Verification status
 
-Version 0.4.0 was tested successfully on Windows 11 26H2 (x64) with two Rongta
-RP332 printers connected by USB at the same time:
+v0.4.0 was tested successfully on Windows 11 26H2 (x64) with two Rongta RP332
+printers connected by USB at the same time:
 
 * The driver installed, each printer got one queue on its own Windows USB port
   and both queues printed. A repeated `install` kept the driver and the queues.
@@ -402,23 +409,26 @@ RP332 printers connected by USB at the same time:
   and "offline, paper out" after the roll was removed, with the queue empty.
   With the cover open, `DLE EOT 1` reported "offline".
 * Stored logos uploaded, printed and cleared, both in the GUI and with the
-  `ESC @` that uploads and clears now send first. See
+  `ESC @` that uploads and clears send first. See
   [design.md](design.md#stored-logos) for the sizes and the exact results.
 
 The README lists [what has not been tested
 yet](../README.md#not-tested-yet). In the Windows integration this is mainly
 the x86 and ARM64 packages, moving a queue to another USB port, the Rongta
 property page and its GUI launch, the device lock across sessions, and exact
-raster spacing, cut order and paper sizes.
+raster spacing, cut order and paper sizes. Installing over v0.4.0, keeping an
+older published driver, restoring shared driver files and the lock against two
+installations at once have not been tried on a PC with a printer either.
 
-CI runs the host tests on Linux and builds the x86, x64 and ARM64 packages. An
-elevated Windows runner tests the removal of the old `Ports` key and of old
-Wi-Fi keys against the real registry, and saving settings files with the
-user's ordinary rights.
+The design document says [what CI checks](design.md#continuous-integration)
+and [what the tests cover](design.md#testing). No test installs a driver or
+creates a queue.
 
 ## Queue settings
 
-Wrongta keeps these 11 settings in the Windows queue and omits them from the user's INI profile.
+Wrongta keeps these 11 settings in the Windows queue and omits them from the
+user's INI profile. Scripts can rely on the names of the options and on what
+they send ([why](design.md#settings-rongta-settings)).
 
 * Document settings (paper cut, feed after print, buzzer, code page, font, Chinese mode, left margin, alignment, inverse) are part of the queue's print ticket. Each user can have their own (GetPrinter level 9, kept in the user's registry), and the queue has a default for every user (GetPrinter level 8). A user's own settings win over the default for that user's jobs.
 * The GUI's Settings page has a tab of its own for them, "Windows queue settings", next to the tabs of the saved settings. "Show and edit" picks the scope: "Your own settings" or "Default for every user". The drop-downs show the values of that scope, and a change is counted against them. "Save for me" changes your own. "Save for every user (administrator)" changes the queue default through `wrongta-tool queue-settings QUEUE --set ... --all-users`, started as administrator.
