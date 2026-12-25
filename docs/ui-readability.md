@@ -20,7 +20,7 @@ This guide explains how the program applies readability guidance and scales the 
    - Options::zoom_with_keyboard is on by default: Ctrl+plus, Ctrl+minus and Ctrl+0 zoom (egui memory/mod.rs).
    - Style::text_styles holds the size of each text style. The egui defaults are Small 9, Body 13, Button 13, Monospace 13, Heading 18.
 
-## What the program did before this change
+## What the program did before this guide
 
 - DPI: winit 0.30.13 makes the process per-monitor DPI aware v2 when its event loop starts and handles WM_DPICHANGED. So the display scale (100, 125, 150 percent and so on) was already followed, also when the window moves to another monitor.
 - Text size: not followed. The program only read the display scale.
@@ -30,8 +30,16 @@ This guide explains how the program applies readability guidance and scales the 
 
 ## What the program does now
 
+The sizes and colours are in crates/rongta-gui/src/gui/style.rs, the text size rule in gui/text_size.rs.
+
 - Type scale: Small 12, Body 14, Button 14, Monospace 13, Heading 20 points. Help text uses Body.
 - Colours: one palette, below.
+- Nothing fades or moves by itself (animation_time is 0).
+- Pages: the texts of a page are at most 800 points wide. A page with a preview shows it beside the controls, or below them in a narrow window. The Text size control and the name of the selected printer stay in the title row.
+- Small windows: below 760 points of width or 460 points of height, the tabs, the pages and the printers become drop-down lists ("Page", "Page of Print", "Printer") and everything scrolls as one column. The smallest window is 900 x 560 points at 100 percent, so this happens from 120 percent text size on in the smallest window, and from 160 percent on in a window of the size it starts with (1180 x 760).
+- Writing systems: the fonts inside the program lack Chinese, Japanese, Korean, Thai, Arabic and Hebrew. When such a character comes up, the program reads a font of Windows that has it. Nothing is loaded before, and characters without a font stay boxes. This has not been tried on Windows.
+- Screen readers: every control has a name, which the accessibility interface of egui (AccessKit) passes to Windows. Narrator and NVDA have not been tried.
+- Every control can be reached and has a name in the smallest window and in the one the program starts with, at up to 300 percent text size. The tests in gui/layout_tests.rs check all pages and dialogs for this.
 - Settings button bar: the bar sits directly under each tab's own settings, the Windows queue settings tab included, so its position differs between tabs. The settings area scrolls only when the settings and the bar cannot fit in the window, and it keeps a height of at least 120 points. Test: the_settings_bar_sits_right_under_each_tab_and_no_tab_scrolls.
 - Layout: each setting is one row. Its name, tags and help are on the left, the control is on the right. The rows use the window width up to 1100 points. The help column is at most 600 points wide (about 80 characters at Body size). Below 640 points of width the control moves under the help text.
 - Settings that are not supported on the RP332 show their control disabled, with the reason in the help text.
@@ -39,7 +47,7 @@ This guide explains how the program applies readability guidance and scales the 
 
 ## Colour palette
 
-The program uses these colours for text and nothing else (constants at the top of crates/rongta-gui/src/gui.rs). Contrast is the WCAG 2.2 ratio against the panel (gray 27), the text field (gray 10) and the selected list entry (RGB 0, 70, 100). The host test the_type_scale_and_text_colours_meet_the_guidance checks every one at 4.5:1 or more on all three.
+The program uses these colours for text and nothing else (constants at the top of crates/rongta-gui/src/gui/style.rs). The paper of a preview is white with black dots, like the real one. Contrast is the WCAG 2.2 ratio against the panel (gray 27), the text field (gray 10) and the selected list entry (RGB 0, 70, 100). The host test the_type_scale_and_text_colours_meet_the_guidance checks every one at 4.5:1 or more on all three.
 
 | Role | RGB | Panel | Text field | Selected entry | Used for |
 |---|---|---|---|---|---|
@@ -61,13 +69,13 @@ Rules:
 
 ## Text size rule
 
-The top bar shows "Text size: N%" with [-] and [+] buttons.
+The title row shows "Text size: N%" with [-] and [+] buttons.
 
 - The value is a whole percent from 50 to 300. It sets egui's zoom factor (N / 100), which scales the whole window.
 - [+] and Ctrl+plus (or Ctrl+=) make it 10 points larger. [-] and Ctrl+minus make it 10 points smaller. The value stays within 50 to 300.
 - Ctrl+0 sets it to the Windows Text size value.
 - egui's own keyboard zoom is turned off, so the program handles these keys itself.
-- Remembered: every change is written to text-size.txt in the program's settings folder (%APPDATA%\Wrongta). The file is one line with the whole percent, for example "130". It is written to text-size.txt.tmp first and then renamed over the file. A failed write is logged in the Activity log and the program carries on.
+- Remembered: every change is written to text-size.txt in the program's settings folder (%APPDATA%\Wrongta). The file is one line with the whole percent, for example "130". It is written like the [settings files](design.md#settings-files): to a temporary file first, which is then renamed over the old one, and with the user's ordinary rights when only this program runs as administrator. A failed write is logged in the Activity log and the program carries on.
 - At start: the remembered value. Without a file, the Windows Text size value. A file that cannot be read, is longer than 16 bytes, or does not hold 2 or 3 ASCII digits from 50 to 300 (spaces and line ends around them allowed) gives the Windows Text size value and one error entry in the Activity log. The program never stops on a bad file.
 - Windows Text size: the program reads HKCU\Software\Microsoft\Accessibility, TextScaleFactor (the value Settings > Accessibility > Text size writes, 100 to 225, anything else or missing counts as 100) at start and every 2 seconds. winit handles WM_SETTINGCHANGE inside its own window procedure and does not pass it on, so the program polls. The read uses fixed wide strings made at compile time and allocates nothing. When the value changes from old to new while the program runs, the text size becomes N x new / old (rounded, kept within 50 to 300), is remembered, and the Activity log gets one line. Nothing is logged when the value is unchanged.
 - Tests: the_remembered_text_size_is_parsed_strictly, the_text_size_rule, the_text_size_is_remembered_in_its_own_file, the_text_size_control_changes_and_remembers_the_zoom.
