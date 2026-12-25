@@ -523,6 +523,9 @@ pub enum EscPosError {
         expected: char,
         found: char,
     },
+    /// The text has a character that none of the code pages used for printing
+    /// contains (see [`EscPos::text_encoded`]).
+    UnsupportedCharacter { character: char },
     /// A numeric parameter is outside the range allowed by the command.
     OutOfRange {
         what: &'static str,
@@ -565,6 +568,11 @@ impl fmt::Display for EscPosError {
                 f,
                 "invalid {kind:?} barcode data: the last digit is the check digit and must be \
                  {expected}, not {found}"
+            ),
+            EscPosError::UnsupportedCharacter { character } => write!(
+                f,
+                "the character {character:?} (U+{:04X}) is not in the printer's code pages",
+                u32::from(*character)
             ),
             EscPosError::OutOfRange {
                 what,
@@ -1012,10 +1020,29 @@ impl EscPos {
 
     /// Print text as its raw UTF-8 bytes. Only ASCII prints as written: the
     /// printer reads every other byte in its current code page or as half of
-    /// a Chinese character.
+    /// a Chinese character. Use [`EscPos::text_encoded`] for text a user
+    /// typed.
     pub fn text(&mut self, text: &str) -> &mut Self {
         self.buf.extend_from_slice(text.as_bytes());
         self
+    }
+
+    /// Print `text` in the printer's code pages.
+    ///
+    /// ASCII text gives the same bytes as [`EscPos::text`]. Text with other
+    /// characters first leaves Chinese mode (`FS .`) and selects a code page
+    /// that has all of them (`ESC t`), or changes the page within the text
+    /// when no single one does. Both stay selected until the next `ESC @`.
+    /// Fails with [`EscPosError::UnsupportedCharacter`] when a character is
+    /// in none of the pages, for example Cyrillic or Chinese.
+    ///
+    /// The page numbers are those of Rongta's command set and tool. The
+    /// printed characters have not been checked on the RP332.
+    pub fn text_encoded(&mut self, text: &str) -> Result<&mut Self, EscPosError> {
+        let encoded = crate::codepage::encode(text)
+            .map_err(|character| EscPosError::UnsupportedCharacter { character })?;
+        self.buf.extend_from_slice(&encoded);
+        Ok(self)
     }
 
     /// Print text followed by a line feed. Raw bytes, see [`EscPos::text`].
@@ -2140,5 +2167,17 @@ mod tests {
         assert!(p.drawer_pulse(DrawerPin::Pin2, 0, 100).is_err());
         assert!(p.drawer_pulse(DrawerPin::Pin2, 100, 511).is_err());
         assert!(p.is_empty());
+    }
+
+    #[test]
+    fn text_encoded_keeps_ascii_and_reports_unknown_characters() {
+        let mut p = EscPos::new();
+        p.text_encoded("Total 5\n").unwrap();
+        assert_eq!(p.as_bytes(), b"Total 5\n");
+        let error = p.text_encoded("\u{416}").unwrap_err();
+        assert_eq!(p.as_bytes(), b"Total 5\n");
+        assert!(error.to_string().contains("U+0416"), "{error}");
+        p.text_encoded("\u{e9}").unwrap();
+        assert!(p.as_bytes().ends_with(&[FS, b'.', ESC, b't', 19, 0x82]));
     }
 }
