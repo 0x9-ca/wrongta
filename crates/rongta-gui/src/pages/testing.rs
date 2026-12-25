@@ -172,38 +172,22 @@ impl User {
         page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>,
     ) {
         self.click(name, page);
-        let modifiers = egui::Modifiers::COMMAND;
-        let select_all = egui::Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        };
-        let input = egui::RawInput {
-            events: vec![select_all],
-            ..Default::default()
-        };
-        self.frame(input, page);
+        let select_all = key(egui::Key::A, egui::Modifiers::COMMAND);
+        self.frame(select_all, page);
         // Pasting nothing would leave the old text.
         let change = if text.is_empty() {
-            egui::Event::Key {
-                key: egui::Key::Delete,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }
+            key(egui::Key::Delete, egui::Modifiers::NONE)
         } else {
-            egui::Event::Paste(text.into())
-        };
-        self.frame(
             egui::RawInput {
-                events: vec![change],
+                events: vec![egui::Event::Paste(text.into())],
                 ..Default::default()
-            },
-            page,
-        );
+            }
+        };
+        self.frame(change, page);
+    }
+
+    pub(crate) fn press_enter(&self, page: &mut dyn FnMut(&mut egui::Ui) -> Vec<PageAction>) {
+        self.frame(key(egui::Key::Enter, egui::Modifiers::NONE), page);
     }
 
     /// Open the drop-down list `name` and take `option`.
@@ -215,6 +199,20 @@ impl User {
     ) {
         self.click(name, page);
         self.click(option, page);
+    }
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+    let event = egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    egui::RawInput {
+        events: vec![event],
+        ..Default::default()
     }
 }
 

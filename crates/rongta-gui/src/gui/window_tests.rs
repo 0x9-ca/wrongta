@@ -352,9 +352,12 @@ fn a_run_on_other_threads_prints_every_receipt_once() {
     window.fill("Copies", "30");
     window.printed();
     window.click("Print 30 receipts");
+    let start = std::time::Instant::now();
+    while !window.shows("Print now") {
+        assert!(start.elapsed().as_secs() < 60, "the receipts are not ready");
+    }
     window.act(|user, page| user.click("Print now", page));
     window.gui.tab = Tab::Dashboard;
-    let start = std::time::Instant::now();
     while !window.gui.unsaved_work().is_empty() {
         window.commands(super::testing::sized(1180.0, 2400.0));
         assert!(start.elapsed().as_secs() < 60, "the run stands still");
@@ -434,6 +437,30 @@ fn a_dropped_file_goes_to_the_page_that_is_shown() {
     assert!(message.contains("Answer the question first"), "{message}");
     window.click("Cancel");
     assert!(window.shows("Loaded: hello.bin, 6 bytes"));
+}
+
+#[test]
+fn enter_opens_the_file_whose_path_was_typed() {
+    let mut window = Window::new("window_enter");
+    for (clicks, field) in [
+        (&["Print", "Pictures"][..], "Picture file"),
+        (&["Settings", "Copy a setup"], "Setup file"),
+        (
+            &["Settings", "Printer settings", "Logo / firmware"],
+            "Image file",
+        ),
+    ] {
+        for name in clicks {
+            window.click(name);
+        }
+        let name = format!("{}.png", clicks[1]);
+        let missing = std::env::temp_dir().join("no-such-folder").join(&name);
+        window.fill(field, &missing.display().to_string());
+        assert!(!window.shows(&name), "{clicks:?}");
+        window.act(|user, page| user.press_enter(page));
+        // The message names the file.
+        assert!(window.shows(&name), "{clicks:?}");
+    }
 }
 
 #[test]

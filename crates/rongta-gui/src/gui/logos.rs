@@ -446,21 +446,19 @@ impl RongtaGui {
         }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Image file");
-            in_row(ui, 280.0, |ui, width| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.logo_path)
-                        .desired_width(width)
-                        .hint_text("Enter a path or drop files here."),
-                )
-                .labelled_by(label.id);
+            let enter = in_row(ui, 280.0, |ui, width| {
+                let field = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.logo_path)
+                            .desired_width(width)
+                            .hint_text("Enter a path or drop files here."),
+                    )
+                    .labelled_by(label.id);
+                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
             });
-            if ui
-                .add_enabled(
-                    ready && !typed_path(&self.logo_path).is_empty(),
-                    egui::Button::new("Add image"),
-                )
-                .clicked()
-            {
+            let can_add = ready && !typed_path(&self.logo_path).is_empty();
+            let add = ui.add_enabled(can_add, egui::Button::new("Add image"));
+            if can_add && (add.clicked() || enter) {
                 match full_path(&self.logo_path, self.files_dir.as_deref()) {
                     Ok(path) => paths.push(path),
                     Err(e) => self.report_error(e),
