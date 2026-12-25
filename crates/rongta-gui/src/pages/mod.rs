@@ -395,12 +395,15 @@ pub(crate) fn printable_dots(printer: Option<&UsbPrinter>, settings: &PrinterSet
     u16::try_from(dots).unwrap_or(u16::MAX)
 }
 
-/// Print `data`, which holds no password.
+/// Print `data`. With the text of a Wi-Fi code in it, it stays out of the
+/// log, wherever on a page the text was typed.
 pub(crate) fn send(label: &str, data: Vec<u8>) -> PageAction {
+    const WIFI: &[u8] = b"WIFI:";
+    let mut parts = data.windows(WIFI.len());
     PageAction::Send {
         label: label.into(),
+        private: parts.any(|part| part.eq_ignore_ascii_case(WIFI)),
         data,
-        private: false,
     }
 }
 

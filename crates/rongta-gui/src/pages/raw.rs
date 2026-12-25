@@ -17,11 +17,10 @@ use rongta_escpos::decode::{decode, Kind};
 use rongta_escpos::guard::{self, Class, Policy, Report};
 use rongta_escpos::EscPos;
 
-use super::codes::holds_wifi_password;
 use super::files::{dropped_file, file_field, full_path};
 use super::preview::Preview;
 use super::text::push_text;
-use super::{fail, hint, main_button, page_head, send_button, split, warn};
+use super::{fail, hint, main_button, page_head, send, send_button, split, warn};
 use super::{PageAction, PageEnv, Worker};
 
 /// Largest file that can be sent.
@@ -96,7 +95,6 @@ struct Findings {
     total: usize,
     /// Another kind of file, for example "a PNG picture".
     other_format: Option<&'static str>,
-    private: bool,
 }
 
 /// An open question whether to send something unusual.
@@ -202,11 +200,6 @@ impl RawPage {
         if let Some(findings) = findings {
             findings_ui(ui, &findings.report);
         }
-        let action = |data: &[u8]| PageAction::Send {
-            label: label.into(),
-            data: data.into(),
-            private: findings.is_some_and(|f| f.private),
-        };
 
         let button = main_button(ui, label);
         let pressed = send_button(ui, env, button, problem.as_deref());
@@ -228,7 +221,7 @@ impl RawPage {
                     frame,
                 });
             } else {
-                actions.push(action(data));
+                actions.push(send(label, data.to_vec()));
             }
         }
         if let Some(mut open) = question {
@@ -239,7 +232,7 @@ impl RawPage {
                 asked.response.scroll_to_me(None);
             }
             match asked.inner {
-                Some(true) => actions.push(action(data)),
+                Some(true) => actions.push(send(label, data.to_vec())),
                 Some(false) => {}
                 None => self.question = Some(open),
             }
@@ -442,7 +435,6 @@ impl Checked {
             commands,
             total,
             other_format: other_format(&data),
-            private: holds_wifi_password(&data),
         });
         Checked { data, result }
     }
@@ -483,9 +475,9 @@ fn refusal(report: &Report, network: bool) -> Option<String> {
     } else if report.has(Class::Unfinished) {
         "The data ends in the middle of a command. The printer would wait for the rest and take \
          it from the next receipt. Complete the last command or remove it."
-    } else if network && report.has(Class::Configuration) {
-        "The data changes the printer's settings. Wrongta does that only over USB, because a \
-         wrong network setting would cut this connection. Connect the printer by USB."
+    } else if network && (report.has(Class::Configuration) || report.has(Class::NvWrite)) {
+        "The data changes settings or logos stored in the printer. Wrongta does that only over \
+         USB. Connect the printer by USB."
     } else if report.policy() == Policy::Refuse {
         "The data contains a command that must not reach this printer. It cannot be sent."
     } else {
@@ -718,14 +710,15 @@ mod tests {
             assert!(!on && text.contains(why), "{text}");
             assert!(text.contains("At byte "), "{text}");
         }
-        // Settings go over USB only.
-        let settings = rp332::alarm_beep(true);
+        // Settings and logos go over USB only.
         fixture.printer.port_name = "tcp:192.0.2.7:9100".into();
         assert!(is_network_printer(&fixture.printer));
-        let mut page = page(&settings);
-        let mut draw = |ui: &mut egui::Ui| page.show(ui, &fixture.env());
-        let (on, text) = state(&user, "Send hex", &mut draw);
-        assert!(!on && text.contains("only over USB"), "{text}");
+        for stored in [rp332::alarm_beep(true), rp332::nv_logo_clear()] {
+            let mut page = page(&stored);
+            let mut draw = |ui: &mut egui::Ui| page.show(ui, &fixture.env());
+            let (on, text) = state(&user, "Send hex", &mut draw);
+            assert!(!on && text.contains("only over USB"), "{text}");
+        }
     }
 
     #[test]
@@ -891,6 +884,12 @@ mod tests {
             }),
             ..RawPage::default()
         };
+        // A check of other data that is not done yet. This one is next.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        page.checking.start(&user.ctx, false, move || {
+            let _ = wait.recv();
+            Ok(Checked::new(b"other"[..].into()))
+        });
         let mut draw = |ui: &mut egui::Ui| {
             let mut env = fixture.env();
             env.synchronous = false;
@@ -898,6 +897,7 @@ mod tests {
         };
         let (on, text) = state(&user, "Send file", &mut draw);
         assert!(!on && text.contains("still being checked"), "{text}");
+        release.send(()).unwrap();
         let start = std::time::Instant::now();
         let (_, text) = loop {
             let now = state(&user, "Send file", &mut draw);

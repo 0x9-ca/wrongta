@@ -22,11 +22,10 @@ use rongta_escpos::render::{self, render};
 use rongta_escpos::Bitmap;
 use rongta_image::{logo, ImageOptions};
 
-use super::codes::holds_wifi_password;
 use super::files::{dropped_file, file_field, full_path, user_files_blocked};
 use super::preview::Preview;
 use super::{
-    ask, check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send_button,
+    ask, check_print, choice, dpi, fail, hint, labelled, main_button, page_head, send, send_button,
     split, untested, warn, PageAction, PageEnv, Worker,
 };
 
@@ -888,12 +887,7 @@ impl ReceiptPage {
             1 => "Print receipt".into(),
             total => format!("Print receipt {} of {total}", run.done + 1),
         };
-        let private = holds_wifi_password(&data);
-        Some(PageAction::Send {
-            label,
-            data,
-            private,
-        })
+        Some(send(&label, data))
     }
 
     /// The window calls this when a print of this page has ended, and also

@@ -15,8 +15,8 @@ use rongta_escpos::{
 use super::preview::Preview;
 use super::text::{align_choice, begin, push_text, Ending};
 use super::{
-    choice, hint, labelled, main_button, page_head, send_button, split, untested, warn, PageAction,
-    PageEnv,
+    choice, hint, labelled, main_button, page_head, send, send_button, split, untested, warn,
+    PageAction, PageEnv,
 };
 
 /// Phones have trouble with a QR code whose modules are smaller than this.
@@ -131,11 +131,7 @@ impl CodesPage {
         let button = main_button(ui, label);
         if send_button(ui, env, button, problem) {
             if let Ok(data) = bytes {
-                actions.push(PageAction::Send {
-                    label: label.into(),
-                    data,
-                    private: self.is_private(),
-                });
+                actions.push(send(label, data));
             }
         }
         match self.symbol {
@@ -145,11 +141,6 @@ impl CodesPage {
             }
             _ => untested(ui, "Codes"),
         }
-    }
-
-    /// The print holds a password, so its bytes stay out of the log.
-    fn is_private(&self) -> bool {
-        self.symbol == Symbol::Qr && self.qr.is_private()
     }
 
     /// The whole print, or why there is none.
@@ -718,12 +709,6 @@ impl QrForm {
         }
     }
 
-    /// Wi-Fi codes hold a password, also when somebody writes one by hand.
-    fn is_private(&self) -> bool {
-        self.content == QrContent::Wifi
-            || self.content == QrContent::Text && holds_wifi_password(self.text.as_bytes())
-    }
-
     /// The text in the code.
     fn data(&self) -> Result<String, String> {
         match self.content {
@@ -772,13 +757,6 @@ impl QrForm {
             .map_err(|e| explain(&e))?;
         Ok(())
     }
-}
-
-/// True for data that contains the text of a Wi-Fi code.
-pub(super) fn holds_wifi_password(data: &[u8]) -> bool {
-    const START: &[u8] = b"WIFI:";
-    data.windows(START.len())
-        .any(|w| w.eq_ignore_ascii_case(START))
 }
 
 // -- PDF417 -----------------------------------------------------------------
@@ -1055,14 +1033,28 @@ mod tests {
         let actions = user.click("Print QR code", &mut draw);
         assert!(!contains(sent(&actions).1, b"espresso1"));
 
-        // A code written by hand is as private.
+        // Written by hand it is as private, in every kind of code.
         for (text, private) in [("wifi:S:x;P:secret;;", true), ("Hello", false)] {
-            let page = qr(QrForm {
-                content: QrContent::Text,
-                text: text.into(),
-                ..QrForm::default()
-            });
-            assert_eq!(page.is_private(), private, "{text}");
+            let mut page = CodesPage {
+                above: "Guests".into(),
+                ..qr(QrForm {
+                    content: QrContent::Text,
+                    text: text.into(),
+                    ..QrForm::default()
+                })
+            };
+            page.pdf417.data = text.into();
+            page.barcode.data = text.into();
+            page.barcode.width = 2;
+            for (symbol, button) in [
+                (Symbol::Qr, "Print QR code"),
+                (Symbol::Pdf417, "Print PDF417 code"),
+                (Symbol::Barcode, "Print barcode"),
+            ] {
+                page.symbol = symbol;
+                let actions = user.click(button, &mut |ui| page.show(ui, &fixture.env()));
+                assert_eq!(sent(&actions).2, private, "{button} {text}");
+            }
         }
     }
 
