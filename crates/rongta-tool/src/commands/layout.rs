@@ -34,7 +34,7 @@ pub(super) fn print(cli: &Cli, target: &Target, paper: &PaperOptions, data: &[u8
         let page = drawing::draw(data, paper.width_dots())?;
         files::write(file, drawing::png(&page)?)?;
         if !paper.send.diverts() {
-            output::document(object! { "sent" => false, "bytes" => data.len() });
+            output::document(object! { "bytes" => data.len(), "bytes_sent" => 0u8 });
             if file != "-" {
                 note!("nothing was sent");
             }

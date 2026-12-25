@@ -3,10 +3,6 @@
 //! The printer cannot list them, so a copy of every upload is kept beside the
 //! settings, in the place that `wrongta-gui` uses too.
 
-use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
-
 use rongta_app::{default_settings_dir, App, Backend, StoredLogoError};
 use rongta_image::stored_logos::{self, Entry, LogoList};
 use rongta_image::RasterWarning;
@@ -120,18 +116,7 @@ fn export(target: &Target, folder: &str) -> Outcome {
     if list.entries().is_empty() {
         return Err(format!("there are no copies of logos for {}", printer.port_name).into());
     }
-    // Among other pictures the numbers would mean nothing, and a second
-    // export with fewer logos would leave some of the first.
-    let path = Path::new(folder);
-    match fs::create_dir(path) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let empty = fs::read_dir(path).map(|mut entries| entries.next().is_none());
-            if !empty.map_err(|e| format!("cannot use {folder}: {e}"))? {
-                return Err(format!("{folder} is not empty. Name a new folder").into());
-            }
-        }
-        created => created.map_err(|e| format!("cannot create {folder}: {e}"))?,
-    }
+    let path = files::new_folder(folder)?;
     let mut names = Vec::new();
     for (slot, entry) in (1..).zip(list.entries()) {
         let name = format!("logo-{slot:02}.png");

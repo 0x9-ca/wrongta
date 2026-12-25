@@ -50,7 +50,7 @@ pub(crate) fn divert(
     if let Some(file) = &options.output {
         files::write(file, data)?;
     }
-    output::document(object! { "sent" => false });
+    output::document(object! { "bytes_sent" => 0u8 });
     // `-` leaves stdout to the bytes.
     if options.output.as_deref() != Some("-") {
         note!("{} bytes, nothing was sent", data.len());
@@ -88,7 +88,7 @@ pub(crate) fn write(device: &mut Device, data: &[u8]) -> Outcome {
 /// which needs no words.
 pub(crate) fn report_sent(target: &Target, device: &Device, bytes: usize) -> Outcome {
     let printer = &device.app.require_printer()?.port_name;
-    output::document(object! { "printer" => printer, "sent" => true, "bytes_sent" => bytes });
+    output::document(object! { "printer" => printer, "bytes_sent" => bytes });
     if target.is_simulated() {
         note!("simulated: {bytes} bytes for {printer}, nothing was printed");
     }

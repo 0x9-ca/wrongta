@@ -163,11 +163,16 @@ pub(crate) enum Command {
     /// values.
     ///
     /// A template is a text file in which `{name}` stands for a value and
-    /// lines such as `@bold`, `@row`, `@qr` and `@cut` format it. The folder
-    /// docs/examples has some, with explanations. Pictures are only taken from
-    /// the folder of the template and the folders in it. With several
+    /// lines such as `@bold`, `@row`, `@qr` and `@cut` format it. `examples`
+    /// writes some to a folder, with explanations. Pictures are only taken
+    /// from the folder of the template and the folders in it. With several
     /// receipts, all are checked before the first is printed.
     Print(PrintArgs),
+    /// Write example templates for `print` to a folder.
+    Examples {
+        /// Folder for the files. It has to be new or empty.
+        folder: String,
+    },
     /// Print text.
     ///
     /// Every argument is a line: `text "Table 4" "2 x Espresso"`. Code pages,
@@ -489,6 +494,7 @@ impl Command {
             | Command::Beep(_)
             | Command::Send(_) => Accepts::DATA,
             Command::Monitor { .. }
+            | Command::Examples { .. }
             | Command::Decode(_)
             | Command::Render(_)
             | Command::Emulate(_)

@@ -75,6 +75,22 @@ fn replace_through(temporary: &Path, target: &Path, data: &[u8]) -> io::Result<(
     replaced
 }
 
+/// Create `folder`, or use it when it is empty. Files of a set among others
+/// could not be told apart, and none may be overwritten.
+pub(crate) fn new_folder(folder: &str) -> Outcome<PathBuf> {
+    let path = PathBuf::from(folder);
+    match fs::create_dir(&path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let empty = fs::read_dir(&path).map(|mut entries| entries.next().is_none());
+            if !empty.map_err(|e| format!("cannot use {folder}: {e}"))? {
+                return Err(format!("{folder} is not empty. Name a new folder").into());
+            }
+        }
+        created => created.map_err(|e| format!("cannot create {folder}: {e}"))?,
+    }
+    Ok(path)
+}
+
 /// Read `file`, or stdin for `-`. More than `most` bytes are an error, so that
 /// a wrong file or an endless pipe cannot fill the memory.
 pub(crate) fn read(file: &str, most: u64) -> Outcome<Vec<u8>> {

@@ -62,12 +62,21 @@ fn every_example_prints() {
         }
     }
     assert!(printer.is_done());
-    // No example is left out here.
-    for entry in std::fs::read_dir(example("")).unwrap() {
-        let path = entry.unwrap().path().to_str().unwrap().replace('\\', "/");
+    // No example is left out here, or in the program.
+    let folder = tool.file("examples");
+    tool.ok(&["examples", folder.to_str().unwrap()]);
+    let written = std::fs::read_dir(&folder).unwrap().count();
+    let entries: Vec<_> = std::fs::read_dir(example("")).unwrap().collect();
+    assert_eq!(entries.len(), written);
+    for entry in entries {
+        let entry = entry.unwrap();
+        let path = entry.path().to_str().unwrap().replace('\\', "/");
         let used = used.iter().any(|file| file.replace('\\', "/") == path);
         assert!(used, "{path} is not tested");
+        let copy = std::fs::read(folder.join(entry.file_name())).unwrap();
+        assert_eq!(copy, std::fs::read(entry.path()).unwrap(), "{path}");
     }
+    tool.fails(&["examples", folder.to_str().unwrap()], 1, "not empty");
 }
 
 #[test]

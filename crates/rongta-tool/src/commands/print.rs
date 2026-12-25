@@ -1,4 +1,5 @@
-//! `print`: receipts from a template and a file with values.
+//! `print`: receipts from a template and a file with values. `examples`:
+//! templates to start with.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +15,7 @@ use crate::delivery::{report_sent, write};
 use crate::error::{Failure, Outcome};
 use crate::files;
 use crate::json::object;
-use crate::output::{self, note, warning};
+use crate::output::{self, note, out, warning};
 use crate::safety::check_data;
 use crate::target::Target;
 use crate::values::{self, Record, Values};
@@ -29,6 +30,45 @@ const MAX_RECEIPTS: usize = 500;
 const MAX_BYTES: usize = 64 << 20;
 /// Pictures kept in memory. A table can name another one in every row.
 const MAX_PICTURES: usize = 100;
+
+/// The files of docs/examples.
+const EXAMPLES: [(&str, &str); 5] = [
+    (
+        "receipt.txt",
+        include_str!("../../../../docs/examples/receipt.txt"),
+    ),
+    (
+        "receipt.json",
+        include_str!("../../../../docs/examples/receipt.json"),
+    ),
+    (
+        "voucher.txt",
+        include_str!("../../../../docs/examples/voucher.txt"),
+    ),
+    (
+        "vouchers.csv",
+        include_str!("../../../../docs/examples/vouchers.csv"),
+    ),
+    (
+        "queue-ticket.txt",
+        include_str!("../../../../docs/examples/queue-ticket.txt"),
+    ),
+];
+
+/// `examples`: the program is also given away without its documentation.
+pub(crate) fn examples(folder: &str) -> Outcome {
+    let path = files::new_folder(folder)?;
+    for (name, text) in EXAMPLES {
+        files::replace(&path.join(name), text)?;
+        out!("{name}");
+    }
+    note!("Open the .txt files in an editor. The first lines say how to print them.");
+    output::document(object! {
+        "folder" => folder,
+        "files" => EXAMPLES.map(|(name, _)| name).to_vec(),
+    });
+    Ok(())
+}
 
 pub(crate) fn print(cli: &Cli, target: &Target, args: &PrintArgs) -> Outcome {
     args.paper.check()?;

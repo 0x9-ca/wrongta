@@ -49,6 +49,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         },
         Command::Status => device::status(cli, target),
         Command::Print(args) => print::print(cli, target, args),
+        Command::Examples { folder } => print::examples(folder),
         Command::Text(args) => layout::text(cli, target, args),
         Command::Barcode(args) => layout::barcode(cli, target, args),
         Command::Qr(args) => layout::qr(cli, target, args),
