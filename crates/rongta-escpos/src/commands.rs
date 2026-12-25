@@ -32,8 +32,14 @@ pub enum BarcodeKind {
     Itf,
     Codabar,
     Code93,
-    /// CODE128. Data may start with a `{A`, `{B` or `{C` code-set selector;
-    /// without one, code set B is selected and literal `{` are escaped.
+    /// CODE128. Data without a selector prints as it is in code set B.
+    ///
+    /// Data that starts with `{A`, `{B` or `{C` uses the selector syntax of
+    /// `GS k`: `{A`, `{B` and `{C` change the code set, `{S` takes one
+    /// character from the other of sets A and B, `{1` to `{4` are FNC1 to
+    /// FNC4 and `{{` is a literal `{`. In code set C the data is written as
+    /// ordinary digits, two per symbol character: `{C123456` prints 123456.
+    /// [`code128_auto`] writes this syntax for a plain text.
     Code128,
 }
 
@@ -53,6 +59,55 @@ impl BarcodeKind {
         }
     }
 
+    /// The complete number of an EAN or UPC barcode: a missing check digit is
+    /// appended, a wrong one is refused with
+    /// [`EscPosError::WrongCheckDigit`], which names the right one.
+    ///
+    /// The six, seven or eight digit forms of UPC-E give all eight digits
+    /// (number system 0, the six printed digits, check digit); the 11 and 12
+    /// digit forms give the 12 digits of the UPC-A number. The other
+    /// symbologies have no check digit in their data and return it unchanged.
+    /// In every case the data is validated as [`EscPos::barcode`] does, which
+    /// also accepts the result.
+    pub fn with_check_digit(self, data: &str) -> Result<String, EscPosError> {
+        let encoded = self.encode_data(data.as_bytes())?;
+        let full_length = match self {
+            BarcodeKind::UpcA => 12,
+            BarcodeKind::Ean13 => 13,
+            BarcodeKind::Ean8 => 8,
+            BarcodeKind::UpcE => {
+                // The check digit of UPC-E is that of the expanded number.
+                let check = char::from(gs1_check_digit(&encoded[..11]));
+                return Ok(match data.len() {
+                    6 => format!("0{data}{check}"),
+                    7 | 11 => format!("{data}{check}"),
+                    _ => data.to_string(),
+                });
+            }
+            _ => return Ok(data.to_string()),
+        };
+        let mut number = data.to_string();
+        if number.len() < full_length {
+            number.push(char::from(gs1_check_digit(&encoded)));
+        }
+        Ok(number)
+    }
+
+    /// Refuse a number whose last digit is not its check digit.
+    fn verify_check_digit(self, number: &[u8]) -> Result<(), EscPosError> {
+        if let Some((&found, digits)) = number.split_last() {
+            let expected = gs1_check_digit(digits);
+            if found != expected {
+                return Err(EscPosError::WrongCheckDigit {
+                    kind: self,
+                    expected: char::from(expected),
+                    found: char::from(found),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Normalise and validate barcode data for this symbology.
     fn encode_data(self, data: &[u8]) -> Result<Vec<u8>, EscPosError> {
         let invalid = |reason: &'static str| EscPosError::InvalidBarcode { kind: self, reason };
@@ -61,6 +116,9 @@ impl BarcodeKind {
             BarcodeKind::UpcA => {
                 if !(all_digits && matches!(data.len(), 11 | 12)) {
                     return Err(invalid("UPC-A needs 11 or 12 digits"));
+                }
+                if data.len() == 12 {
+                    self.verify_check_digit(data)?;
                 }
                 data.to_vec()
             }
@@ -72,11 +130,38 @@ impl BarcodeKind {
                         "UPC-E needs 6 digits, or 7, 8, 11 or 12 digits starting with 0",
                     ));
                 }
-                data.to_vec()
+                // Rongta's RP80 command set takes only the 11 or 12 digits of
+                // the UPC-A number, so the short forms are written out.
+                match data {
+                    [_, _, _, _, _, _] => expand_upc_e(data).to_vec(),
+                    [_, six @ .., check] if six.len() == 6 => {
+                        let mut number = expand_upc_e(six).to_vec();
+                        number.push(*check);
+                        self.verify_check_digit(&number)?;
+                        number.truncate(11);
+                        number
+                    }
+                    [_, six @ ..] if six.len() == 6 => expand_upc_e(six).to_vec(),
+                    _ => {
+                        if !has_upc_e_form(&data[..11]) {
+                            return Err(invalid(
+                                "this UPC-A number has too few zeros for the short UPC-E form; \
+                                 print it as UPC-A",
+                            ));
+                        }
+                        if data.len() == 12 {
+                            self.verify_check_digit(data)?;
+                        }
+                        data.to_vec()
+                    }
+                }
             }
             BarcodeKind::Ean13 => {
                 if !(all_digits && matches!(data.len(), 12 | 13)) {
                     return Err(invalid("EAN-13 needs 12 or 13 digits"));
+                }
+                if data.len() == 13 {
+                    self.verify_check_digit(data)?;
                 }
                 data.to_vec()
             }
@@ -84,14 +169,19 @@ impl BarcodeKind {
                 if !(all_digits && matches!(data.len(), 7 | 8)) {
                     return Err(invalid("EAN-8 needs 7 or 8 digits"));
                 }
+                if data.len() == 8 {
+                    self.verify_check_digit(data)?;
+                }
                 data.to_vec()
             }
             BarcodeKind::Code39 => {
-                let ok = data.iter().all(|b| {
-                    b.is_ascii_digit() || b.is_ascii_uppercase() || b" $%*+-./".contains(b)
-                });
-                if data.is_empty() || !ok {
-                    return Err(invalid("CODE39 accepts 0-9, A-Z, space and $%*+-./"));
+                // `*` is the start and stop character, which the printer adds.
+                let data = match data {
+                    [b'*', inner @ .., b'*'] => inner,
+                    _ => data,
+                };
+                if data.is_empty() || !data.iter().all(|b| is_code39(*b)) {
+                    return Err(invalid("CODE39 accepts 0-9, A-Z, space and $%+-./"));
                 }
                 data.to_vec()
             }
@@ -102,13 +192,23 @@ impl BarcodeKind {
                 data.to_vec()
             }
             BarcodeKind::Codabar => {
-                let ok = data
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || b"ABCDabcd$+-./:".contains(b));
-                if data.is_empty() || !ok {
-                    return Err(invalid("CODABAR accepts 0-9, A-D and $+-./:"));
+                let data = data.to_ascii_uppercase();
+                let ok = match data.as_slice() {
+                    [b'A'..=b'D', inner @ .., b'A'..=b'D'] => {
+                        !inner.is_empty()
+                            && inner
+                                .iter()
+                                .all(|b| b.is_ascii_digit() || b"$+-./:".contains(b))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(invalid(
+                        "CODABAR needs a start and a stop character from A to D around \
+                         0-9 and $+-./:, for example A123456A",
+                    ));
                 }
-                data.to_vec()
+                data
             }
             BarcodeKind::Code93 => {
                 if data.is_empty() || !data.is_ascii() {
@@ -117,33 +217,36 @@ impl BarcodeKind {
                 data.to_vec()
             }
             BarcodeKind::Code128 => {
+                if data.is_empty() {
+                    return Err(invalid("CODE128 data is empty"));
+                }
                 if !data.is_ascii() {
                     return Err(invalid("CODE128 accepts ASCII 0x00-0x7F"));
                 }
-                match data {
-                    [b'{', b'A' | b'B' | b'C', rest @ ..] => {
-                        if rest.is_empty() {
-                            return Err(invalid("CODE128 data is empty"));
-                        }
-                        data.to_vec()
+                if let [b'{', b'A' | b'B' | b'C', ..] = data {
+                    encode_code128(data)?
+                } else {
+                    if data.iter().any(|b| *b < 0x20) {
+                        return Err(invalid(
+                            "CODE128 code set B accepts printable ASCII; \
+                             prefix the data with {A for control characters",
+                        ));
                     }
-                    _ => {
-                        if data.is_empty() || data.iter().any(|b| *b < 0x20) {
-                            return Err(invalid(
-                                "CODE128 code set B accepts printable ASCII; \
-                                 prefix the data with {A for control characters",
-                            ));
-                        }
-                        let mut out = Vec::with_capacity(data.len() + 2);
-                        out.extend_from_slice(b"{B");
-                        for &b in data {
-                            out.push(b);
-                            if b == b'{' {
-                                out.push(b'{');
-                            }
-                        }
-                        out
+                    // Counted in the caller's characters: `{B` and the second
+                    // `{` of each pair are added here.
+                    let braces = data.iter().filter(|b| **b == b'{').count();
+                    let max = (usize::from(u8::MAX) - 2).saturating_sub(braces);
+                    if data.len() > max {
+                        return Err(EscPosError::TooLong {
+                            what: "barcode data",
+                            len: data.len(),
+                            max,
+                        });
                     }
+                    let mut out = Vec::with_capacity(data.len() + 2);
+                    out.extend_from_slice(b"{B");
+                    push_code128_text(&mut out, data);
+                    out
                 }
             }
         };
@@ -156,6 +259,244 @@ impl BarcodeKind {
         }
         Ok(encoded)
     }
+}
+
+/// The GS1 check digit (as an ASCII digit) of `digits`, which must be ASCII
+/// digits without the check digit. The digits count 3 and 1 in turn, starting
+/// with 3 at the right end.
+fn gs1_check_digit(digits: &[u8]) -> u8 {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .zip([3, 1].into_iter().cycle())
+        .map(|(digit, weight)| u32::from(digit - b'0') * weight)
+        .sum();
+    // At most 9, so the cast keeps the value.
+    b'0' + ((10 - sum % 10) % 10) as u8
+}
+
+/// The 11 digit UPC-A number (without check digit) that the six printed
+/// digits of a UPC-E barcode stand for. `six` must hold six ASCII digits.
+fn expand_upc_e(six: &[u8]) -> [u8; 11] {
+    let mut out = [b'0'; 11];
+    // How many of the six digits belong to the manufacturer part, and where
+    // the others go. The last digit selects the rule.
+    match six[5] {
+        b'0'..=b'2' => {
+            out[1..3].copy_from_slice(&six[..2]);
+            out[3] = six[5];
+            out[8..].copy_from_slice(&six[2..5]);
+        }
+        b'3' => {
+            out[1..4].copy_from_slice(&six[..3]);
+            out[9..].copy_from_slice(&six[3..5]);
+        }
+        b'4' => {
+            out[1..5].copy_from_slice(&six[..4]);
+            out[10] = six[4];
+        }
+        _ => {
+            out[1..6].copy_from_slice(&six[..5]);
+            out[10] = six[5];
+        }
+    }
+    out
+}
+
+/// True when the 11 digit UPC-A number `u` can be written as UPC-E.
+fn has_upc_e_form(u: &[u8]) -> bool {
+    [
+        [u[1], u[2], u[8], u[9], u[10], u[3]],
+        [u[1], u[2], u[3], u[9], u[10], b'3'],
+        [u[1], u[2], u[3], u[4], u[10], b'4'],
+        [u[1], u[2], u[3], u[4], u[5], u[10]],
+    ]
+    .iter()
+    .any(|six| expand_upc_e(six) == u)
+}
+
+fn is_code39(b: u8) -> bool {
+    b.is_ascii_digit() || b.is_ascii_uppercase() || b" $%+-./".contains(&b)
+}
+
+/// Append `text` with every `{` doubled, as code set B data.
+fn push_code128_text(out: &mut Vec<u8>, text: &[u8]) {
+    for &b in text {
+        out.push(b);
+        if b == b'{' {
+            out.push(b'{');
+        }
+    }
+}
+
+/// Encode CODE128 data in the selector syntax (see [`BarcodeKind::Code128`]).
+///
+/// Everything the symbology cannot hold is refused here, because the printer
+/// stops the command at the first bad byte and prints the rest as text.
+fn encode_code128(data: &[u8]) -> Result<Vec<u8>, EscPosError> {
+    let invalid = |reason| EscPosError::InvalidBarcode {
+        kind: BarcodeKind::Code128,
+        reason,
+    };
+    let in_set = |set: u8, b: u8| match set {
+        b'A' => b < 0x60,
+        _ => b >= 0x20 && b != b'{',
+    };
+    let wrong_character = |set: u8| {
+        invalid(match set {
+            b'A' => {
+                "CODE128 code set A has no lower case and no {|}~; \
+                 use {B, and {B{{ for data that starts with {"
+            }
+            _ => "CODE128 code set B has no control characters; use {A for them",
+        })
+    };
+    let mut out = Vec::with_capacity(data.len());
+    let mut set = 0u8;
+    let mut has_data = false;
+    let mut rest = data;
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b == b'{' {
+            let selector = rest.first().copied();
+            rest = rest.get(1..).unwrap_or_default();
+            match selector {
+                Some(new @ (b'A' | b'B' | b'C')) => {
+                    // Selecting the active set again would add a symbol
+                    // character with another meaning (FNC4).
+                    if new != set {
+                        out.extend_from_slice(&[b'{', new]);
+                        set = new;
+                    }
+                }
+                Some(b'1') => out.extend_from_slice(b"{1"),
+                Some(fnc @ b'2'..=b'4') if set != b'C' => out.extend_from_slice(&[b'{', fnc]),
+                Some(b'{') if set == b'B' => {
+                    out.extend_from_slice(b"{{");
+                    has_data = true;
+                }
+                Some(b'S') if set != b'C' => {
+                    out.extend_from_slice(b"{S");
+                    let other = if set == b'A' { b'B' } else { b'A' };
+                    match rest {
+                        [b'{', b'{', tail @ ..] if other == b'B' => {
+                            out.extend_from_slice(b"{{");
+                            rest = tail;
+                        }
+                        [c, tail @ ..] if in_set(other, *c) => {
+                            out.push(*c);
+                            rest = tail;
+                        }
+                        [] => return Err(invalid("CODE128 {S needs a character after it")),
+                        _ => return Err(wrong_character(other)),
+                    }
+                    has_data = true;
+                }
+                _ => {
+                    return Err(invalid(
+                        "CODE128 allows after { only A, B, C, 1 to 4, S or a second {, \
+                         and in code set C only A, B or 1",
+                    ))
+                }
+            }
+        } else if set == b'C' {
+            match (b, rest) {
+                (b'0'..=b'9', [low @ b'0'..=b'9', tail @ ..]) => {
+                    out.push((b - b'0') * 10 + (low - b'0'));
+                    rest = tail;
+                }
+                _ => {
+                    return Err(invalid(
+                        "CODE128 code set C takes pairs of digits; \
+                         use {B for a single digit or other characters",
+                    ))
+                }
+            }
+            has_data = true;
+        } else {
+            if !in_set(set, b) {
+                return Err(wrong_character(set));
+            }
+            out.push(b);
+            has_data = true;
+        }
+    }
+    if has_data {
+        Ok(out)
+    } else {
+        Err(invalid("CODE128 data is empty"))
+    }
+}
+
+/// Write plain `text` in the CODE128 selector syntax with the shortest mix of
+/// code sets B and C, for [`EscPos::barcode`].
+///
+/// Code set C packs two digits into one symbol character, so a long number
+/// prints in about half the width: `No.123456` becomes `{BNo.{C123456`. Every
+/// character of `text` is data, `{` included. Printable ASCII only; control
+/// characters need code set A, which the caller has to select.
+///
+/// The bytes follow the example in Rongta's RP80 command set. Code set C has
+/// not been tested on the RP332.
+pub fn code128_auto(text: &str) -> Result<String, EscPosError> {
+    let invalid = |reason| EscPosError::InvalidBarcode {
+        kind: BarcodeKind::Code128,
+        reason,
+    };
+    if text.is_empty() {
+        return Err(invalid("CODE128 data is empty"));
+    }
+    if !text.bytes().all(|b| (0x20..0x80).contains(&b)) {
+        return Err(invalid("CODE128 code set B accepts printable ASCII"));
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut set = ' ';
+    let mut push = |new: char, part: &str| {
+        if part.is_empty() {
+            return;
+        }
+        if new != set {
+            out.push('{');
+            out.push(new);
+            set = new;
+        }
+        out.push_str(&if new == 'B' {
+            part.replace('{', "{{")
+        } else {
+            part.to_string()
+        });
+    };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let at_start = rest.len() == text.len();
+        let at_end = digits == rest.len();
+        // A change of set costs one symbol character, and code set C at the
+        // start none, so shorter runs would not get narrower.
+        let shortest = match (at_start, at_end) {
+            (true, true) if digits == 2 => 2,
+            (true, _) | (_, true) => 4,
+            _ => 6,
+        };
+        if digits >= shortest {
+            // The odd digit of a run goes to the side that is in set B anyway.
+            let odd = digits % 2;
+            let pairs_start = if at_start { 0 } else { odd };
+            let pairs_end = pairs_start + digits - odd;
+            push('B', &rest[..pairs_start]);
+            push('C', &rest[pairs_start..pairs_end]);
+            push('B', &rest[pairs_end..digits]);
+            rest = &rest[digits..];
+        } else {
+            let text_len = rest[digits..]
+                .bytes()
+                .take_while(|b| !b.is_ascii_digit())
+                .count();
+            push('B', &rest[..digits + text_len]);
+            rest = &rest[digits + text_len..];
+        }
+    }
+    Ok(out)
 }
 
 /// Error returned by command builders whose arguments are out of range.
@@ -175,6 +516,12 @@ pub enum EscPosError {
     InvalidBarcode {
         kind: BarcodeKind,
         reason: &'static str,
+    },
+    /// The last digit of an EAN or UPC number is not its check digit.
+    WrongCheckDigit {
+        kind: BarcodeKind,
+        expected: char,
+        found: char,
     },
     /// A numeric parameter is outside the range allowed by the command.
     OutOfRange {
@@ -210,6 +557,15 @@ impl fmt::Display for EscPosError {
             EscPosError::InvalidBarcode { kind, reason } => {
                 write!(f, "invalid {kind:?} barcode data: {reason}")
             }
+            EscPosError::WrongCheckDigit {
+                kind,
+                expected,
+                found,
+            } => write!(
+                f,
+                "invalid {kind:?} barcode data: the last digit is the check digit and must be \
+                 {expected}, not {found}"
+            ),
             EscPosError::OutOfRange {
                 what,
                 value,
@@ -924,5 +1280,168 @@ mod tests {
             .is_err()); // 256 with {B
         assert!(p.is_empty());
         assert!(p.barcode(BarcodeKind::Code128, &[b'A'; 253], 50, 2).is_ok());
+    }
+
+    /// The `n d1..dn` part of the barcode command for `data`.
+    fn barcode_data(kind: BarcodeKind, data: &[u8]) -> Result<Vec<u8>, EscPosError> {
+        let mut p = EscPos::new();
+        p.barcode(kind, data, 50, 2)?;
+        let bytes = p.into_bytes();
+        assert_eq!(usize::from(bytes[9]), bytes.len() - 10);
+        Ok(bytes[10..].to_vec())
+    }
+
+    #[test]
+    fn check_digits_are_verified() {
+        for (kind, right, wrong, digit) in [
+            (BarcodeKind::Ean13, "4006381333931", "4006381333930", '1'),
+            (BarcodeKind::Ean13, "5901234123457", "5901234123450", '7'),
+            (BarcodeKind::Ean8, "73513537", "73513530", '7'),
+            (BarcodeKind::UpcA, "036000291452", "036000291450", '2'),
+            (BarcodeKind::UpcE, "04252614", "04252610", '4'),
+            (BarcodeKind::UpcE, "042100005264", "042100005260", '4'),
+        ] {
+            let error = barcode_data(kind, wrong.as_bytes()).unwrap_err();
+            let expected = EscPosError::WrongCheckDigit { kind, expected: digit, found: '0' };
+            assert_eq!(error, expected, "{wrong}");
+            assert!(error.to_string().contains(&format!("must be {digit}, not 0")));
+            assert_eq!(kind.with_check_digit(right).unwrap(), right);
+            assert!(kind.with_check_digit(wrong).is_err());
+            // The short form is sent as typed; the printer adds the digit.
+            let short = &right[..right.len() - 1];
+            assert_eq!(kind.with_check_digit(short).unwrap(), right);
+            assert!(barcode_data(kind, short.as_bytes()).is_ok());
+        }
+        assert_eq!(barcode_data(BarcodeKind::Ean13, b"400638133393").unwrap(), b"400638133393");
+        assert_eq!(barcode_data(BarcodeKind::Ean8, b"73513537").unwrap(), b"73513537");
+        // A check digit of 0, where 10 - 0 would give 10.
+        assert_eq!(BarcodeKind::Ean8.with_check_digit("0000000").unwrap(), "00000000");
+        // Symbologies without one: validated, then unchanged.
+        assert_eq!(BarcodeKind::Itf.with_check_digit("1234").unwrap(), "1234");
+        assert!(BarcodeKind::Itf.with_check_digit("123").is_err());
+    }
+
+    #[test]
+    fn upc_e_is_sent_as_its_upc_a_number() {
+        for (six, number) in [
+            ("425261", "04210000526"),
+            ("123450", "01200000345"),
+            ("123453", "01230000045"),
+            ("123454", "01234000005"),
+            ("123457", "01234500007"),
+        ] {
+            let sent = |data: &str| barcode_data(BarcodeKind::UpcE, data.as_bytes()).unwrap();
+            assert_eq!(sent(six), number.as_bytes());
+            assert_eq!(sent(&format!("0{six}")), number.as_bytes());
+            let full = BarcodeKind::UpcE.with_check_digit(six).unwrap();
+            assert_eq!((full.len(), &full[..7]), (8, format!("0{six}").as_str()));
+            assert_eq!(sent(&full), number.as_bytes());
+            // The long forms are sent as typed.
+            assert_eq!(sent(number), number.as_bytes());
+            let long = BarcodeKind::UpcE.with_check_digit(number).unwrap();
+            assert_eq!(sent(&long), long.as_bytes());
+            assert_eq!(long.chars().last(), full.chars().last());
+        }
+        // Every six digit code expands to a number that has a UPC-E form.
+        for n in (0..1_000_000).step_by(37) {
+            let number = expand_upc_e(format!("{n:06}").as_bytes());
+            assert!(has_upc_e_form(&number), "{n:06}");
+        }
+        assert!(barcode_data(BarcodeKind::UpcE, b"01234567890").is_err());
+        assert!(barcode_data(BarcodeKind::UpcE, b"036000291452").is_err());
+        assert!(barcode_data(BarcodeKind::UpcE, b"12345").is_err());
+    }
+
+    #[test]
+    fn code39_start_and_stop_characters() {
+        assert_eq!(barcode_data(BarcodeKind::Code39, b"AB 12").unwrap(), b"AB 12");
+        assert_eq!(barcode_data(BarcodeKind::Code39, b"*AB*").unwrap(), b"AB");
+        for bad in [&b"12*34"[..], b"*", b"**", b"*AB", b"***"] {
+            assert!(barcode_data(BarcodeKind::Code39, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn codabar_needs_start_and_stop_characters() {
+        assert_eq!(barcode_data(BarcodeKind::Codabar, b"A12-34B").unwrap(), b"A12-34B");
+        assert_eq!(barcode_data(BarcodeKind::Codabar, b"a123b").unwrap(), b"A123B");
+        for bad in [&b"123456"[..], b"1A2B3", b"A", b"AB", b"A12", b"A1B2C", b"A1E"] {
+            assert!(barcode_data(BarcodeKind::Codabar, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn code128_code_set_c_sends_one_byte_per_digit_pair() {
+        // The example "No. 123456" of Rongta's RP80 command set.
+        assert_eq!(
+            barcode_data(BarcodeKind::Code128, b"{BNo.{C123456").unwrap(),
+            [123, 66, 78, 111, 46, 123, 67, 12, 34, 56]
+        );
+        assert_eq!(barcode_data(BarcodeKind::Code128, b"{C0099").unwrap(), [123, 67, 0, 99]);
+        // FNC1 (GS1-128) and a change of set inside the data.
+        assert_eq!(
+            barcode_data(BarcodeKind::Code128, b"{C{101{B2x").unwrap(),
+            [123, 67, 123, 49, 1, 123, 66, b'2', b'x']
+        );
+    }
+
+    #[test]
+    fn code128_selectors_are_validated() {
+        for (data, sent) in [
+            (&b"{AAB\x01"[..], &b"{AAB\x01"[..]),
+            (b"{Ba{{b", b"{Ba{{b"),
+            (b"{AA{SbC", b"{AA{SbC"),
+            (b"{Ba{S\x01", b"{Ba{S\x01"),
+            (b"{AA{S{{", b"{AA{S{{"),
+            (b"{B{3x", b"{B{3x"),
+            // The active set is not selected a second time.
+            (b"{Bab{Bcd", b"{Babcd"),
+        ] {
+            assert_eq!(barcode_data(BarcodeKind::Code128, data).unwrap(), sent, "{data:?}");
+        }
+        for bad in [
+            &b"{Aabc"[..], b"{B\x01", b"{Bab{x", b"{Bab{", b"{B{", b"{B{C", b"{ABC}", b"{A", b"{A{{",
+            b"{C1", b"{C123", b"{C12a4", b"{CABC", b"{C12{2", b"{C12{S3", b"{C12{{", b"{B{S", b"{B{Sa",
+            b"{B{1", b"{A{S\x01", b"", b"caf\xC3\xA9",
+        ] {
+            assert!(barcode_data(BarcodeKind::Code128, bad).is_err(), "{bad:?}");
+        }
+        // Digit pairs count once: 500 digits still fit the length byte.
+        let mut long = b"{C".to_vec();
+        long.extend([b'1'; 506]);
+        assert_eq!(barcode_data(BarcodeKind::Code128, &long).unwrap().len(), 255);
+        long.extend(b"11");
+        assert!(barcode_data(BarcodeKind::Code128, &long).is_err());
+    }
+
+    #[test]
+    fn code128_length_error_counts_the_typed_characters() {
+        let error = |data: &[u8]| barcode_data(BarcodeKind::Code128, data).unwrap_err().to_string();
+        assert_eq!(error(&[b'A'; 254]), "barcode data is 254 bytes, the maximum is 253");
+        let mut braces = vec![b'A'; 250];
+        braces.extend(b"{{");
+        assert_eq!(error(&braces), "barcode data is 252 bytes, the maximum is 251");
+    }
+
+    #[test]
+    fn code128_auto_examples() {
+        for (text, data) in [
+            ("No.123456", "{BNo.{C123456"),
+            ("123456", "{C123456"),
+            ("12345", "{C1234{B5"),
+            ("12", "{C12"),
+            ("123", "{B123"),
+            ("A12345", "{BA1{C2345"),
+            ("1234A", "{C1234{BA"),
+            ("a12345b", "{Ba12345b"),
+            ("a123456b", "{Ba{C123456{Bb"),
+            ("a{1", "{Ba{{1"),
+            ("{ABC}", "{B{{ABC}"),
+        ] {
+            assert_eq!(code128_auto(text).unwrap(), data, "{text}");
+        }
+        assert!(code128_auto("").is_err());
+        assert!(code128_auto("a\nb").is_err());
+        assert!(code128_auto("caf\u{e9}").is_err());
     }
 }
