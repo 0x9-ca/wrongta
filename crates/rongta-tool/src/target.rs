@@ -86,9 +86,16 @@ impl<'a> Target<'a> {
             ("--queue", cli.queue.is_some(), accepts.queue),
         ];
         if let Some((option, ..)) = given.iter().find(|(_, given, usable)| *given && !usable) {
+            // The help lists all of them, because clap has them for every
+            // command alike.
+            let usable = given.iter().filter(|(.., usable)| *usable);
+            let usable: Vec<&str> = usable.map(|(option, ..)| *option).collect();
+            let advice = match usable[..] {
+                [] => "Leave the option out".to_string(),
+                _ => format!("Leave the option out, or use {}", usable.join(" or ")),
+            };
             return Err(Failure::usage(format!(
-                "`{name}` cannot use {option}. Nothing was done. Leave the option out, or see \
-                 `wrongta-tool {name} --help`"
+                "`{name}` cannot use {option}. Nothing was done. {advice}"
             )));
         }
         let selector = Selector::from_options(cli.port.as_deref(), cli.id.as_deref())?;
@@ -286,6 +293,13 @@ mod tests {
             assert!(failure.message.contains("Nothing was done"), "{failure}");
         }
         assert!(target(&["init"], Accepts::NONE).is_ok());
+        // Only options that would be accepted are suggested.
+        let suggested = |accepts| {
+            let failure = target(&["init", "--queue", "Till"], accepts).unwrap_err();
+            failure.message.split_once("Leave the option out").unwrap().1.to_string()
+        };
+        assert_eq!(suggested(Accepts::NONE), "");
+        assert_eq!(suggested(Accepts::PRINTER), ", or use --port or --id or --simulate");
         assert!(target(&["init", "--host", "10.0.0.5"], Accepts::PRINTER).is_err());
         assert!(target(&["init", "--queue", "Till"], Accepts::ANSWERS).is_err());
     }

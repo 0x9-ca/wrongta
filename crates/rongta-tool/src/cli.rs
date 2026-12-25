@@ -28,7 +28,7 @@ use crate::target::Accepts;
 /// Largest accepted `--timeout` (one hour), in milliseconds.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
-const TARGET: &str = "Which printer";
+const TARGET: &str = "Which printer (a command refuses the options that it cannot use)";
 const OUTPUT: &str = "Output and time limits";
 
 const AFTER_HELP: &str = concat!(
