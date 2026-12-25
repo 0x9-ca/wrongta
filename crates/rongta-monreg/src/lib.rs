@@ -38,9 +38,11 @@ pub const MONITOR_DLL: &str = "rongta_mon.dll";
 /// [`MONITOR_NAME`], the name used when the monitor is registered.
 pub const MONITOR_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Print\Monitors\RongtaUSB Printer Monitor";
+
 /// Longest accepted port name (characters). Generated names are at most
 /// `PORT_PREFIX` + `ID-` + `MAX_INSTANCE_TOKEN_LEN` characters long.
 pub const MAX_PORT_NAME_LEN: usize = 200;
+
 /// Characters allowed in the part of a port name after [`PORT_PREFIX`].
 ///
 /// This is the `rongta-usb` token alphabet (`[A-Za-z0-9-_.&]` plus the `~`

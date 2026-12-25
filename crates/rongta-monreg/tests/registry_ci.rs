@@ -290,6 +290,7 @@ fn the_real_removal_deletes_only_ports_and_refuses_a_link() {
     delete_tree(PORTS);
     the_stored_ids_are_read_or_refused_with_a_reason(id);
     an_untrusted_root_is_not_used(id);
+    delete_tree(PORTS);
     eprintln!(
         "registry_ci: real removal, root kept, no-op second call, links, deeper keys and an \
          untrusted root refused, reading of the allowed IDs: all checked"
