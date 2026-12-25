@@ -9,12 +9,16 @@
 #![allow(dead_code)]
 
 pub(crate) mod codes;
+pub(crate) mod copy_setup;
+pub(crate) mod documents;
 pub(crate) mod image;
 pub(crate) mod preview;
 pub(crate) mod raw;
 pub(crate) mod receipt;
+pub(crate) mod report;
 pub(crate) mod sheets;
 pub(crate) mod text;
+pub(crate) mod troubleshoot;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
