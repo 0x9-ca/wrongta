@@ -34,6 +34,9 @@ use crate::{Backend, Connection};
 const PORT_NAME_PREFIX: &str = "queue:";
 /// Name of the documents that [`QueueBackend`] prints.
 const DOCUMENT: &str = "Wrongta";
+/// SetJobW's answer for a document that is not in the queue any more.
+#[cfg(any(windows, test))]
+const ERROR_INVALID_PARAMETER: i32 = 87;
 /// Bytes per WritePrinter call.
 #[cfg(any(windows, test))]
 const CHUNK: usize = 64 * 1024;
@@ -64,7 +67,12 @@ pub fn is_queue_printer(printer: &UsbPrinter) -> bool {
 
 /// The queue that a record of a [`QueueBackend`] stands for.
 pub fn queue_name(printer: &UsbPrinter) -> Option<&str> {
-    printer.port_name.strip_prefix(PORT_NAME_PREFIX)
+    queue_of_port(&printer.port_name)
+}
+
+/// [`queue_name`] for a [`UsbPrinter::port_name`].
+pub(crate) fn queue_of_port(port_name: &str) -> Option<&str> {
+    port_name.strip_prefix(PORT_NAME_PREFIX)
 }
 
 /// Why a queue cannot be asked for something.
@@ -105,9 +113,12 @@ impl Backend for QueueBackend {
     }
 
     fn open(&mut self, printer: &UsbPrinter) -> Result<Box<dyn Connection>, String> {
+        // The record of another backend must not print here.
+        let queue = queue_name(printer)
+            .ok_or_else(|| format!("{} is not a Windows print queue", printer.port_name))?;
         Ok(Box::new(QueueConnection {
             path: printer.path.clone(),
-            queue: self.queue.clone(),
+            queue: queue.into(),
             send: self.send,
         }))
     }
@@ -184,9 +195,13 @@ fn print(spooler: &mut dyn Spooler, data: &[u8]) -> Result<u32, Failure> {
     // nothing for a queue that prints directly to the printer. It then drops
     // what this process still holds. EndDocPrinter must not be called any
     // more, because it would release what is left for printing.
-    let deleted = spooler.delete(id);
-    let aborted = spooler.abort();
-    let left = (deleted.is_err() && aborted.is_err()).then_some(id);
+    let deleted = match spooler.delete(id) {
+        Ok(()) => true,
+        // Somebody cancelled it, which can also be why the call above failed.
+        Err(e) => e.raw_os_error() == Some(ERROR_INVALID_PARAMETER),
+    };
+    let aborted = spooler.abort().is_ok();
+    let left = (!deleted && !aborted).then_some(id);
     Err(Failure { cause, left })
 }
 
@@ -338,6 +353,8 @@ mod tests {
         failing: Vec<&'static str>,
         /// The most that one write takes.
         most: Option<usize>,
+        /// Windows has no document with this number any more.
+        gone: bool,
     }
 
     impl Mock {
@@ -372,7 +389,11 @@ mod tests {
         }
         fn delete(&mut self, id: u32) -> io::Result<()> {
             assert_eq!(id, 7);
-            self.call("delete")
+            self.call("delete")?;
+            if self.gone {
+                return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER));
+            }
+            Ok(())
         }
         fn abort(&mut self) -> io::Result<()> {
             self.call("abort")
@@ -453,6 +474,13 @@ mod tests {
             let text = describe("Receipts", &failure);
             assert_eq!(text.contains("delete document 7"), left.is_some(), "{text}");
         }
+        // Cancelled in the queue while it was written: nothing is left there.
+        let mut mock = Mock {
+            failing: vec!["write", "abort"],
+            gone: true,
+            ..Mock::default()
+        };
+        assert_eq!(print(&mut mock, b"1").unwrap_err().left, None);
     }
 
     thread_local! {
@@ -504,6 +532,29 @@ mod tests {
             app.clear_stored_logos(&mut backend),
             Err(StoredLogoError::NotSent(_))
         ));
+        assert!(SENT.take().is_empty());
+        // No connection was opened, so this is not a printer that is silent.
+        app.query_status(&mut backend).unwrap_err();
+        assert_eq!(app.status_raw, None);
+    }
+
+    #[test]
+    fn a_long_document_that_failed_is_described_by_the_queue_alone() {
+        let (mut app, mut backend) = app("Receipts");
+        backend.send = |_, _, _| Err("The queue is gone.".into());
+        let text = "Hello\n".repeat(10_000);
+        let err = app.send_text(&mut backend, &text).unwrap_err();
+        assert_eq!(err, "write failed: The queue is gone.");
+    }
+
+    #[test]
+    fn a_printer_of_another_backend_is_not_printed_on_the_queue() {
+        let (mut app, mut backend) = app("Receipts");
+        app.refresh(&mut crate::sim::SimBackend::new(crate::sim::SimState::Ok))
+            .unwrap();
+        app.select(0);
+        let err = app.initialize(&mut backend).unwrap_err();
+        assert!(err.contains("not a Windows print queue"), "{err}");
         assert!(SENT.take().is_empty());
     }
 
