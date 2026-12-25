@@ -1,0 +1,21 @@
+# One pull request a month for the pinned actions and one for Cargo.lock, so
+# that neither goes stale unnoticed. CI tests them like any other change.
+# Not covered: RUST_TOOLCHAIN, CARGO_XWIN_VERSION and the cargo-audit version
+# in the workflows, which are changed by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    versioning-strategy: lockfile-only
+    groups:
+      crates:
+        patterns: ["*"]
