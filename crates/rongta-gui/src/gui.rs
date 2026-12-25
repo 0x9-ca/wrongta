@@ -34,7 +34,6 @@ mod style;
 #[cfg(test)]
 mod testing;
 mod text_size;
-mod tools_page;
 mod windows_page;
 
 use std::collections::HashMap;
@@ -61,7 +60,6 @@ use printers::EditOwner;
 use queue_panel::{QueueAccess, QueuePanel, WindowsQueues};
 use settings_page::{Part, SaveButtonLayout, SettingsLayout};
 use style::apply_style;
-use tools_page::ToolState;
 
 /// The program's own name. Wrongta is this project, not Rongta's software:
 /// "Rongta" stays only where it names the printers, their driver and other
@@ -150,8 +148,8 @@ pub fn self_check(demo: bool) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Dashboard,
+    Print,
     Settings,
-    Tools,
     Status,
     Windows,
     Log,
@@ -160,8 +158,8 @@ enum Tab {
 impl Tab {
     const ALL: [Tab; 6] = [
         Tab::Dashboard,
+        Tab::Print,
         Tab::Settings,
-        Tab::Tools,
         Tab::Status,
         Tab::Windows,
         Tab::Log,
@@ -170,8 +168,8 @@ impl Tab {
         match self {
             Tab::Dashboard => "Dashboard",
             Tab::Settings => "Settings",
-            Tab::Tools => "Tools",
-            Tab::Status => "Status",
+            Tab::Print => "Print",
+            Tab::Status => "Status and help",
             Tab::Windows => "Windows printers",
             Tab::Log => "Activity",
         }
@@ -205,9 +203,10 @@ pub struct RongtaGui {
     /// Images that wait for an earlier read, with their width in dots.
     queued_drops: HashMap<String, (Vec<PathBuf>, u32)>,
     pending_logo: Option<LogoConfirmation>,
+    /// The field with the path of an image for the stored logos.
+    logo_path: String,
     /// A configuration group waiting for the user's confirmation.
     pending_group: Option<rongta_settings::ConfigGroup>,
-    tools: ToolState,
     toast: Option<Toast>,
     confirm: Option<Confirm>,
     windows_output: String,
@@ -367,8 +366,8 @@ impl RongtaGui {
             logos_blocked: !cfg!(test) && logos_unsafe(),
             queued_drops: HashMap::new(),
             pending_logo: None,
+            logo_path: String::new(),
             pending_group: None,
-            tools: ToolState::default(),
             toast: None,
             confirm: None,
             windows_output: String::new(),
@@ -574,7 +573,6 @@ mod tests {
                 ("dashboard", Tab::Dashboard, false, Section::Base, 0),
                 ("windows-queue-settings", Tab::Settings, true, Section::Base, 0),
                 ("activity", Tab::Log, false, Section::Base, 0),
-                ("tools", Tab::Tools, false, Section::Base, 0),
                 ("status", Tab::Status, false, Section::Base, 0),
                 ("windows-printers", Tab::Windows, false, Section::Base, 0),
                 ("settings-heat", Tab::Settings, false, Section::Heat, 0),

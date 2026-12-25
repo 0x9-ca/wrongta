@@ -5,9 +5,6 @@
 //! out. That keeps every device access, its lock and its log in one place and
 //! lets each page be tested without a window or a printer.
 
-// Until the window shows a page, its public items have no caller.
-#![allow(dead_code)]
-
 pub(crate) mod codes;
 pub(crate) mod copy_setup;
 pub(crate) mod documents;
@@ -314,9 +311,9 @@ pub(crate) fn dpi(printer: Option<&UsbPrinter>) -> u32 {
     printer.map_or(203, |printer| model_for_printer(printer).dpi)
 }
 
-/// Printable dots across the paper, for [`PageEnv::width_dots`]: the paper
-/// width of the settings with the resolution of the printer's model. 80 mm
-/// paper has 576 dots, but only 512 in a model with 180 dpi.
+/// Printable dots across the paper: the paper width of the settings with the
+/// resolution of the printer's model. 80 mm paper has 576 dots, but only 512
+/// in a model with 180 dpi.
 pub(crate) fn printable_dots(printer: Option<&UsbPrinter>, settings: &PrinterSettings) -> u16 {
     let dots = dots_for(settings.get_u32("paper_width"), dpi(printer));
     u16::try_from(dots).unwrap_or(u16::MAX)

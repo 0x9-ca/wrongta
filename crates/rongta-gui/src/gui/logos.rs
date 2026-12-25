@@ -464,7 +464,7 @@ impl RongtaGui {
             let label = ui.label("Image file");
             in_row(ui, 280.0, |ui, width| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.tools.logo_path)
+                    egui::TextEdit::singleline(&mut self.logo_path)
                         .desired_width(width)
                         .hint_text("Enter a path or drop files here."),
                 )
@@ -472,12 +472,12 @@ impl RongtaGui {
             });
             if ui
                 .add_enabled(
-                    ready && typed_path(&self.tools.logo_path).is_some(),
+                    ready && typed_path(&self.logo_path).is_some(),
                     egui::Button::new("Add image"),
                 )
                 .clicked()
             {
-                paths.extend(typed_path(&self.tools.logo_path));
+                paths.extend(typed_path(&self.logo_path));
             }
         });
         ui.label(format!(
@@ -1239,7 +1239,7 @@ mod tests {
             input
         };
         let ctx = egui::Context::default();
-        gui.tab = Tab::Tools;
+        gui.tab = Tab::Dashboard;
         draw_once(&mut gui, &ctx, input());
         gui.poll_jobs();
         assert_eq!(gui.logo_drafts[&port].list.entries().len(), 1);

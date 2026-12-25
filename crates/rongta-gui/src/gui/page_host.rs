@@ -14,6 +14,16 @@ use rongta_usb::UsbPrinter;
 
 use super::jobs::{BackendKind, DeviceOp, JobKey};
 use super::{RongtaGui, Tab};
+use crate::pages::codes::CodesPage;
+use crate::pages::copy_setup::CopySetup;
+use crate::pages::documents::Documents;
+use crate::pages::image::ImagePage;
+use crate::pages::raw::RawPage;
+use crate::pages::receipt::ReceiptPage;
+use crate::pages::report::Report;
+use crate::pages::sheets::SheetsPage;
+use crate::pages::text::TextPage;
+use crate::pages::troubleshoot::Troubleshoot;
 use crate::pages::{PageAction, PageEnv};
 
 /// A page in a file of its own. It scrolls itself in the area it gets.
@@ -54,7 +64,6 @@ pub(super) trait Page {
 
 /// Pages that need nothing but [`Page::show`], which they have as a method of
 /// the same name.
-#[allow(unused_macros)]
 macro_rules! simple_pages {
     ($($page:ty),* $(,)?) => {
         $(impl Page for $page {
@@ -65,6 +74,58 @@ macro_rules! simple_pages {
     };
 }
 
+simple_pages!(
+    TextPage, CodesPage, ImagePage, SheetsPage, RawPage, Documents, CopySetup
+);
+
+impl Page for ReceiptPage {
+    fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
+        ReceiptPage::show(self, ui, env)
+    }
+
+    fn hidden(&mut self, env: &PageEnv<'_>) -> Option<PageAction> {
+        self.continue_run(env)
+    }
+
+    fn sent(&mut self, ok: bool) {
+        ReceiptPage::sent(self, ok);
+    }
+
+    fn unfinished(&self) -> Option<String> {
+        ReceiptPage::unfinished(self)
+    }
+}
+
+impl Page for Troubleshoot {
+    fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
+        Troubleshoot::show(self, ui, env)
+    }
+
+    fn refreshed(&mut self, error: Option<&str>) {
+        Troubleshoot::refreshed(self, error);
+    }
+
+    fn status_read(
+        &mut self,
+        printer: &UsbPrinter,
+        result: &Result<(), String>,
+        status: Option<StatusReport>,
+        raw: Option<[Option<u8>; 4]>,
+    ) {
+        Troubleshoot::status_read(self, printer, result, status, raw);
+    }
+}
+
+impl Page for Report {
+    fn show(&mut self, ui: &mut egui::Ui, env: &PageEnv<'_>) -> Vec<PageAction> {
+        Report::show(self, ui, env)
+    }
+
+    fn create_report(&mut self, ctx: &egui::Context, synchronous: bool, app: &App) {
+        self.create(ctx, synchronous, app);
+    }
+}
+
 /// A page with its place in the window.
 pub(super) struct Entry {
     tab: Tab,
@@ -72,9 +133,7 @@ pub(super) struct Entry {
     pub(super) page: Box<dyn Page>,
 }
 
-// Until the list below has a line, only the tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn entry(tab: Tab, name: &'static str, page: impl Page + 'static) -> Entry {
+fn entry(tab: Tab, name: &'static str, page: impl Page + 'static) -> Entry {
     Entry {
         tab,
         name,
@@ -85,7 +144,20 @@ pub(super) fn entry(tab: Tab, name: &'static str, page: impl Page + 'static) -> 
 /// Every page, in the order in which a tab shows them.
 pub(super) fn pages() -> Vec<Entry> {
     vec![
-        // entry(Tab::Tools, "Text", text::TextPage::default()),
+        entry(Tab::Print, "Text", TextPage::default()),
+        entry(Tab::Print, "Codes", CodesPage::default()),
+        entry(Tab::Print, "Pictures", ImagePage::default()),
+        entry(Tab::Print, "Receipts", ReceiptPage::default()),
+        entry(Tab::Print, "Test pages", SheetsPage::default()),
+        entry(Tab::Print, "Raw data", RawPage::default()),
+        entry(Tab::Settings, "Copy a setup", CopySetup::default()),
+        entry(
+            Tab::Status,
+            "Printer does not print",
+            Troubleshoot::default(),
+        ),
+        entry(Tab::Status, "Support report", Report::default()),
+        entry(Tab::Windows, "Waiting documents", Documents::default()),
     ]
 }
 
@@ -93,6 +165,8 @@ pub(super) fn pages() -> Vec<Entry> {
 /// pages. `None`: it has none, and the tab shows listed pages only.
 fn own_page(tab: Tab) -> Option<&'static str> {
     Some(match tab {
+        Tab::Print => return None,
+        Tab::Settings => "Printer settings",
         Tab::Status => "Printer status",
         Tab::Windows => "Driver and queues",
         other => other.label(),
@@ -234,14 +308,17 @@ impl RongtaGui {
                     let page = &mut self.pages[index].page;
                     page.create_report(ctx, synchronous, &self.app);
                 }
-                PageAction::OpenWindowsPage => {
-                    self.tab = Tab::Windows;
-                    self.chosen_pages.remove(&Tab::Windows);
-                }
+                PageAction::OpenWindowsPage => self.open_own_page(Tab::Windows),
             }
             // What the action changed is drawn in the next frame.
             ctx.request_repaint();
         }
+    }
+
+    /// Show the window's own page of `tab`.
+    pub(super) fn open_own_page(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.chosen_pages.remove(&tab);
     }
 
     /// Show the listed page `index`.
@@ -369,13 +446,13 @@ pub(super) mod tests {
         }
     }
 
-    /// Put a probe on the Tools tab and show it.
+    /// Put a probe on the Activity tab, which has no listed page, and show it.
     pub(in super::super) fn add_probe(gui: &mut RongtaGui) -> Rc<RefCell<Record>> {
         let record = Rc::new(RefCell::new(Record::default()));
         gui.pages
-            .push(entry(Tab::Tools, "Probe", Probe(record.clone())));
-        gui.tab = Tab::Tools;
-        gui.chosen_pages.insert(Tab::Tools, "Probe");
+            .push(entry(Tab::Log, "Probe", Probe(record.clone())));
+        gui.tab = Tab::Log;
+        gui.chosen_pages.insert(Tab::Log, "Probe");
         record
     }
 
@@ -414,13 +491,13 @@ pub(super) mod tests {
         // The window's own page takes its place, and the choice of each tab
         // is remembered.
         let shown = record.borrow().shown;
-        gui.chosen_pages.remove(&Tab::Tools);
+        gui.chosen_pages.remove(&Tab::Log);
         draw_once(&mut gui, &ctx, sized(1180.0, 760.0));
         assert_eq!(record.borrow().shown, shown);
-        gui.chosen_pages.insert(Tab::Tools, "Probe");
+        gui.chosen_pages.insert(Tab::Log, "Probe");
         gui.tab = Tab::Status;
         assert_eq!(gui.listed_page(), None);
-        gui.tab = Tab::Tools;
+        gui.tab = Tab::Log;
         assert_eq!(gui.listed_page(), Some(gui.pages.len() - 1));
     }
 

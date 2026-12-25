@@ -9,6 +9,7 @@ use rongta_settings::{PrinterSettings, SettingValue};
 
 use super::dialogs::Confirm;
 use super::RongtaGui;
+use crate::pages::printable_dots;
 
 /// A settings file that was read and waits for the user's agreement.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,15 +127,9 @@ impl RongtaGui {
         }
     }
 
-    /// Dots across the paper of the selected printer: the paper width of the
-    /// settings with the resolution of the printer's model. 80 mm paper has
-    /// 576 dots, but only 512 in a model with 180 dpi.
+    /// Dots across the paper of the selected printer.
     pub(super) fn width_dots(&self) -> u16 {
-        use rongta_driver::models::{dots_for, model_for_printer, GENERIC_MODEL};
-        let printer = self.app.selected_printer();
-        let dpi = printer.map_or(GENERIC_MODEL.dpi, |p| model_for_printer(p).dpi);
-        let dots = dots_for(self.app.settings.get_u32("paper_width"), dpi);
-        u16::try_from(dots).unwrap_or(u16::MAX)
+        printable_dots(self.app.selected_printer(), &self.app.settings)
     }
 
     /// Say in the banner when the saved settings could not be loaded whole.

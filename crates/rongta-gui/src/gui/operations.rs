@@ -383,22 +383,22 @@ mod tests {
         let mut gui = demo_gui("errors");
         gui.select_printer(0);
         gui.start_device_op(
-            "Print logo",
-            DeviceOp::Logo {
-                path: "/nonexistent/logo.png".into(),
-                paper_width_mm: 80,
+            "Send file",
+            DeviceOp::Page {
+                data: b"\x1f\x77\x01".to_vec(),
+                private: false,
             },
         );
         gui.poll_jobs();
         let last = gui.app.log.last().expect("log entry");
         assert_eq!(last.kind, LogKind::Error);
-        assert!(last.message.starts_with("Print logo failed"));
+        assert!(last.message.starts_with("Send file failed"));
         // Shown once: in the banner, with no toast repeating it.
         assert!(gui
             .app
             .last_error
             .as_deref()
-            .is_some_and(|e| e.starts_with("Print logo failed")));
+            .is_some_and(|e| e.starts_with("Send file failed")));
         assert!(gui.toast.is_none());
     }
 

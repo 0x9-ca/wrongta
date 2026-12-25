@@ -3,7 +3,7 @@
 use eframe::egui;
 use egui::RichText;
 
-use rongta_app::App;
+use rongta_app::{App, TestPage};
 use rongta_escpos::CutMode;
 use rongta_settings::{Kind, Section};
 
@@ -245,8 +245,7 @@ impl RongtaGui {
                 .add_enabled(ready, egui::Button::new("Test page"))
                 .clicked()
             {
-                let page = self.app.test_page.clone();
-                self.start_device_op("Test page", DeviceOp::PrintTest(page));
+                self.start_device_op("Test page", DeviceOp::PrintTest(TestPage::default()));
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Initialize"))
@@ -271,7 +270,7 @@ impl RongtaGui {
                 .clicked()
             {
                 self.start_device_op("Query status", DeviceOp::QueryStatus);
-                self.tab = Tab::Status;
+                self.open_own_page(Tab::Status);
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Self test"))

@@ -334,7 +334,7 @@ fn every_control_has_a_name() {
     let mut gui = full_gui("names");
     gui.app.dirty = true;
     for size in [(1180.0, 4000.0), (300.0, 187.0)] {
-        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Tools) {
+        for tab in Tab::ALL {
             gui.tab = tab;
             look(tab.label(), &mut gui, size);
         }

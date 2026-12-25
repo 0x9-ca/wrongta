@@ -13,7 +13,6 @@ use rongta_app::sim::{demo_printers, Sim, SimBackend};
 use rongta_app::{App, Backend, Connection, LogEntry, StoredLogoError, TestPage, UsbBackend};
 use rongta_driver::queues::QueueInfo;
 use rongta_escpos::{guard, CutMode, StatusReport};
-use rongta_image::logo;
 use rongta_image::stored_logos::LogoList;
 use rongta_settings::PrinterSettings;
 use rongta_usb::{normalize_device_key, NotAllowedPrinter, UsbPrinter};
@@ -66,8 +65,6 @@ impl JobKey {
 
 /// One operation on a printer, run by [`run_device_op`].
 pub(super) enum DeviceOp {
-    Write(Vec<u8>),
-    SendHex(String),
     PrintTest(TestPage),
     Initialize,
     FeedCut {
@@ -82,10 +79,6 @@ pub(super) enum DeviceOp {
     UploadLogos(LogoList),
     ClearLogos,
     QueryStatus,
-    Logo {
-        path: String,
-        paper_width_mm: u32,
-    },
     /// Data that a page made (see [`print_page`]).
     Page {
         data: Vec<u8>,
@@ -329,8 +322,6 @@ pub(super) fn run_device_op(
         status
     };
     let result = match op {
-        DeviceOp::Write(data) => app.write(backend, &data),
-        DeviceOp::SendHex(hex) => app.send_hex(backend, &hex),
         DeviceOp::PrintTest(page) => {
             app.test_page = page;
             app.print_test(backend)
@@ -379,12 +370,6 @@ pub(super) fn run_device_op(
         DeviceOp::QueryStatus => {
             status_query = true;
             app.query_status(backend).map(|_| ())
-        }
-        DeviceOp::Logo {
-            path,
-            paper_width_mm,
-        } => {
-            logo::escpos_from_file(&path, paper_width_mm).and_then(|data| app.write(backend, &data))
         }
         DeviceOp::Page { data, private } => print_page(&mut app, backend, &data, private),
     };

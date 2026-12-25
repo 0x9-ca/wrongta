@@ -21,6 +21,9 @@ const COMPACT_HEIGHT: f32 = 460.0;
 /// The printer list takes at most this part of the window.
 const LIST_MAX_SHARE: f32 = 0.35;
 
+/// And each message above the page at most this part of its height.
+const MESSAGE_MAX_SHARE: f32 = 0.16;
+
 pub(super) fn is_compact(ctx: &egui::Context) -> bool {
     is_compact_size(ctx.content_rect().size())
 }
@@ -85,8 +88,9 @@ impl RongtaGui {
                 .size_range(160.0..=(width * LIST_MAX_SHARE).max(160.0))
                 .show(root, |ui| self.printers_panel(ui));
             egui::CentralPanel::default().show(root, |ui| {
-                self.messages(ui, Some(110.0));
                 self.page_choice(ui, false);
+                let height = ui.ctx().content_rect().height();
+                self.messages(ui, Some((height * MESSAGE_MAX_SHARE).min(110.0)));
                 let height = ui.available_height();
                 match self.listed_page() {
                     Some(index) => self.show_listed_page(ui, index),
@@ -125,13 +129,14 @@ impl RongtaGui {
         });
     }
 
-    /// The page of the tab shown, inside an area of `height` points that
-    /// scrolls.
+    /// The window's own page of the tab shown, inside an area of `height`
+    /// points that scrolls.
     fn page(&mut self, ui: &mut egui::Ui, height: f32) {
         match self.tab {
             Tab::Dashboard => self.dashboard(ui),
+            // It has listed pages only.
+            Tab::Print => {}
             Tab::Settings => self.settings_page(ui, height),
-            Tab::Tools => self.tools_page(ui),
             Tab::Status => self.status_page(ui),
             Tab::Windows => self.windows_page(ui),
             Tab::Log => self.log_page(ui, false),
