@@ -14,18 +14,17 @@ It is a clean-room reimplementation in Rust of Rongta's driver and of the
 difference is that **several identical printers work on one PC at the same
 time**. Rongta's programs always opened the first printer they found.
 
-> **What is proven.** Version 0.4.0 was tested on Windows 11 26H2 (x64) with
-> two Rongta RP332 printers on USB: installation, printing through both queues,
-> queue settings, status, paper running out, paper save, print width mode and
-> stored logos ([results](#tested-successfully)).
+> **Tested successfully on real hardware.** Version 0.4.0 works on Windows 11
+> 26H2 (x64) with two Rongta RP332 printers on USB: installation, printing
+> through both queues, queue settings, status, paper running out, paper save,
+> print width mode and stored logos ([results](#tested-successfully)).
 >
-> **What is not.** Everything added after 0.4.0 has only passed automatic tests
-> and trials with simulated printers. None of it has run on a printer or on
-> Windows yet. That is most of the window, most commands, printing over the
-> network and the upgrade from 0.4.0. Other printers and the x86 and ARM64
-> packages have never been tried either. [Not tested yet](#not-tested-yet) has
-> the list and [A hardware test session](#a-hardware-test-session) the steps to
-> test it.
+> **Not tested on hardware yet.** Everything added after 0.4.0 has only passed
+> automatic tests and trials with simulated printers. That is most of the
+> window, most commands, printing over the network and the upgrade from 0.4.0.
+> Other printers and the x86 and ARM64 packages have never been tried either.
+> [Not tested yet](#not-tested-yet) has the list and
+> [A hardware test session](#a-hardware-test-session) the steps to test it.
 
 This file is the only documentation in the release zip. Links to `docs/` and
 the pictures work only in the repository.
@@ -297,6 +296,12 @@ add `--with-secrets` to `backup`, but the Wi-Fi name, the addresses and the seri
 number are in the file. The cash drawer and panel button settings need
 `--all-users` and an administrator.
 
+A printer can get another name when a second one with the same serial number is
+connected, or when its serial number cannot be read. If its settings are then
+only under the other name, `settings` and `restore` print a warning with the command
+that takes them over, and `backup` stops, because the file would hold only default
+values.
+
 ## Receipts from templates
 
 A template is a text file. Values come from the command line, a JSON file or a
@@ -435,7 +440,8 @@ Results go to stdout, messages to stderr. In a script:
   `chcp 65001`, or name a queue by its port (`--usb-port USB001`).
 * PowerShell 5.1 drops an empty argument `""`. Write `'""'`. Put `--` before text
   that starts with a hyphen.
-* Run commands that save settings of the same printer one after the other.
+* Commands that save settings wait up to 3 seconds for each other. When that is
+  not enough, the command ends with an error and saves nothing.
 * Tab completion: add `wrongta-tool completions powershell | Out-String |
   Invoke-Expression` to your PowerShell profile. bash, zsh, fish and elvish work
   too.
@@ -528,6 +534,7 @@ each. The buzzer, cut and drawer of Windows documents are queue settings.
 | `RongtaUSB_PORT_....ini`, `default.ini` | Settings of a printer, and of all printers without a file |
 | `....ini.bak-1` to `.bak-5` | Older copies, made before a file is replaced that was damaged or changed by another program |
 | `logos\`, `designs\`, `text-size.txt` | Copies of the uploaded logos, templates of the window, its text size |
+| `.lock` | Empty. Programs that save settings wait for each other with it |
 | Documents folder | `rongta-settings.ini` (Export), `wrongta-setup.txt`, `wrongta-report.txt` and `wrongta-activity.txt` from the window |
 
 **The settings files and their copies hold the Wi-Fi key in plain text**, and the

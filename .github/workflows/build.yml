@@ -317,8 +317,8 @@ jobs:
           python -I -c 'import ctypes, os, sys
           sys.exit(ctypes.WinDLL(os.path.abspath(sys.argv[1])).DllCanUnloadNow())' unpacked/*/wrongta_ui.dll
 
-  # Optional Authenticode signing, for release tags only (see "Code signing"
-  # in README.md). The certificate lives in the protected `release-signing`
+  # Optional Authenticode signing, for release tags only (see "Signing
+  # releases" in docs/development.md). The certificate lives in the protected `release-signing`
   # environment (configure required reviewers there, restrict its deployment
   # branches and tags to `v*`, protect `v*` tags with a ruleset, and store
   # WINDOWS_SIGNING_PFX_BASE64 - base64 PKCS#12 - and, if the key is

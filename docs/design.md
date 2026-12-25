@@ -24,7 +24,8 @@ rongta-usb       device enumeration, identity, overlapped I/O, device lock
 rongta-escpos    ESC/POS encoding, status decoding, stream checks, preview
 rongta-settings  settings table, ESC/POS encoding, INI persistence, GPD model
 rongta-app       application state shared by the front ends (backend trait)
-rongta-image     image files to printer dots, list of stored logos
+rongta-image     image files to printer dots, list of stored logos, values
+                 of receipts from JSON and CSV files
 rongta-monreg    names of the old port monitor, port names, USB ID opt-in store
 rongta-driver    UniDrv GPD generation and Windows driver/queue installation
 rongta-ui        OEM UI plug-in for Windows properties -> wrongta_ui.dll
@@ -710,8 +711,16 @@ so a save never leaves half a file and never drops content unseen:
   all five exist. A copy can contain the Wi-Fi key.
 * **Merge.** Values that another program changed in the file since it was
   loaded are kept, unless they were changed here too. An import or a reset
-  replaces the whole profile and keeps a copy instead. Two programs that save
-  at the same moment do not wait for each other, and the last one wins.
+  replaces the whole profile and keeps a copy instead.
+* **Lock.** Reading, merging and writing happen under a file lock on `.lock`
+  in the settings folder, so two programs that save at the same moment keep
+  both changes. A save waits up to 3 s and then fails without changing
+  anything. The system releases the lock when a program ends or crashes. If
+  the folder allows no lock, the save goes on without one. Version 0.4.0 does
+  not know the lock.
+* **Access.** On Unix, new profiles and files that were asked to hold secrets
+  are created for their owner only (mode 0600). On Windows they take the
+  access rights of the folder.
 
 When Wrongta runs as administrator and other programs of the same
 user do not (a split token), it uses the user's ordinary rights to
