@@ -1650,10 +1650,13 @@ mod tests {
             ["Coffee       2      7.00", "black                   "]
         );
         // An amount with a no-break space, as French number formats have it.
+        // Each half would fit in the column of 6.
+        let narrow = parse_columns("* 6r").unwrap();
         for amount in ["1\u{a0}234,50", "1\u{202F}234,50"] {
             assert!(row(&["a", "1", &format!("{amount} x")], 24).is_ok());
-            let error = row(&["a", amount, "1"], 24).unwrap_err();
-            assert!(error.contains("does not fit in a column of 5"), "{error}");
+            let cells = ["a".to_string(), amount.to_string()];
+            let error = table_row(&cells, narrow.as_deref(), 24).unwrap_err();
+            assert!(error.contains("does not fit in a column of 6"), "{error}");
         }
         // Automatic widths.
         assert_eq!(row(&["Total", "9.10"], 16).unwrap(), ["Total       9.10"]);
