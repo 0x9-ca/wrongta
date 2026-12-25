@@ -260,6 +260,9 @@ pub(crate) enum Command {
     /// get an answer and make no document. With --json every event is a
     /// document on a line of its own. Stop it with Ctrl+C.
     ///
+    /// It is made for trying programs without paper. It does not copy the
+    /// behavior of an RP332.
+    ///
     /// Try it with a second terminal: `wrongta-tool test --host 127.0.0.1`.
     Emulate(EmulateArgs),
     /// Show the printer's manufacturer, model and serial (parsed from its
