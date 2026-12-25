@@ -961,9 +961,12 @@ impl RongtaGui {
         });
         if props_edited && !every_user {
             ui.label(
-                RichText::new("Cash drawer and panel buttons can only be saved for every user.")
-                    .small()
-                    .weak(),
+                RichText::new(
+                    "Cash drawer and panel buttons can only be saved for every user. Choose \
+                     \"Default for every user\" above to save your changes.",
+                )
+                .small()
+                .weak(),
             );
         }
         self.queue_status_ui(ui);
