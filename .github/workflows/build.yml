@@ -234,6 +234,62 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  # Start the programs as they are shipped, on the Windows they are for: a
+  # missing import or a crash at the start shows only there. The x86 package
+  # is for 32-bit Windows, which GitHub does not offer, so for it only the
+  # refusal to run on 64-bit Windows can be checked.
+  smoke-test:
+    name: Start the ${{ matrix.arch }} programs
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            mode: native
+          - arch: x86
+            runner: windows-latest
+            mode: wow64
+          - arch: arm64
+            runner: windows-11-arm
+            mode: native
+    steps:
+      # Only for the script; the programs come from the package.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rongta-${{ matrix.arch }}
+          path: package
+
+      - name: Unpack
+        shell: pwsh
+        run: |
+          foreach ($zip in Get-ChildItem package -Filter *.zip) {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath unpacked
+          }
+
+      - name: Start the programs
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash tools/smoke_test.sh unpacked/*/ "$(bash tools/cargo_version.sh)" "$MODE"
+
+      # DllCanUnloadNow returns S_OK (0) in a DLL that nobody uses. This is
+      # enough to resolve all imports, as in the program that shows the
+      # printer properties. It needs a Python for the same processor.
+      - name: Load wrongta_ui.dll
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          python -I -c 'import ctypes, os, sys
+          sys.exit(ctypes.WinDLL(os.path.abspath(sys.argv[1])).DllCanUnloadNow())' unpacked/*/wrongta_ui.dll
+
   # Optional Authenticode signing, for release tags only (see "Code signing"
   # in README.md). The certificate lives in the protected `release-signing`
   # environment (configure required reviewers there, restrict its deployment
@@ -264,7 +320,8 @@ jobs:
   sign:
     name: Sign packages
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    # Not only the build: a release must also have passed on Windows.
+    needs: [build, windows-test, registry-test, smoke-test]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-signing
