@@ -157,6 +157,8 @@ impl RongtaGui {
         self.app.log.push(LogEntry::error(message.clone()));
         self.app.last_error = Some(message);
         self.error_is_new = true;
+        // "Query status: done" from a moment ago would contradict it.
+        self.toast = self.toast.take().filter(|toast| !toast.ok);
     }
 
     pub(super) fn report_success(&mut self, message: impl Into<String>) {
@@ -596,6 +598,18 @@ mod tests {
         gui.report_error("The tool failed. ".repeat(400));
         press(&mut gui, "Dismiss");
         assert_eq!(gui.app.last_error, None);
+    }
+
+    #[test]
+    fn an_error_hides_the_success_before_it() {
+        let mut gui = demo_gui("toast_error");
+        gui.toast("Query status: done", true);
+        gui.report_error("Query status failed");
+        assert!(gui.toast.is_none());
+        // What went wrong is still said.
+        gui.toast("The file was not opened", false);
+        gui.report_error("Query status failed");
+        assert!(gui.toast.is_some());
     }
 
     /// The time of a message starts when it is first drawn: a minimised

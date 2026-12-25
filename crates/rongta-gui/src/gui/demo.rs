@@ -32,8 +32,10 @@ impl RongtaGui {
         let BackendKind::Demo(sim) = &self.backend else {
             return;
         };
-        let label = ui.label(RichText::new("DEMO").color(ACCENT).strong());
-        state_choice(ui, sim, label.id);
+        super::frame::in_row(ui, 165.0, |ui, _| {
+            let label = ui.label(RichText::new("DEMO").color(ACCENT).strong());
+            state_choice(ui, sim, label.id);
+        });
     }
 }
 
