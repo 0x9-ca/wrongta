@@ -135,7 +135,7 @@ use crate::driver_files::{
     UniDrvHashes, MICROSOFT_SIGNER, UNIDRV_FILES,
 };
 use crate::gpd::{generate_gpd, generate_ini, GpdConfig, OEM_UI_DLL};
-use crate::installed::{review_driver, unidrv_repair, OwnFiles};
+use crate::installed::{after_add_warning, review_driver, unidrv_repair, OwnFiles};
 use crate::published::PUBLISHED_GPDS;
 use crate::models::{
     model_for_printer, queue_name, unique_queue_name, unsupported_model, variants_for,
@@ -695,8 +695,9 @@ fn open_existing(path: &Path, access: u32) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// [`open_existing`] for a file that was just written: a virus scanner or the
-/// spooler can hold it open for a moment, so wait up to 3 seconds for it.
+/// [`open_existing`] for a file that a virus scanner or the spooler can hold
+/// open for a moment, above all just after it was written: wait up to 3 seconds
+/// for it.
 fn open_existing_patiently(path: &Path, access: u32) -> io::Result<fs::File> {
     for _ in 0..10 {
         match open_existing(path, access) {
@@ -1626,13 +1627,8 @@ fn check_registered_driver(
         own,
         &states,
     )
-    .into_iter()
-    .map(|difference| {
-        format!(
-            "Driver {:?} was added, but the next installation will not accept it: {}",
-            variant.name, difference.text
-        )
-    })
+    .iter()
+    .map(|difference| after_add_warning(variant.name, difference))
     .collect();
     Ok(RegisteredCheck { problems, warnings })
 }
@@ -1972,7 +1968,7 @@ fn add_and_check(
                     }
                 }
                 Err(e) => format!(
-                    "deleting it again failed too ({e}); remove it in Print Management"
+                    "deleting the driver again failed too ({e}); remove it in Print Management"
                 ),
             });
         }
@@ -2250,7 +2246,7 @@ fn version3_state(
     spooler: &[String],
 ) -> Result<Version3State, String> {
     let path = version3.join(name);
-    let handle = match open_existing(&path, FILE_GENERIC_READ) {
+    let handle = match open_existing_patiently(&path, FILE_GENERIC_READ) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Version3State::Absent),
         Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
         Ok(handle) => handle,
@@ -2834,8 +2830,7 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
     let mut result = QueueResult::default();
     let existing = enum_local_printers()?;
     // A queue that Windows is deleting takes no jobs, so it does not count. Its
-    // name stays taken: AddPrinter would change that queue instead of creating
-    // one.
+    // name stays taken until it is gone, so the new queue gets another one.
     let (dying, usable): (Vec<_>, Vec<_>) =
         existing.iter().partition(|q| is_pending_deletion(q.status));
     result.warnings.extend(

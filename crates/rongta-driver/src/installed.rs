@@ -81,8 +81,8 @@ fn file_name(path: &str) -> &str {
 /// The UI plug-in is optional, so a driver with it and a driver without it
 /// both count as intact. Its DLL differs in every build and is not compared
 /// with the package, but like every other file it must pass the checks of
-/// `state_of`, which reads one file of the version-3 folder and verifies its
-/// owner, permissions and signature.
+/// `state_of`, which reads one file of the version-3 folder. It verifies the
+/// owner and permissions, and the signature of Microsoft's files.
 pub fn review_driver(
     registered: &DriverRegistration,
     (name, environment, version3): (&str, &str, &str),
@@ -213,7 +213,7 @@ impl DriverReview {
         let mut warnings = Vec::new();
         if let DriverState::Older { since } = self.state {
             warnings.push(format!(
-                "Driver {name:?} is the one of an older version (Wrongta {since}). It was kept, \
+                "Driver {name:?} is the one of an older version (Wrongta {since}). It is kept, \
                  because Windows replaces a driver only after all its queues are removed. The \
                  queues keep working. Changes to the driver since then are not active."
             ));
@@ -225,8 +225,8 @@ impl DriverReview {
         }
         if !self.ui_plugin && plugin_requested {
             warnings.push(format!(
-                "Driver {name:?} was installed without the UI plug-in and was kept, so the \
-                 plug-in was not added. Windows can add it only after the driver and all queues \
+                "Driver {name:?} was installed without the UI plug-in and is kept, so the \
+                 plug-in is not added. Windows can add it only after the driver and all queues \
                  that use it are removed."
             ));
         }
@@ -278,14 +278,16 @@ impl DriverReview {
             }
             parts.push(removal_advice(queues));
         } else {
-            parts.push("Do not remove the queues or the driver: that would not help.".into());
-            if self
-                .differences()
-                .iter()
-                .any(|d| d.kind == DifferenceKind::Unverified)
-            {
-                parts.push("If another program had a file open, run install again.".into());
-            }
+            // An unread file may still need replacing, so only a complete check
+            // can say that removing the driver would not help.
+            let unverified = |d: &Difference| d.kind == DifferenceKind::Unverified;
+            parts.push(if self.differences().iter().any(unverified) {
+                "The check is not complete, so do not remove the queues or the driver yet. If \
+                 another program had a file open, run install again."
+                    .into()
+            } else {
+                "Do not remove the queues or the driver: that would not help.".into()
+            });
         }
         parts.join(" ")
     }
@@ -294,11 +296,23 @@ impl DriverReview {
     /// driver: no printer is connected and no queue uses it.
     pub fn unused_warning(&self, name: &str, repairs: &[String]) -> String {
         format!(
-            "Driver {name:?} was left alone, because no queue uses it and no printer is \
+            "Driver {name:?} is left alone, because no queue uses it and no printer is \
              connected. A printer that needs it cannot be set up yet. {}",
             self.refusal(Some(&[]), repairs)
         )
     }
+}
+
+/// What to say about a `difference` found right after driver `name` was added.
+/// It is no reason to undo the add, but the next run may refuse the driver.
+pub fn after_add_warning(name: &str, difference: &Difference) -> String {
+    let what = match difference.kind {
+        DifferenceKind::Unverified => {
+            "but the installer could not check it completely. The next installation may refuse it"
+        }
+        _ => "but the next installation will not accept it",
+    };
+    format!("Driver {name:?} was added, {what}: {}", difference.text)
 }
 
 fn removal_advice(queues: Option<&[String]>) -> String {
@@ -329,7 +343,7 @@ fn removal_advice(queues: Option<&[String]>) -> String {
 pub fn unidrv_repair(version3: &str, name: &str, source: Option<&str>) -> String {
     let which = format!(
         "Every UniDrv printer driver on this PC shares {name}, so another vendor's installer \
-         probably replaced it."
+         probably replaced or deleted it."
     );
     match source {
         Some(source) => format!(
@@ -542,7 +556,20 @@ mod tests {
         let text = pc.review(None).refusal(None, &[]);
         assert!(text.contains("os error 32"), "{text}");
         assert!(text.contains("run install again"), "{text}");
+        assert!(text.contains("driver yet"), "{text}");
+        // Nobody knows yet whether removing the driver would help.
+        assert!(!text.contains("would not help"), "{text}");
         assert!(!text.contains("printui"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_check_after_the_add_does_not_condemn_the_driver() {
+        let text = |kind| after_add_warning(NAME, &Difference::new(kind, "Why."));
+        let unread = text(DifferenceKind::Unverified);
+        assert!(unread.contains("may refuse it: Why."), "{unread}");
+        assert!(!unread.contains("will not"), "{unread}");
+        let changed = text(DifferenceKind::Registration);
+        assert!(changed.contains("will not accept it: Why."), "{changed}");
     }
 
     #[test]
@@ -571,10 +598,7 @@ mod tests {
         assert_eq!(review.state, DriverState::Current);
         let warnings = review.keep_warnings(NAME, true);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("plug-in was not added"),
-            "{warnings:?}"
-        );
+        assert!(warnings[0].contains("plug-in is not added"), "{warnings:?}");
     }
 
     #[test]
@@ -605,7 +629,9 @@ mod tests {
 
     #[test]
     fn a_driver_that_nothing_needs_is_only_a_warning() {
-        let text = Pc::new("tampered", false).review(None).unused_warning(NAME, &[]);
+        let text = Pc::new("tampered", false)
+            .review(None)
+            .unused_warning(NAME, &[]);
         assert!(text.contains("no printer is connected"), "{text}");
         assert!(text.contains("No queue uses this driver"), "{text}");
     }

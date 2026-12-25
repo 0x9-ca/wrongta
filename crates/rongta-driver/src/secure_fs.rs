@@ -734,7 +734,7 @@ pub(crate) fn kernel_object_owner_is_trusted(handle: HANDLE) -> bool {
 
 /// Advice appended to a spooler folder or file trust error.
 const SPOOLER_HINT: &str = "Windows' printer driver folders and files must be writable only by \
-SYSTEM, Administrators, TrustedInstaller and the Print Spooler service; no driver was added";
+SYSTEM, Administrators, TrustedInstaller and the Print Spooler service";
 
 /// The SID string of account `name`, if Windows resolves it.
 fn lookup_sid(name: &str) -> Option<String> {
