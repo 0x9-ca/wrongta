@@ -62,7 +62,13 @@ fn restart(service: &mut impl Service, mut saw_stop: bool) -> Result<(), String>
     Err(last_error.unwrap_or_else(|| TIMEOUT.into()))
 }
 
-pub fn with_stopped<T>(service: &mut impl Service, work: impl FnOnce() -> T) -> Result<T, String> {
+/// Stop the service, run `work` and start the service again. Returns what
+/// `work` returned and, separately, why the service did not start again, so
+/// that neither hides the other. An error means that `work` did not run.
+pub fn with_stopped<T>(
+    service: &mut impl Service,
+    work: impl FnOnce() -> T,
+) -> Result<(T, Option<String>), String> {
     service.stop()?;
     let mut saw_stop = false;
     // Resume any panic after the restart attempt so the caller sees the original failure.
@@ -85,7 +91,7 @@ pub fn with_stopped<T>(service: &mut impl Service, work: impl FnOnce() -> T) -> 
     let restart = restart(service, saw_stop)
         .map_err(|e| format!("{e} Run `net start spooler` to restore printing."));
     match result {
-        Ok(Ok(value)) => restart.map(|()| value),
+        Ok(Ok(value)) => Ok((value, restart.err())),
         Ok(Err(error)) => match restart {
             Ok(()) => Err(error),
             Err(e) => Err(format!("{error} {e}")),
@@ -161,7 +167,7 @@ mod tests {
                 stopped,
                 ..Fake::default()
             };
-            assert_eq!(with_stopped(&mut service, || 42), Ok(42));
+            assert_eq!(with_stopped(&mut service, || 42), Ok((42, None)));
             assert_eq!(service.starts, 1);
             assert!(!service.stopped);
         }
@@ -242,7 +248,10 @@ mod tests {
             fail_start: true,
             ..Fake::default()
         };
-        let error = with_stopped(&mut service, || ()).unwrap_err();
+        // The work was done, so its result must survive the failed restart.
+        let (work, error) = with_stopped(&mut service, || "UNIRES.DLL: disk full").unwrap();
+        assert_eq!(work, "UNIRES.DLL: disk full");
+        let error = error.unwrap();
         assert!(error.contains("net start spooler"));
         assert_eq!(service.starts, 4);
         assert_eq!(service.polls, 5);

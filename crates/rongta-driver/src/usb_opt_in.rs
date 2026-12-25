@@ -16,6 +16,22 @@ pub fn opted_in_ids() -> Vec<(u16, u16)> {
     rongta_usb::opted_in_usb_ids()
 }
 
+/// Why the stored list is ignored, although it may hold IDs. [`opted_in_ids`]
+/// is empty then, just as if no ID had ever been allowed.
+pub fn ignored_list_warning() -> Option<String> {
+    let reason = match rongta_monreg::registry::store_root_report() {
+        Ok(None | Some((true, _))) => return None,
+        Ok(Some((false, _))) => format!(
+            r"accounts other than the administrators own or can change HKLM\{OPT_IN_KEY}"
+        ),
+        Err(e) => format!(r"HKLM\{OPT_IN_KEY} cannot be checked ({e})"),
+    };
+    Some(format!(
+        "Any USB ID allowed with `wrongta-tool usb-ids add` is ignored, because {reason}. Only \
+         Rongta's own USB IDs are handled."
+    ))
+}
+
 /// Replace the stored list with `ids` (empty removes the value). Every ID
 /// must pass `check_opt_in`. Needs an elevated administrator. The list is
 /// read back through the readers' own checks before this returns Ok.

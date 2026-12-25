@@ -13,8 +13,12 @@
 pub mod arch;
 pub mod driver_files;
 pub mod gpd;
+pub mod installed;
 pub mod models;
+pub mod published;
 pub mod queues;
+pub mod report;
+pub mod sids;
 pub mod spooler;
 pub mod wide;
 
@@ -22,6 +26,8 @@ pub mod serials;
 
 #[cfg(windows)]
 pub mod install;
+#[cfg(windows)]
+mod installer_lock;
 #[cfg(windows)]
 mod interrupt;
 #[cfg(windows)]
