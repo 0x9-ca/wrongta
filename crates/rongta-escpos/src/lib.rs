@@ -9,8 +9,10 @@ pub mod decode;
 #[cfg(test)]
 mod fuzz;
 pub mod guard;
+pub mod qr;
 pub mod rp332;
 mod status;
+pub mod symbols;
 
 pub use commands::{
     Align, BarcodeKind, CutMode, EscPos, EscPosError, QrErrorCorrection, COLUMN_BITMAP_MAX_DOTS,
