@@ -76,8 +76,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_INSUFFICIENT_BUFFER,
+    GetLastError, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_INSUFFICIENT_BUFFER,
     ERROR_PRINT_MONITOR_IN_USE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT,
+    ERROR_SHARING_VIOLATION,
     ERROR_UNKNOWN_PRINT_MONITOR, HANDLE,
 };
 use windows_sys::Win32::Graphics::Printing::{
@@ -122,11 +123,12 @@ use rongta_usb::UsbPrinter;
 
 use crate::arch::{check_pe_machine, mismatch_message, Machine};
 use crate::driver_files::{
-    after_add_problems, decide_placement, driver_file_names, driver_name_matches,
+    after_add_problems, compare_after_add, decide_placement, deleted_with_driver,
+    driver_differences, driver_file_names, driver_name_matches, FileNow,
     driver_settings_problems, dedupe_paths_ignore_case, Difference, DifferenceKind,
     DriverRegistration, failures_text, hash_prefix,
     placement_text, render_check_report, run_plan, signature_text, version_text, CheckLine,
-    PlanApply, RunOutcome, files_to_restore, microsoft_root_verdict, files_to_verify, hex_upper, version3_precheck,
+    PlanApply, RunOutcome, microsoft_root_verdict, files_to_verify, hex_upper, version3_precheck,
     Version3State,
     is_bare_file_name, is_in_folder, is_microsoft_signer, pe_file_version, pick_highest_version,
     sha256, signer_text, DriverFileNames, FileKind, Found, Placement, RegisteredFile,
@@ -146,7 +148,7 @@ use crate::queues::{
 use crate::spooler::{self, Service, State};
 use crate::secure_fs::{
     check_spooler_object, create_secure_dir, ensure_secure_dir, install_payload, open_payload,
-    open_dir_no_follow, path_wide, spooler_sids,
+    open_dir_no_follow, path_wide, replace_with_bytes, spooler_sids, ReplaceError,
     program_files_dir, unique_suffix, FileUpdate,
 };
 use crate::wide::{multi_sz, string_in_buffer, to_wide, wide_eq};
@@ -641,6 +643,14 @@ pub struct DriverInstall {
     pub warnings: Vec<String>,
 }
 
+/// A driver step that may have stopped halfway: what it did, and why it
+/// stopped.
+#[derive(Default)]
+struct DriverOutcome {
+    done: DriverInstall,
+    error: Option<String>,
+}
+
 /// `ERROR_PRINTER_DRIVER_DOWNLOAD_NEEDED`. The spooler returns it when its
 /// driver signature check refuses the files (PrintService/Admin event 869,
 /// "Driver has no valid catalog").
@@ -699,6 +709,20 @@ fn open_existing(path: &Path, access: u32) -> io::Result<fs::File> {
         return Err(io::Error::other(format!("{} is too large", path.display())));
     }
     Ok(file)
+}
+
+/// [`open_existing`] for a file that was just written: a virus scanner or the
+/// spooler can hold it open for a moment, so wait up to 3 seconds for it.
+fn open_existing_patiently(path: &Path, access: u32) -> io::Result<fs::File> {
+    for _ in 0..10 {
+        match open_existing(path, access) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            result => return result,
+        }
+    }
+    open_existing(path, access)
 }
 
 /// Fail when `dir` is a reparse point or not a folder.
@@ -786,7 +810,7 @@ fn create_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// wrote). A file the spooler already moved away is fine. A changed file
 /// is left alone.
 fn remove_written(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
-    let file = match open_existing(path, FILE_GENERIC_READ | DELETE) {
+    let file = match open_existing_patiently(path, FILE_GENERIC_READ | DELETE) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("cannot delete {}: {e}", path.display())),
@@ -801,11 +825,17 @@ fn remove_written(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
     delete_open_file(&file).map_err(|e| format!("cannot delete {}: {e}", path.display()))
 }
 
-/// Delete every file in `written`; returns the problems.
-fn remove_all_written(written: &[(PathBuf, [u8; 32])]) -> Vec<String> {
+/// A staged file this run wrote, with its SHA-256.
+type Written = (PathBuf, [u8; 32]);
+
+/// Delete every file in `written`. Returns the ones that are left and why.
+fn remove_all_written(written: Vec<Written>) -> Vec<(Written, String)> {
     written
-        .iter()
-        .filter_map(|(path, hash)| remove_written(path, hash).err())
+        .into_iter()
+        .filter_map(|file| {
+            let error = remove_written(&file.0, &file.1).err()?;
+            Some((file, error))
+        })
         .collect()
 }
 
@@ -1515,15 +1545,28 @@ fn read_registration(buf: &[u8], info: &DRIVER_INFO_3W) -> Result<DriverRegistra
     })
 }
 
+/// What [`check_registered_driver`] found.
+#[derive(Default)]
+struct RegisteredCheck {
+    /// Reasons to delete the driver again.
+    problems: Vec<String>,
+    /// Reasons for the next run to refuse the driver. No add on real Windows
+    /// has shown any so far, so they do not undo a driver that may well work.
+    warnings: Vec<String>,
+}
+
 /// After the add: read the registered driver back and judge it with
-/// [`after_add_problems`] and [`driver_settings_problems`].
-fn registered_driver_problems(
+/// [`after_add_problems`] and [`driver_settings_problems`], then with the rule
+/// the next run applies to an installed driver ([`driver_differences`]).
+fn check_registered_driver(
     variant: &DriverVariant,
     target: &Target,
+    names: &DriverFileNames,
+    own: &[(String, [u8; 32])],
     before: &UniDrvHashes,
     after: &UniDrvHashes,
     passed: &[(String, [u8; 32])],
-) -> Result<Vec<String>, String> {
+) -> Result<RegisteredCheck, String> {
     let list = installed_drivers(target.machine)?;
     // SAFETY: The driver enumeration uses level 3.
     let drivers = unsafe { list.entries::<DRIVER_INFO_3W>() };
@@ -1532,7 +1575,10 @@ fn registered_driver_problems(
             && crate::wide::wide_in_buffer(list.bytes(), d.pName)
                 .is_some_and(|name| wide_eq(&name, variant.name))
     }) else {
-        return Ok(vec![format!("driver {} is not listed after the add", variant.name)]);
+        return Ok(RegisteredCheck {
+            problems: vec![format!("driver {} is not listed after the add", variant.name)],
+            warnings: Vec::new(),
+        });
     };
     let registration = read_registration(list.bytes(), info)?;
     let version3_text = target.version3.to_string_lossy();
@@ -1544,7 +1590,7 @@ fn registered_driver_problems(
         &registration.dependents,
     ) {
         let path = PathBuf::from(&registered);
-        let (microsoft, ours, signer) = match open_existing(&path, FILE_GENERIC_READ) {
+        let (microsoft, ours, signer) = match open_existing_patiently(&path, FILE_GENERIC_READ) {
             Err(e) => (false, false, Some(format!("unreadable: {e}"))),
             Ok(file) => {
                 let ours = match target.ui_sha256 {
@@ -1572,22 +1618,53 @@ fn registered_driver_problems(
         registration.monitor.as_deref(),
         registration.datatype.as_deref(),
     ));
-    Ok(problems)
+    if !problems.is_empty() {
+        return Ok(RegisteredCheck {
+            problems,
+            warnings: Vec::new(),
+        });
+    }
+    let states: Vec<_> = names
+        .files
+        .iter()
+        .map(|(name, kind)| {
+            let state =
+                version3_state(target.version3, name, *kind, target.machine, &target.spooler);
+            (name.clone(), state)
+        })
+        .collect();
+    let warnings = driver_differences(
+        &registration,
+        variant.name,
+        target.machine.environment(),
+        &version3_text,
+        names,
+        own,
+        &states,
+    )
+    .into_iter()
+    .map(|difference| {
+        format!(
+            "Driver {:?} was added, but the next installation will not accept it: {}",
+            variant.name, difference.text
+        )
+    })
+    .collect();
+    Ok(RegisteredCheck { problems, warnings })
 }
 
-/// SHA-256 of each of `names` in the version-3 folder (`None`: absent).
-fn named_hashes(version3: &Path, names: &[String]) -> Result<Vec<(String, Option<[u8; 32]>)>, String> {
-    let mut hashes = Vec::new();
-    for name in names {
+/// What each of `names` in the version-3 folder holds now.
+fn files_now(version3: &Path, names: &[String]) -> Vec<(String, FileNow)> {
+    let read = |name: &String| {
         let path = version3.join(name);
-        let hash = match open_existing(&path, FILE_GENERIC_READ) {
-            Ok(file) => Some(sha256(&read_all(&file, &path)?)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot check {}: {e}", path.display())),
-        };
-        hashes.push((name.clone(), hash));
-    }
-    Ok(hashes)
+        match open_existing_patiently(&path, FILE_GENERIC_READ) {
+            Ok(file) => read_all(&file, &path).map(|bytes| FileNow::Hash(sha256(&bytes))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FileNow::Absent),
+            Err(e) => Err(format!("cannot check {}: {e}", path.display())),
+        }
+        .unwrap_or_else(FileNow::Unreadable)
+    };
+    names.iter().map(|name| (name.clone(), read(name))).collect()
 }
 
 /// A version-3 file saved before the add.
@@ -1613,43 +1690,34 @@ fn write_backup(saved: &[Saved]) -> Result<PathBuf, String> {
     Ok(backup)
 }
 
-fn is_in_use(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32 | 1224))
-}
-
-/// Put `bytes` back at `path` (no link followed) and check its SHA-256.
-fn restore_one(path: &Path, bytes: &[u8], expected: &[u8; 32]) -> io::Result<()> {
-    let open_existing_for_write = fs::OpenOptions::new()
-        .write(true)
-        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    let mut file = match open_existing_for_write {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?,
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
-        return Err(io::Error::other("it is a link or not a file"));
-    }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    let check = open_existing(path, FILE_GENERIC_READ)?;
-    let now = read_all(&check, path).map_err(io::Error::other)?;
-    if sha256(&now) != *expected {
-        return Err(io::Error::other("the SHA-256 differs after the restore"));
+/// Put the saved copy of `file` back into `version3` and check its SHA-256.
+/// `aside` is explained at [`replace_with_bytes`].
+fn restore_one(version3: &Path, file: &Saved, aside: bool) -> Result<(), ReplaceError> {
+    let path = version3.join(&file.name);
+    replace_with_bytes(&path, &file.bytes, aside)?;
+    let now = open_existing_patiently(&path, FILE_GENERIC_READ)
+        .map_err(|e| e.to_string())
+        .and_then(|check| read_all(&check, &path))
+        .map_err(ReplaceError::Failed)?;
+    if sha256(&now) != file.sha256 {
+        return Err(ReplaceError::Failed("the SHA-256 differs after the restore".into()));
     }
     Ok(())
+}
+
+/// [`restore_one`] for a file that is in use. A process can hold the file a
+/// little longer after its service has stopped, and programs with an open
+/// print dialog hold it too, so try for 5 seconds and then rename it aside.
+fn restore_in_use(version3: &Path, file: &Saved) -> Result<(), ReplaceError> {
+    for _ in 0..10 {
+        match restore_one(version3, file, false) {
+            Err(ReplaceError::InUse(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+    restore_one(version3, file, true)
 }
 
 /// Closes a service control handle.
@@ -1671,6 +1739,14 @@ impl Service for ServiceHandle {
         // SAFETY: The service handle is open and the status buffer is writable.
         if unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
             let code = last_error();
+            if code == ERROR_DEPENDENT_SERVICES_RUNNING {
+                return Err(
+                    "The Print Spooler was not stopped, because other running services depend on \
+                     it. `net stop spooler /y` names and stops them too. Start them again \
+                     afterwards."
+                        .into(),
+                );
+            }
             if !matches!(code, ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_REQUEST_TIMEOUT) {
                 return Err(format!("{}.", error_text("Stopping the Print Spooler", code)));
             }
@@ -1708,8 +1784,9 @@ impl Service for ServiceHandle {
     }
 }
 
-/// Stop the Print Spooler, run `work`, start the spooler again.
-fn with_spooler_stopped<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+/// Stop the Print Spooler, run `work`, start the spooler again (see
+/// [`spooler::with_stopped`]).
+fn with_spooler_stopped<T>(work: impl FnOnce() -> T) -> Result<(T, Option<String>), String> {
     // SAFETY: null machine and database name select the local default.
     let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if manager.is_null() {
@@ -1728,38 +1805,56 @@ fn with_spooler_stopped<T>(work: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// Restore `names` in the version-3 folder from `saved`. Files in use
-/// are restored with the Print Spooler stopped. Returns the problems.
+/// are restored with the Print Spooler stopped. Returns what is left to do.
 fn restore_files(version3: &Path, backup: &Path, saved: &[Saved], names: &[String]) -> Vec<String> {
     let mut failed = Vec::new();
+    let mut other = Vec::new();
     let mut in_use = Vec::new();
+    let text = |file: &Saved, e: ReplaceError| match e {
+        ReplaceError::InUse(e) => format!("{}: it is in use ({e})", file.name),
+        ReplaceError::Failed(e) => format!("{}: {e}", file.name),
+    };
     for name in names {
         let Some(file) = saved.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
             failed.push(format!("{name}: not in the backup"));
             continue;
         };
-        match restore_one(&version3.join(&file.name), &file.bytes, &file.sha256) {
+        match restore_one(version3, file, false) {
             Ok(()) => {}
-            Err(e) if is_in_use(&e) => in_use.push(file),
-            Err(e) => failed.push(format!("{}: {e}", file.name)),
+            Err(ReplaceError::InUse(_)) => in_use.push(file),
+            Err(e) => failed.push(text(file, e)),
         }
     }
     if !in_use.is_empty() {
-        let restored = with_spooler_stopped(|| {
+        let stopped = with_spooler_stopped(|| {
             in_use
                 .iter()
-                .filter_map(|file| {
-                    restore_one(&version3.join(&file.name), &file.bytes, &file.sha256)
-                        .err()
-                        .map(|e| format!("{}: {e}", file.name))
-                })
+                .filter_map(|file| restore_in_use(version3, file).err().map(|e| text(file, e)))
                 .collect::<Vec<_>>()
         });
-        match restored {
-            Ok(problems) => failed.extend(problems),
-            Err(e) => failed.push(format!(
-                "{} (in use; restoring with the spooler stopped failed: {e})",
-                in_use.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
-            )),
+        match stopped {
+            Ok((problems, restart)) => {
+                failed.extend(problems);
+                other.extend(restart);
+            }
+            // The files can still be renamed aside. The running spooler then
+            // keeps the wrong copy loaded until it is restarted.
+            Err(e) => {
+                let before = failed.len();
+                failed.extend(
+                    in_use
+                        .iter()
+                        .filter_map(|file| restore_one(version3, file, true).err().map(|e| text(file, e))),
+                );
+                other.push(if failed.len() == before {
+                    format!(
+                        "The files in use were restored while the Print Spooler was running. \
+                         Restart Windows, so that every program loads them. ({e})"
+                    )
+                } else {
+                    e
+                });
+            }
         }
     }
     failed
@@ -1772,6 +1867,7 @@ fn restore_files(version3: &Path, backup: &Path, saved: &[Saved], names: &[Strin
                 version3.display()
             )
         })
+        .chain(other)
         .collect()
 }
 
@@ -1831,31 +1927,38 @@ fn add_and_check(
     let backup = write_backup(&saved)?;
 
     let added = add_driver(variant, target.machine, names, entries);
-    let after = named_hashes(target.version3, &all_names);
-    let mut problems = Vec::new();
-    let restore = match &after {
-        Ok(after) => files_to_restore(&before, after),
-        Err(e) => {
-            problems.push(e.clone());
-            saved.iter().map(|s| s.name.clone()).collect()
-        }
-    };
+    let after = compare_after_add(&before, &files_now(target.version3, &all_names), &passed);
+    let mut problems = after.unreadable;
+    let mut warnings = Vec::new();
     if added.is_ok() {
-        match &after {
-            Ok(after) => match registered_driver_problems(variant, target, &before, after, &passed) {
-                Ok(found) => problems.extend(found),
-                Err(e) => problems.push(e),
-            },
-            Err(_) => {}
+        let own: Vec<_> = files
+            .iter()
+            .filter(|file| file.kind == FileKind::Ours)
+            .map(|file| (file.name.clone(), file.sha256))
+            .collect();
+        match check_registered_driver(
+            variant,
+            target,
+            names,
+            &own,
+            &before,
+            &after.hashes,
+            &passed,
+        ) {
+            Ok(check) => {
+                problems.extend(check.problems);
+                warnings = check.warnings;
+            }
+            Err(e) => problems.push(e),
         }
     }
+    let restore = after.restore;
     for name in &restore {
         if !problems.iter().any(|p| p.contains(name.as_str())) {
             problems.push(format!("the shared {name} of {dir3_text} changed during the add"));
         }
     }
     if added.is_ok() && problems.is_empty() {
-        let mut warnings = Vec::new();
         if let Err(e) = fs::remove_dir_all(&backup) {
             warnings.push(format!("cannot delete the backup folder {}: {e}", backup.display()));
         }
@@ -1871,7 +1974,19 @@ fn add_and_check(
                 problems.join("; ")
             ));
             report.push(match delete_driver(variant.name, target.machine) {
-                Ok(()) => "the driver was deleted again".to_string(),
+                Ok(()) => {
+                    let now = files_now(target.version3, &all_names);
+                    let gone = deleted_with_driver(&before, &now, &restore);
+                    if gone.is_empty() {
+                        "the driver was deleted again".to_string()
+                    } else {
+                        format!(
+                            "the driver was deleted again, and with it {}, which no other driver \
+                             uses",
+                            gone.join(", ")
+                        )
+                    }
+                }
                 Err(e) => format!(
                     "deleting it again failed too ({e}); remove it in Print Management"
                 ),
@@ -1926,7 +2041,11 @@ pub fn install_drivers_with(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
 ) -> Result<DriverInstall, String> {
-    install_drivers(variants, options, true)
+    let DriverOutcome { done, error } = install_drivers(variants, options, true);
+    match error {
+        None => Ok(done),
+        Some(error) => Err(std::iter::once(error).chain(done.warnings).collect::<Vec<_>>().join("; ")),
+    }
 }
 
 /// [`install_drivers_with`] for a run that may have no printer connected (see
@@ -1935,7 +2054,7 @@ fn install_drivers(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
     printers_connected: bool,
-) -> Result<DriverInstall, String> {
+) -> DriverOutcome {
     let mut lines = Vec::new();
     let mut steps = DriverSteps {
         variants,
@@ -1943,8 +2062,11 @@ fn install_drivers(
         printers_connected,
     };
     match run_plan(&mut steps, false, &mut lines) {
-        RunOutcome::Applied(result) => result,
-        RunOutcome::PlanFailed | RunOutcome::Checked => Err(failures_text(&lines)),
+        RunOutcome::Applied(outcome) => outcome,
+        RunOutcome::PlanFailed | RunOutcome::Checked => DriverOutcome {
+            error: Some(failures_text(&lines)),
+            ..DriverOutcome::default()
+        },
     }
 }
 
@@ -2034,13 +2156,13 @@ struct DriverSteps<'a> {
 
 impl PlanApply for DriverSteps<'_> {
     type Plan = DriverPlan;
-    type Applied = Result<DriverInstall, String>;
+    type Applied = DriverOutcome;
 
     fn plan(&mut self, lines: &mut Vec<CheckLine>) -> Option<DriverPlan> {
         plan_drivers(self.variants, self.options, self.printers_connected, lines)
     }
 
-    fn apply(&mut self, plan: DriverPlan) -> Result<DriverInstall, String> {
+    fn apply(&mut self, plan: DriverPlan) -> DriverOutcome {
         apply_drivers(plan)
     }
 }
@@ -2499,8 +2621,8 @@ fn version3_path_entry(target: &Target, name: &str) -> Result<Entry, String> {
 /// The only step that changes anything: per variant, write the free names
 /// (fail-if-exists), add the driver with `AddPrinterDriverW` through
 /// [`add_and_check`] (which checks every file again), and delete the files
-/// this run wrote (only if unchanged).
-fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
+/// this run wrote (only if unchanged). Stops at the first driver that fails.
+fn apply_drivers(plan: DriverPlan) -> DriverOutcome {
     let target = Target {
         machine: plan.machine,
         driver_dir: &plan.driver_dir,
@@ -2513,10 +2635,14 @@ fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
         warnings: plan.warnings,
         ..DriverInstall::default()
     };
+    let mut error = None;
+    // Staged files that could not be deleted yet. The variants share the
+    // UniDrv files, so the next one may need the same name.
+    let mut left: Vec<Written> = Vec::new();
     for variant_plan in &plan.variants {
         let variant = variant_plan.variant;
         let files: Vec<&DriverFile> = plan.common.iter().chain(variant_plan.own.iter()).collect();
-        let mut written: Vec<(PathBuf, [u8; 32])> = Vec::new();
+        let mut written: Vec<Written> = Vec::new();
         let result = (|| -> Result<Vec<String>, String> {
             let mut entries = Vec::new();
             for file in &files {
@@ -2533,6 +2659,10 @@ fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
                     text: file.name.clone(),
                 };
                 match placement {
+                    // `add_and_check` verifies the contents of either file.
+                    Placement::CopyIn if left.contains(&(path.clone(), file.sha256)) => {
+                        entries.push(bare);
+                    }
                     Placement::CopyIn => {
                         create_new_file(&path, &file.bytes)?;
                         written.push((path, file.sha256));
@@ -2547,18 +2677,25 @@ fn apply_drivers(plan: DriverPlan) -> Result<DriverInstall, String> {
             }
             add_and_check(&target, variant, &variant_plan.names, &entries, &files)
         })();
-        let cleanup = remove_all_written(&written);
+        left.extend(remove_all_written(written).into_iter().map(|(file, _)| file));
         match result {
             Ok(warnings) => {
                 install.warnings.extend(warnings);
-                install.warnings.extend(cleanup);
                 install.drivers.push(variant.name.to_string());
             }
-            Err(error) if cleanup.is_empty() => return Err(error),
-            Err(error) => return Err(format!("{error} (also: {})", cleanup.join("; "))),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
         }
     }
-    Ok(install)
+    install
+        .warnings
+        .extend(remove_all_written(left).into_iter().map(|(_, error)| error));
+    DriverOutcome {
+        done: install,
+        error,
+    }
 }
 
 // -- Program files ---------------------------------------------------------------------
@@ -3020,6 +3157,7 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
         );
     }
     install_program_files(&mut report);
+    let programs_copied = report.errors.is_empty();
     // Delete old plain-text Wi-Fi keys before checking drivers because a
     // driver from another version can still stop an upgrade.
     report.warnings.extend(rongta_monreg::monitor_secrets::install_messages(
@@ -3052,24 +3190,33 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
     // Only the driver variants of the connected printers this tool handles,
     // so a failure names the driver that matters. With none connected, all.
     let variants = driver_variants_for(printers);
-    match install_drivers(&variants, options, !handled_printers(printers).is_empty()) {
-        Ok(install) => {
-            report.drivers = install.drivers;
-            report.kept_drivers = install.kept_drivers;
-            report.warnings.extend(install.warnings);
-        }
-        Err(e) => {
-            report.errors.push(e);
-            let dir = install_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_else(|_| r"%ProgramFiles%\Wrongta".to_string());
-            report.errors.push(format!(
-                "The driver step failed after the installer copied the program files to {dir}, so \
-                 this run set up no queues. A driver that this run added before the failure stays \
-                 installed."
-            ));
-            return report;
-        }
+    let DriverOutcome { done, error } =
+        install_drivers(&variants, options, !handled_printers(printers).is_empty());
+    report.drivers = done.drivers;
+    report.kept_drivers = done.kept_drivers;
+    report.warnings.extend(done.warnings);
+    if let Some(error) = error {
+        report.errors.push(error);
+        let dir = install_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|_| r"%ProgramFiles%\Wrongta".to_string());
+        let after = if programs_copied {
+            format!(
+                "after the installer copied the program files of version {} to {dir}",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!("and not all program files could be copied to {dir}")
+        };
+        report.errors.push(format!(
+            "The driver step failed {after}, so this run set up no queues.{}",
+            if report.drivers.is_empty() {
+                ""
+            } else {
+                " The drivers that this run added before the failure stay installed."
+            }
+        ));
+        return report;
     }
     // Remove the HKLM\SOFTWARE\wrongta\Ports key that development builds
     // after v0.3.0 used for port records. Keep the store root and its USB ID

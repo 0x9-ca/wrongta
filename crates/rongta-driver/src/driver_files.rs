@@ -261,6 +261,77 @@ pub fn files_to_restore(before: &UniDrvHashes, after: &UniDrvHashes) -> Vec<Stri
         .collect()
 }
 
+/// What one version-3 file holds after the add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileNow {
+    Absent,
+    Hash([u8; 32]),
+    /// Why it could not be read. That says nothing about its contents.
+    Unreadable(String),
+}
+
+/// The version-3 files after the add, compared with before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterAdd {
+    /// The hashes to judge the driver by. An unreadable file counts as the
+    /// file it should be, because its own problem is in `unreadable`.
+    pub hashes: Vec<(String, Option<[u8; 32]>)>,
+    /// Files known to have changed or vanished (see [`files_to_restore`]). An
+    /// unreadable file is not among them: rewriting a shared driver file on
+    /// suspicion would do more harm than the add.
+    pub restore: Vec<String>,
+    /// One message for each unreadable file.
+    pub unreadable: Vec<String>,
+}
+
+/// Compare the files `now` with those `before` the add, which passed the
+/// files `passed`.
+pub fn compare_after_add(
+    before: &UniDrvHashes,
+    now: &[(String, FileNow)],
+    passed: &[(String, [u8; 32])],
+) -> AfterAdd {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut unreadable = Vec::new();
+    let hashes: Vec<(String, Option<[u8; 32]>)> = now
+        .iter()
+        .map(|(name, state)| {
+            let hash = match state {
+                FileNow::Absent => None,
+                FileNow::Hash(hash) => Some(*hash),
+                FileNow::Unreadable(error) => {
+                    unreadable.push(error.clone());
+                    let old = before.iter().find(|(n, _)| same(n, name)).and_then(|(_, h)| *h);
+                    old.or_else(|| passed.iter().find(|(n, _)| same(n, name)).map(|(_, h)| *h))
+                }
+            };
+            (name.clone(), hash)
+        })
+        .collect();
+    AfterAdd {
+        restore: files_to_restore(before, &hashes),
+        hashes,
+        unreadable,
+    }
+}
+
+/// Files that were there `before` the add and that Windows deleted together
+/// with the driver, apart from those in `restored`.
+pub fn deleted_with_driver(
+    before: &UniDrvHashes,
+    now: &[(String, FileNow)],
+    restored: &[String],
+) -> Vec<String> {
+    now.iter()
+        .filter(|(name, state)| {
+            *state == FileNow::Absent
+                && !restored.contains(name)
+                && before.iter().any(|(n, hash)| n == name && hash.is_some())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// A case-insensitive name match requires verification before the installer
 /// can keep the driver and proceed to the queues.
 pub fn driver_name_matches(registered: &str, variant: &str) -> bool {
@@ -1410,6 +1481,45 @@ mod tests {
         let changed = list(&[("unidrv.dll", Some(x)), ("UNIDRVUI.DLL", None), ("UNIRES.DLL", None)]);
         assert_eq!(files_to_restore(&before, &changed), ["UNIDRV.DLL", "UNIDRVUI.DLL"]);
         assert_eq!(files_to_restore(&before, &[]), ["UNIDRV.DLL", "UNIDRVUI.DLL"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_but_never_rewritten() {
+        let (a, b, x) = ([1u8; 32], [2u8; 32], [9u8; 32]);
+        let name = str::to_string;
+        let before = [(name("UNIDRV.DLL"), Some(a)), (name("UNIRES.DLL"), Some(b)), (name("G.GPD"), None)];
+        let passed = [(name("UNIDRV.DLL"), a), (name("UNIRES.DLL"), b), (name("G.GPD"), x)];
+        let locked = || FileNow::Unreadable("cannot check it".into());
+        let now = [
+            (name("UNIDRV.DLL"), locked()),
+            (name("UNIRES.DLL"), FileNow::Hash(b)),
+            (name("G.GPD"), locked()),
+        ];
+        let after = compare_after_add(&before, &now, &passed);
+        assert!(after.restore.is_empty());
+        assert_eq!(after.unreadable.len(), 2);
+        assert_eq!(after.hashes, [(name("UNIDRV.DLL"), Some(a)), (name("UNIRES.DLL"), Some(b)), (name("G.GPD"), Some(x))]);
+        // A real change next to an unreadable file is still restored.
+        let now = [
+            (name("UNIDRV.DLL"), locked()),
+            (name("UNIRES.DLL"), FileNow::Hash(x)),
+            (name("G.GPD"), FileNow::Hash(x)),
+        ];
+        assert_eq!(compare_after_add(&before, &now, &passed).restore, ["UNIRES.DLL"]);
+    }
+
+    #[test]
+    fn files_deleted_with_the_driver_are_named() {
+        let name = str::to_string;
+        let before = [(name("A"), Some([1; 32])), (name("B"), Some([2; 32])), (name("C"), None)];
+        let now = [
+            (name("A"), FileNow::Absent),
+            (name("B"), FileNow::Absent),
+            (name("C"), FileNow::Absent),
+        ];
+        assert_eq!(deleted_with_driver(&before, &now, &[name("B")]), ["A"]);
+        let kept = [(name("A"), FileNow::Hash([3; 32]))];
+        assert!(deleted_with_driver(&before, &kept, &[]).is_empty());
     }
 
     #[test]

@@ -496,8 +496,8 @@ fn move_file(from: &Path, to: Option<&Path>, flags: u32) -> io::Result<()> {
     }
 }
 
-/// Write the whole open `source` into the new file `temp`.
-fn copy_open_file(source: &mut fs::File, temp: &Path) -> io::Result<()> {
+/// Write the whole `source` into the new file `temp`.
+fn copy_open_file(source: &mut (impl Read + Seek), temp: &Path) -> io::Result<()> {
     source.rewind()?;
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -888,18 +888,30 @@ fn install_from(
         Err(e) => return Err(cleanup(format!("cannot replace {}: {e}", target.display()))),
     }
 
-    // The target is in use (a loaded DLL or a running exe). Such files can
-    // still be renamed: move it aside, put the new file in place and delete
-    // the old copy at the next reboot.
     let aside = dir.join(format!("{name}.{}.old", unique_suffix()));
-    if let Err(e) = move_file(&target, Some(&aside), MOVEFILE_WRITE_THROUGH) {
-        return Err(cleanup(format!(
+    match swap_in_use(&temp, &target, &aside) {
+        Ok(delete_scheduled) => Ok(FileUpdate::ReplacedInUse {
+            aside,
+            delete_scheduled,
+        }),
+        Err(message) => Err(cleanup(message)),
+    }
+}
+
+/// Put `temp` in the place of `target`, which is in use (a loaded DLL or a
+/// running exe). Such files can still be renamed: move it to `aside`, put the
+/// new file in place and delete the old copy at the next reboot. Returns
+/// whether that deletion could be scheduled. After an error `temp` still
+/// exists.
+fn swap_in_use(temp: &Path, target: &Path, aside: &Path) -> Result<bool, String> {
+    if let Err(e) = move_file(target, Some(aside), MOVEFILE_WRITE_THROUGH) {
+        return Err(format!(
             "{} is in use and cannot be moved aside: {e}",
             target.display()
-        )));
+        ));
     }
-    if let Err(e) = move_file(&temp, Some(&target), MOVEFILE_WRITE_THROUGH) {
-        let restore = move_file(&aside, Some(&target), MOVEFILE_WRITE_THROUGH);
+    if let Err(e) = move_file(temp, Some(target), MOVEFILE_WRITE_THROUGH) {
+        let restore = move_file(aside, Some(target), MOVEFILE_WRITE_THROUGH);
         let mut message = format!("cannot install {}: {e}", target.display());
         if let Err(r) = restore {
             message.push_str(&format!(
@@ -907,13 +919,71 @@ fn install_from(
                 aside.display()
             ));
         }
-        return Err(cleanup(message));
+        return Err(message);
     }
-    let delete_scheduled = move_file(&aside, None, MOVEFILE_DELAY_UNTIL_REBOOT).is_ok();
-    Ok(FileUpdate::ReplacedInUse {
-        aside,
-        delete_scheduled,
-    })
+    Ok(move_file(aside, None, MOVEFILE_DELAY_UNTIL_REBOOT).is_ok())
+}
+
+/// Why [`replace_with_bytes`] left the target as it was.
+#[derive(Debug)]
+pub(crate) enum ReplaceError {
+    /// The target is in use. Try again, or with `aside`.
+    InUse(io::Error),
+    Failed(String),
+}
+
+/// Make `target` a file with exactly `bytes`, owned by `Administrators` and
+/// with the permissions of its folder. A complete new file is renamed over the
+/// old one, so an interruption or a full disk never leaves half a file. With
+/// `aside`, a target in use is renamed and stays loaded until the programs that
+/// use it end; it is deleted at the next reboot.
+pub(crate) fn replace_with_bytes(
+    target: &Path,
+    bytes: &[u8],
+    aside: bool,
+) -> Result<(), ReplaceError> {
+    let failed = |what: &str, e: io::Error| ReplaceError::Failed(format!("{what}: {e}"));
+    let exists = match refuse_reparse_point(target) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(ReplaceError::Failed("it is not a file".into()));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(failed("it cannot be replaced", e)),
+    };
+    let sibling = |extension: &str| {
+        let mut name = target.as_os_str().to_owned();
+        name.push(format!(".{}.{extension}", unique_suffix()));
+        PathBuf::from(name)
+    };
+    let temp = sibling("new");
+    let write = || -> io::Result<()> {
+        copy_open_file(&mut io::Cursor::new(bytes), &temp)?;
+        set_owner_administrators(&temp)
+    };
+    let result = write()
+        .map_err(|e| failed("a new copy cannot be written", e))
+        .and_then(|()| {
+            let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+            match move_file(&temp, Some(target), flags) {
+                Ok(()) => Ok(()),
+                Err(e) if exists && is_in_use_error(&e) => {
+                    if !aside {
+                        return Err(ReplaceError::InUse(e));
+                    }
+                    swap_in_use(&temp, target, &sibling("old"))
+                        .map(|_| ())
+                        .map_err(ReplaceError::Failed)
+                }
+                Err(e) => Err(failed("it cannot be replaced", e)),
+            }
+        });
+    if result.is_err() {
+        // Ours, and in a folder that only administrators can write. A failure
+        // leaves a stray file that no driver uses.
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Outcome of [`remove_file`].
