@@ -157,6 +157,15 @@ pub(crate) enum Command {
     /// The exit status is 0 when all four registers answer, also when the
     /// printer reports a problem such as missing paper.
     Status,
+    /// Print receipts, vouchers or labels from a template and a file with
+    /// values.
+    ///
+    /// A template is a text file in which `{name}` stands for a value and
+    /// lines such as `@bold`, `@row`, `@qr` and `@cut` format it. The folder
+    /// docs/examples has some, with explanations. Pictures are only taken from
+    /// the folder of the template and the folders in it. With several
+    /// receipts, all are checked before the first is printed.
+    Print(PrintArgs),
     /// Print text.
     ///
     /// Every argument is a line: `text "Table 4" "2 x Espresso"`. Code pages,
@@ -444,7 +453,8 @@ impl Command {
             | Command::Doctor
             | Command::Backup(_)
             | Command::Restore(_) => Accepts::ANSWERS,
-            Command::Text(_)
+            Command::Print(_)
+            | Command::Text(_)
             | Command::Barcode(_)
             | Command::Qr(_)
             | Command::Pdf417(_)

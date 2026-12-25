@@ -1,0 +1,10 @@
+@# A ticket for a waiting line. All values come from the command line:
+@#
+@#   wrongta-tool print queue-ticket.txt --set "shop=Corner Bakery" --set number=42
+@center {shop}
+@center Your number
+
+@center @bold @size 6x6 {number}
+
+@center Please wait until your number is called.
+@cut

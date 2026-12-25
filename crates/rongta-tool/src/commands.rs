@@ -10,6 +10,7 @@ mod inspect;
 mod install;
 mod jobs;
 mod layout;
+mod print;
 mod printers;
 mod queue_settings;
 mod settings;
@@ -45,6 +46,7 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
             None | Some(PortsAction::List) => printers::ports(target),
         },
         Command::Status => device::status(cli, target),
+        Command::Print(args) => print::print(cli, target, args),
         Command::Text(args) => layout::text(cli, target, args),
         Command::Barcode(args) => layout::barcode(cli, target, args),
         Command::Qr(args) => layout::qr(cli, target, args),

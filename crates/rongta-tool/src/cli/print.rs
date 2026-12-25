@@ -450,6 +450,72 @@ fn image_width(text: &str) -> Result<ImageWidth, String> {
 }
 
 #[derive(Args)]
+pub(crate) struct PrintArgs {
+    /// The template, or stdin for `-`.
+    #[arg(value_name = "TEMPLATE")]
+    pub(crate) template: String,
+    /// File with the values: .json or .csv, or stdin for `-`. A JSON object is
+    /// one receipt, and its arrays are the lists of the template. A JSON array
+    /// of objects and a table with headings in the first row give a receipt
+    /// for every entry.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) data: Option<String>,
+    /// A value for the template. Goes before the one in the file, and can be
+    /// given several times.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = name_and_value)]
+    pub(crate) set: Vec<(String, String)>,
+    /// Print only these rows of the file, counted from 1 without the
+    /// headings, e.g. 5, 5-20 or 5-. At most 500 receipts are printed in one
+    /// run.
+    #[arg(long, value_name = "FROM-TO", value_parser = row_range)]
+    pub(crate) rows: Option<RowRange>,
+    /// Print nothing for a name without a value instead of stopping.
+    #[arg(long)]
+    pub(crate) allow_missing: bool,
+    /// Print several receipts without asking.
+    #[arg(long)]
+    pub(crate) yes: bool,
+    /// Print a template that opens the cash drawer without asking.
+    #[arg(long)]
+    pub(crate) allow_drawer: bool,
+    #[command(flatten)]
+    pub(crate) characters: CharacterOptions,
+    #[command(flatten)]
+    pub(crate) paper: PaperOptions,
+}
+
+fn name_and_value(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => {
+            Ok((name.trim().to_string(), value.to_string()))
+        }
+        _ => Err("write a name and a value, such as table=4".into()),
+    }
+}
+
+/// Rows of a file, counted from 1. Without an end, all that follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowRange {
+    pub(crate) from: usize,
+    pub(crate) to: Option<usize>,
+}
+
+fn row_range(text: &str) -> Result<RowRange, String> {
+    let number = |text: &str| text.trim().parse::<usize>().ok().filter(|n| *n > 0);
+    let range = match text.split_once('-') {
+        None => number(text).map(|row| (row, Some(row))),
+        Some((from, "")) => number(from).map(|from| (from, None)),
+        Some((from, to)) => number(from)
+            .zip(number(to))
+            .map(|(from, to)| (from, Some(to))),
+    };
+    range
+        .filter(|(from, to)| to.is_none_or(|to| *from <= to))
+        .map(|(from, to)| RowRange { from, to })
+        .ok_or_else(|| "write a row or a range from 1 on, such as 5, 5-20 or 5-".into())
+}
+
+#[derive(Args)]
 pub(crate) struct TestArgs {
     /// Print this test sheet instead of the short receipt. --list-sheets says
     /// what each one shows.
@@ -587,6 +653,21 @@ mod tests {
         ] {
             assert!(parse(good).is_ok(), "{good:?}");
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rows_are_a_number_or_a_range() {
+        for (text, from, to) in [
+            ("5", 5, Some(5)),
+            ("5-20", 5, Some(20)),
+            ("5-", 5, None),
+            ("3 - 3", 3, Some(3)),
+        ] {
+            assert_eq!(row_range(text), Ok(RowRange { from, to }), "{text}");
+        }
+        for bad in ["", "0", "-5", "5-4", "a", "1-2-3", "0-"] {
+            assert!(row_range(bad).is_err(), "{bad}");
         }
     }
 
