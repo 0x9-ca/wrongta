@@ -3343,16 +3343,17 @@ fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> Insta
     report.warnings.extend(rongta_monreg::monitor_secrets::install_messages(
         registry::remove_monitor_secrets(),
     ));
-    // Queues print through Windows' own USB port monitor. No port monitor
-    // of this project is registered, so none of its code loads in the
-    // spooler. One registered under the shared name (an earlier version of
-    // this project or the vendor's driver) is left alone.
+    // Queues print through Windows' own USB port monitor. This version
+    // registers no port monitor, so none of its code loads in the spooler.
+    // The monitor of an earlier version stays while queues can use it.
+    // `monitor_registered` compares the DLL, so the monitor of the vendor's
+    // driver, which has the same name, gives no warning.
     if monitor_registered().unwrap_or(false) {
         report.warnings.push(format!(
-            "a port monitor named \"{MONITOR_NAME}\" is still registered (an earlier version \
-             of this project or the vendor's driver). The queues created now do not use it. \
-             Once no queue prints to a \"RongtaUSB PORT:\" port, remove it with the vendor's \
-             uninstaller or `wrongta-tool monitor uninstall` and restart the Print Spooler."
+            "The port monitor \"{MONITOR_NAME}\" of an earlier Wrongta version is still \
+             registered. The queues created now do not use it. Once no queue prints to a \
+             \"RongtaUSB PORT:\" port, remove it with `wrongta-tool monitor uninstall` and \
+             restart the Print Spooler."
         ));
     }
     match list_unmatched_usb_queues() {
