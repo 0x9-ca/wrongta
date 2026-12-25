@@ -387,17 +387,18 @@ fn resolve_instance_conflicts(printers: &mut [UsbPrinter]) {
     // here for another printer. Each round marks at least one more printer,
     // so this ends.
     loop {
-        // Printers with this instance identity, and how many of them use it.
+        // Printers with this instance identity, and how many of them need it:
+        // as their name, or because they were given it here.
         let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
         for p in printers.iter() {
-            let (all, using) = counts.entry(conflict_key(&p.instance_id())).or_default();
+            let (all, needing) = counts.entry(conflict_key(&p.instance_id())).or_default();
             *all += 1;
-            *using += usize::from(by_instance(p));
+            *needing += usize::from(by_instance(p) || p.instance_conflict);
         }
         let mut changed = false;
         for p in printers.iter_mut().filter(|p| !p.instance_conflict) {
-            let (all, using) = counts[&conflict_key(&p.instance_id())];
-            if all < 2 || (using == 1 && by_instance(p)) {
+            let (all, needing) = counts[&conflict_key(&p.instance_id())];
+            if all < 2 || (needing == 1 && by_instance(p)) {
                 continue;
             }
             p.instance_conflict = true;
@@ -946,6 +947,18 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 3, "{names:?}");
+
+        // Also when the printer with the built name is addressed by its
+        // serial number: each instance identity still names one device.
+        list[0] = of_model(RP332, Some("GD1"), "1");
+        list[2] = of_model((0x04B8, 0x0202), None, "VID_0FE6&PID_811E&1");
+        resolve_identities(&mut list);
+        assert_eq!(list[0].id, DeviceId::serial("GD1"));
+        for p in &list {
+            let id = p.instance_id();
+            let matching = list.iter().filter(|q| q.matches_identity(&id));
+            assert_eq!(matching.count(), 1, "{id}");
+        }
     }
 
     #[test]
