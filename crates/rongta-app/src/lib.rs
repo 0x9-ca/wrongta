@@ -1217,13 +1217,17 @@ impl App {
         entry: String,
     ) -> Result<(), String> {
         self.check_data(data)?;
-        let queue = raw_queue::is_queue_printer(self.require_printer()?);
+        let printer = self.require_printer()?;
+        let queue = raw_queue::is_queue_printer(printer);
+        let network = net::is_network_printer(printer);
         let mut conn = self.open(backend)?;
         // The timeout covers the whole write, and once the printer's buffer
         // is full a tall image is accepted only as fast as it prints. Data
-        // below 16 KiB keeps exactly the configured timeout.
+        // below 16 KiB keeps exactly the configured timeout. A network
+        // connection applies its timeout to each small piece and to closing,
+        // so more time would only hide that the printer has stopped.
         let extra = Duration::from_secs((data.len() / (16 * 1024)) as u64);
-        if !extra.is_zero() {
+        if !extra.is_zero() && !network {
             conn.set_timeout(self.timeout.saturating_add(extra));
         }
         conn.write_all(data).map_err(|e| {
@@ -4364,6 +4368,17 @@ mod tests {
         assert!(err.contains("off and on"), "{err}");
         let err = app.initialize(&mut backend).unwrap_err();
         assert_eq!(err, "write failed: The device disconnected.");
+
+        // A network connection applies its timeout to each piece it sends.
+        let address: net::NetAddress = "192.168.1.50".parse().unwrap();
+        let mut backend = MockBackend::new(vec![address.printer()]);
+        app.refresh(&mut backend).unwrap();
+        app.select(0);
+        app.write(&mut backend, &vec![0; 8000 * 72]).unwrap();
+        assert_eq!(backend.device.borrow().timeouts, [Duration::from_secs(3)]);
+        backend.device.borrow_mut().fail_write = true;
+        let err = app.write(&mut backend, &vec![0; 8000 * 72]).unwrap_err();
+        assert!(err.contains("off and on"), "{err}");
     }
 
     #[test]

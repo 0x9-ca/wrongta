@@ -211,9 +211,10 @@ until data arrives or the timeout is over.
 The timeout covers one write request, however large it is, and a printer
 with a full buffer accepts data only as fast as it prints. `App::write`
 therefore adds one second for each full 16 KiB. Shorter data keeps the
-configured timeout. The data still goes out in one request. When a large
-write fails, the message says that the printer may still be waiting for
-image data and has to be switched off and on.
+configured timeout, and so does a network printer, whose timeout covers a
+small piece of the data. Over USB the data still goes out in one request.
+When a large write fails, the message says that the printer may still be
+waiting for image data and has to be switched off and on.
 
 ## Concurrency: the device lock
 

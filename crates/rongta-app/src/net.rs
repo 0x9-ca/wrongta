@@ -821,6 +821,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_document_does_not_extend_the_wait_for_a_printer_that_keeps_sending() {
+        const LEN: usize = 20 * 16 * 1024;
+        let (target, thread) = peer(|mut stream| {
+            stream.read_exact(&mut vec![0; LEN]).unwrap();
+            while stream.write_all(&[0x12]).is_ok() {
+                std::thread::sleep(CLOSE_WAIT / 10);
+            }
+        });
+        let (mut app, mut backend) = app(target, Duration::from_secs(1));
+        let start = Instant::now();
+        app.write(&mut backend, &[0; LEN]).unwrap();
+        assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn invalid_answers_are_not_taken_for_a_status() {
         let (emulator, _) = emulated(SimState::Garbage);
         let (mut app, mut backend) = app(emulator.local_addr(), LONG);
