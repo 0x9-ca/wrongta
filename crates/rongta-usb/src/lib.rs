@@ -11,11 +11,11 @@
 //! original ARM64 port monitor, also lists some IDs of other vendors). A
 //! connected device whose known ID is not allowed is never opened or
 //! returned by [`enumerate`]; [`not_allowed_printers`] names it, so that a
-//! program can say how to allow it. Its
-//! most important
-//! difference is that devices are addressed by a stable identity instead of
-//! "the first device with this VID/PID", so several identical printers can
-//! be used at the same time.
+//! program can say how to allow it.
+//!
+//! The most important difference to the original is that devices are
+//! addressed by a stable identity instead of "the first device with this
+//! VID/PID", so several identical printers can be used at the same time.
 //!
 //! [`enumerate`] queries the IEEE-1284 ID of a matching device once per
 //! device arrival (bounded at 1.5 s, retried once) and reuses that answer
@@ -684,7 +684,7 @@ fn read_until_data(
 /// returned devices share an identity or a port name (see
 /// [`resolve_identities`]).
 ///
-/// Every device that gave no usable answer to an earlier ID request is asked
+/// Every device that gave no complete answer to an earlier ID request is asked
 /// again, which can take about 3 s for each.
 pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
     enumerate_with(false)
@@ -692,11 +692,12 @@ pub fn enumerate() -> io::Result<Vec<UsbPrinter>> {
 
 /// [`enumerate`] for checking which printer an open handle belongs to.
 ///
-/// A device that gave no usable answer to its ID request within the last
-/// 30 s is not asked again and is returned with
-/// [`UsbPrinter::id_query_failed`]. The check runs before every command and
-/// holds the device lock of the selected printer, so another printer that
-/// does not answer would otherwise delay each command by about 3 s.
+/// A device that was asked for its ID within the last 30 s and gave no
+/// complete answer is not asked again. It is returned as it was then, with
+/// [`UsbPrinter::id_query_failed`] when it gave none. The check runs before
+/// every command and holds the device lock of the selected printer, so
+/// another printer that does not answer would otherwise delay each command by
+/// about 3 s.
 pub fn enumerate_for_check() -> io::Result<Vec<UsbPrinter>> {
     enumerate_with(true)
 }

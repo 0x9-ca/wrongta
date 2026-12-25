@@ -275,7 +275,7 @@ fn request_len(len: usize) -> u32 {
 static ID_CACHE: IdCache = IdCache::new();
 
 /// Enumerate all connected USB printers, each with a stable identity. With
-/// `skip_failed`, a device that recently gave no usable answer to its ID
+/// `skip_failed`, a device that recently gave no complete answer to its ID
 /// request is not asked again.
 ///
 /// Conflicts are resolved by the caller (`crate::enumerate`).

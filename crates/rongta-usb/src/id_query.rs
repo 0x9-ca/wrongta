@@ -18,7 +18,7 @@ const BUFFER_LEN: usize = 4096;
 /// with some printers.
 const RETRY_BUFFER_LEN: usize = 1024;
 
-/// How long [`IdCache`] remembers that a device gave no usable answer.
+/// How long [`IdCache`] remembers that a device gave no complete answer.
 const FAILURE_MEMORY: Duration = Duration::from_secs(30);
 
 /// True when a response ends in the middle of a field: its length says that
@@ -39,8 +39,8 @@ fn is_cut(response: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Answer {
     id: Ieee1284Id,
-    /// False when the response was cut short, so the ID must not be reused
-    /// as this device's answer.
+    /// False when the response was cut short, so the device has to be asked
+    /// again.
     complete: bool,
     /// Length of the raw response.
     len: usize,
@@ -81,9 +81,19 @@ fn ask(request: &mut impl FnMut(usize) -> io::Result<Vec<u8>>) -> Option<Answer>
 /// What is known about a device since it arrived.
 #[derive(Debug, Clone)]
 enum Known {
+    /// Its complete answer.
     Id(Ieee1284Id),
-    /// It gave no usable answer, last at this time.
-    Failed(Instant),
+    /// Only an answer that was cut short, or none, last at this time.
+    Unsure(Option<Ieee1284Id>, Instant),
+}
+
+impl Known {
+    fn id(&self) -> Option<Ieee1284Id> {
+        match self {
+            Known::Id(id) => Some(id.clone()),
+            Known::Unsure(id, _) => id.clone(),
+        }
+    }
 }
 
 /// IDs that devices reported, by normalized interface path and tagged with
@@ -112,14 +122,14 @@ impl IdCache {
     /// The ID of the device at `key`, or `None` when it gives no usable
     /// answer.
     ///
-    /// A cached ID is used without device I/O while `arrival` matches, so a
+    /// A complete ID is used without device I/O while `arrival` matches, so a
     /// port listing does not touch known printers, also not one that is busy
-    /// with a job. Every other device is asked with `request`, and only a
-    /// complete answer is cached. A device without an arrival time is asked
-    /// every time.
+    /// with a job. Every other device is asked with `request`. A device
+    /// without an arrival time is asked every time.
     ///
-    /// With `skip_failed`, a device that gave no answer within the last
-    /// [`FAILURE_MEMORY`] is not asked again.
+    /// With `skip_failed`, a device that was asked within the last
+    /// [`FAILURE_MEMORY`] is not asked again, and what it answered then is
+    /// returned, cut short or not at all.
     pub(crate) fn device_id(
         &self,
         key: &str,
@@ -135,28 +145,34 @@ impl IdCache {
             .map(|(_, known)| known.clone());
         match known {
             Some(Known::Id(id)) => return Some(id),
-            Some(Known::Failed(at))
+            Some(Known::Unsure(id, at))
                 if skip_failed && now().saturating_duration_since(at) < FAILURE_MEMORY =>
             {
-                return None;
+                return id;
             }
             _ => {}
         }
         // The lock is not held during the request, which can take seconds.
-        let answer = ask(&mut request);
-        if let Some(arrival) = arrival {
-            let known = match &answer {
-                Some(answer) if answer.complete => Some(Known::Id(answer.id.clone())),
-                Some(_) => None,
-                None => Some(Known::Failed(now())),
-            };
-            let mut entries = self.entries();
-            match known {
-                Some(known) => entries.insert(key.to_string(), (arrival, known)),
-                None => entries.remove(key),
-            };
-        }
-        answer.map(|answer| answer.id)
+        let new = match ask(&mut request) {
+            Some(answer) if answer.complete => Known::Id(answer.id),
+            answer => Known::Unsure(answer.map(|answer| answer.id), now()),
+        };
+        let Some(arrival) = arrival else {
+            return new.id();
+        };
+        let mut entries = self.entries();
+        // It is still the same device, so a worse answer than an earlier one,
+        // or than one another thread got meanwhile, does not replace it.
+        let best = match entries.remove(key).filter(|(cached, _)| *cached == arrival) {
+            Some((_, Known::Id(id))) => Known::Id(id),
+            Some((_, Known::Unsure(Some(id), _))) if new.id().is_none() => {
+                Known::Unsure(Some(id), now())
+            }
+            _ => new,
+        };
+        let id = best.id();
+        entries.insert(key.to_string(), (arrival, best));
+        id
     }
 }
 
@@ -337,6 +353,43 @@ mod tests {
             bench.get(Some(1), false, Some(&whole)),
             (Some(SERIAL.into()), 1)
         );
+    }
+
+    #[test]
+    fn a_check_does_not_ask_again_for_a_cut_answer() {
+        // A printer whose answers are always cut would otherwise be asked
+        // twice before every command.
+        let bench = Bench::new();
+        let cut = response(SERIAL, 64);
+        let (listed, requests) = bench.get(Some(1), false, Some(&cut));
+        assert_eq!(requests, 2);
+        assert_eq!(bench.get(Some(1), true, Some(&cut)), (listed.clone(), 0));
+        // Also when it is silent now, for example because it prints. It is
+        // the same device, so its name must not change.
+        assert_eq!(bench.get(Some(1), true, None), (listed.clone(), 0));
+        *bench.seconds.borrow_mut() = 30;
+        assert_eq!(bench.get(Some(1), true, None), (listed, 2));
+    }
+
+    #[test]
+    fn a_worse_answer_does_not_replace_the_id_another_thread_got() {
+        let whole = response(SERIAL, 500);
+        for worse in [None, Some(response(SERIAL, 64))] {
+            let cache = IdCache::new();
+            let ask = |request: &mut dyn FnMut() -> io::Result<Vec<u8>>| {
+                cache
+                    .device_id("dev", Some(1), false, Instant::now, |_| request())
+                    .and_then(|id| id.serial().map(str::to_string))
+            };
+            // While this request runs, another thread gets the whole ID.
+            let slow = ask(&mut || {
+                ask(&mut || Ok(whole.clone()));
+                worse.clone().ok_or(io::ErrorKind::TimedOut.into())
+            });
+            assert_eq!(slow.as_deref(), Some(SERIAL));
+            let kept = ask(&mut || panic!("the ID is known"));
+            assert_eq!(kept.as_deref(), Some(SERIAL));
+        }
     }
 
     #[test]

@@ -129,7 +129,7 @@ impl Ieee1284Id {
     /// Like CUPS (which swaps when the length exceeds its buffer or is below
     /// 14), a big-endian length that exceeds the whole response or is below
     /// 14 is re-read as little-endian, because some firmware sends it that
-    /// way. For a small big-endian length this needs a little-endian one that
+    /// way. The little-endian length counts only when it is at least 14 and
     /// fits the response, so a short but correct ID still works. Only when
     /// neither reading fits and the buffer starts like `KEY:` is the
     /// response taken to have no length prefix at all.
@@ -170,11 +170,14 @@ pub(crate) fn declared_len(buf: &[u8]) -> Option<usize> {
     };
     let big = usize::from(u16::from_be_bytes([*b0, *b1]));
     let little = usize::from(u16::from_le_bytes([*b0, *b1]));
-    let fits = |n: usize| n <= buf.len();
-    if fits(big) && (big >= MIN_ID_LEN || little < MIN_ID_LEN || !fits(little)) {
+    let plausible = |n: usize| (MIN_ID_LEN..=buf.len()).contains(&n);
+    if plausible(big) {
         Some(big)
+    } else if plausible(little) {
+        Some(little)
     } else {
-        fits(little).then_some(little)
+        // A short ID, or one whose response was cut.
+        (big <= buf.len()).then_some(big)
     }
 }
 
@@ -635,6 +638,17 @@ mod tests {
         let id = Ieee1284Id::from_device_response(b"\x00\x0dMFG:Rongta;SN:junk;").unwrap();
         assert_eq!(id.manufacturer.as_deref(), Some("Rongta"));
         assert_eq!(id.serial(), None);
+    }
+
+    #[test]
+    fn a_cut_response_is_not_read_with_the_wrong_byte_order() {
+        // 01 00: the real length is 256, of which 40 bytes arrived. Read as
+        // little-endian it is 1, which would leave a single character.
+        let mut buf = vec![0x01, 0x00];
+        buf.extend_from_slice(b"MFG:Rongta;MDL:RP80;SN:C1;DES:a long te");
+        assert_eq!(declared_len(&buf), None);
+        let id = Ieee1284Id::from_device_response(&buf).unwrap();
+        assert_eq!(id.serial(), Some("C1"));
     }
 
     #[test]
