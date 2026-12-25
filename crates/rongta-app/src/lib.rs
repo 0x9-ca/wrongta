@@ -34,6 +34,12 @@ pub trait Connection {
     fn query(&mut self, data: &[u8], timeout: Duration) -> Result<Vec<u8>, String>;
     fn device_path(&self) -> &str;
 
+    /// Read what follows an answer returned by [`Connection::query`]. Empty
+    /// when nothing arrives within `timeout`. The default never has more.
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
     /// Set the timeout used for writes. The default does nothing.
     fn set_timeout(&mut self, _timeout: Duration) {}
 
@@ -168,6 +174,15 @@ impl Connection for UsbConnection {
 
     fn device_path(&self) -> &str {
         self.conn.device_path()
+    }
+
+    fn read_more(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; ANSWER_BUFFER_LEN];
+        match self.conn.read(&mut buf, timeout) {
+            Ok(n) => Ok(buf[..n.min(buf.len())].to_vec()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn set_timeout(&mut self, timeout: Duration) {
@@ -1100,6 +1115,73 @@ impl App {
         Ok(())
     }
 
+    /// Send `data` (checked like in [`App::write`]) and return what the
+    /// printer answers, at most 4 KiB. The first part must arrive within
+    /// `wait`. Reading ends when nothing follows for 200 ms.
+    ///
+    /// Many commands have no answer, and a printer can take an unknown one
+    /// for text and print it.
+    pub fn query_raw(
+        &mut self,
+        backend: &mut dyn Backend,
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<Vec<u8>, String> {
+        const MOST: usize = 4096;
+        const PAUSE: Duration = Duration::from_millis(200);
+        check_data(data)?;
+        let mut conn = self.open(backend)?;
+        conn.drain_input()?;
+        let mut answer = conn
+            .query(data, wait)
+            .map_err(|e| format!("query failed: {e}"))?;
+        self.log.push(LogEntry::sent(format_hex(data)));
+        if answer.is_empty() {
+            return Err("The printer sent no answer.".into());
+        }
+        while answer.len() < MOST {
+            match conn.read_more(PAUSE) {
+                Ok(more) if more.is_empty() => break,
+                Ok(more) => answer.extend(more),
+                Err(e) => {
+                    // What has arrived is still worth showing.
+                    self.log.push(LogEntry::error(format!("reading stopped: {e}")));
+                    break;
+                }
+            }
+        }
+        answer.truncate(MOST);
+        self.log.push(LogEntry::received(hex_text(&answer)));
+        Ok(answer)
+    }
+
+    /// Open the cash drawer at `pin` 2 or 5 of the drawer connector. Pin 2
+    /// gets exactly the pulse of the driver's cash drawer setting. No
+    /// `ESC @`, so the printer's modes stay as they are.
+    ///
+    /// The command comes from the ESC/POS specification. Pin 5 was not
+    /// tested on the RP332.
+    pub fn open_drawer(&mut self, backend: &mut dyn Backend, pin: u8) -> Result<(), String> {
+        if !matches!(pin, 2 | 5) {
+            return Err(format!("a cash drawer is connected to pin 2 or 5, not {pin}"));
+        }
+        // ESC p counts in units of 2 ms: 50 ms on, 510 ms off.
+        let mut esc = EscPos::new();
+        esc.kick_drawer(pin, 0x19, 0xFF);
+        self.write(backend, esc.as_bytes())
+    }
+
+    /// Beep like the driver's buzzer setting `kind`.
+    pub fn beep(&mut self, backend: &mut dyn Backend, kind: Beep) -> Result<(), String> {
+        let value = match kind {
+            Beep::Short => 1,
+            Beep::Long => 2,
+        };
+        let data = rongta_settings::escpos_command("buzzer", value, &self.settings)
+            .ok_or("the buzzer command is not available")?;
+        self.write(backend, &data)
+    }
+
     /// Replace all stored logos on the selected printer.
     pub fn define_stored_logos(
         &mut self,
@@ -1386,6 +1468,13 @@ impl App {
             .map(|d| format!("{}: {}", d.label, self.settings.display(id)))
             .unwrap_or_else(|| id.to_string())
     }
+}
+
+/// The two beeps of the driver's buzzer setting, see [`App::beep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beep {
+    Short,
+    Long,
 }
 
 /// Refuse data that [`App::write`] must not send.
@@ -2195,6 +2284,8 @@ struct MockDevice {
     writes_until_failure: Option<usize>,
     /// A print job starts after the connection was opened.
     late_job: bool,
+    /// Results of the reads that follow an answer.
+    more: std::collections::VecDeque<Result<Vec<u8>, String>>,
 }
 
 /// Backend used by tests: a fixed printer list and an in-memory device.
@@ -2260,6 +2351,10 @@ impl Connection for MockConnection {
     }
     fn device_path(&self) -> &str {
         "mock"
+    }
+    fn read_more(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        let next = self.device.borrow_mut().more.pop_front();
+        next.unwrap_or_else(|| Ok(Vec::new()))
     }
     fn set_timeout(&mut self, timeout: Duration) {
         self.device.borrow_mut().timeouts.push(timeout);
@@ -3674,6 +3769,52 @@ mod tests {
         backend.answer(&[]);
         assert!(app.query_cutter_counter(&mut backend).is_err());
         assert_eq!(app.log.last().unwrap().message, "TX 1F 1B 1F 19 00 02");
+    }
+
+    #[test]
+    fn raw_queries_collect_the_whole_answer() {
+        let (mut app, mut backend) = app_with_one("raw-query");
+        let ask = |app: &mut App, backend: &mut MockBackend| {
+            app.query_raw(backend, &[0x1D, 0x49, 65], Duration::from_millis(500))
+        };
+        backend.answer(b"_V1");
+        backend.device.borrow_mut().more.extend([Ok(b".0".to_vec()), Ok(vec![0])]);
+        assert_eq!(ask(&mut app, &mut backend).unwrap(), b"_V1.0\0");
+        assert_eq!(app.log.last().unwrap(), &LogEntry::received("5F 56 31 2E 30 00"));
+        assert_eq!(backend.device.borrow().drains, 1);
+        // A failure later on keeps what arrived.
+        backend.answer(b"_V");
+        backend.device.borrow_mut().more.push_back(Err("unplugged".into()));
+        assert_eq!(ask(&mut app, &mut backend).unwrap(), b"_V");
+        // An endless answer ends.
+        backend.answer(&[0; 64]);
+        backend.device.borrow_mut().more.extend((0..100).map(|_| Ok(vec![0; 64])));
+        assert_eq!(ask(&mut app, &mut backend).unwrap().len(), 4096);
+        backend.device.borrow_mut().more.clear();
+        assert!(ask(&mut app, &mut backend).unwrap_err().contains("timed out"));
+        let opened = backend.opened;
+        for refused in [&[][..], &[0x1F, 0x77, 1], &[0x1B, 0x40, 0x1F, 0x77]] {
+            assert!(app.query_raw(&mut backend, refused, Duration::ZERO).is_err());
+        }
+        assert_eq!(backend.opened, opened);
+    }
+
+    #[test]
+    fn drawer_and_beep_send_what_the_driver_sends() {
+        let (mut app, mut backend) = app_with_one("drawer");
+        let driver = |id: &str, value| {
+            rongta_settings::escpos_command(id, value, &PrinterSettings::default()).unwrap()
+        };
+        app.open_drawer(&mut backend, 2).unwrap();
+        assert_eq!(backend.written(), driver("drawer_kick", 1));
+        backend.device.borrow_mut().written.clear();
+        app.open_drawer(&mut backend, 5).unwrap();
+        assert_eq!(backend.written(), [0x1B, 0x70, 1, 0x19, 0xFF]);
+        assert!(app.open_drawer(&mut backend, 0).is_err());
+        backend.device.borrow_mut().written.clear();
+        app.beep(&mut backend, Beep::Short).unwrap();
+        app.beep(&mut backend, Beep::Long).unwrap();
+        assert_eq!(backend.written(), [driver("buzzer", 1), driver("buzzer", 2)].concat());
     }
 
     #[test]
