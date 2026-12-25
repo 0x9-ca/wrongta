@@ -29,6 +29,14 @@ impl QueueInfo {
     }
 }
 
+/// True when the connected printers are no longer the `listed` ones: one was
+/// added, removed or moved to another USB port, or reports another identity.
+/// Queues created from the old list could then print to a port without a
+/// printer. The order does not matter.
+pub fn printers_changed(listed: &[UsbPrinter], now: &[UsbPrinter]) -> bool {
+    listed.len() != now.len() || listed.iter().any(|printer| !now.contains(printer))
+}
+
 /// What to do for a printer being installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueuePlan {
@@ -286,6 +294,18 @@ mod tests {
             0x0285,
             id.as_ref(),
         )
+    }
+
+    #[test]
+    fn a_moved_printer_changes_the_list() {
+        let a = on_port(printer(Some("A"), "A"), Some("USB001"));
+        let b = on_port(printer(Some("B"), "B"), Some("USB002"));
+        let listed = [a.clone(), b.clone()];
+        assert!(!printers_changed(&listed, &[b.clone(), a.clone()]));
+        assert!(printers_changed(&listed, std::slice::from_ref(&a)));
+        assert!(printers_changed(std::slice::from_ref(&a), &listed));
+        let moved = on_port(b, Some("USB004"));
+        assert!(printers_changed(&listed, &[a, moved]));
     }
 
     #[test]

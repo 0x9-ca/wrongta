@@ -90,6 +90,18 @@ pub struct SerialCheck {
     /// them and it is the same.
     pub revision: Option<u16>,
     pub problems: Vec<SerialProblem>,
+    /// Windows uses the serial number of at least one of the printers, so
+    /// [`IGNORE_SERIAL_VALUE`] would change something. It does nothing for a
+    /// printer that Windows ties to its USB socket already.
+    pub flag_would_help: bool,
+}
+
+/// What is known about [`IGNORE_SERIAL_VALUE`] of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialFlag {
+    NotSet,
+    /// Set by an earlier run or by hand.
+    Set,
 }
 
 /// Check every automatically handled model among `printers`. Returns only
@@ -150,13 +162,22 @@ pub fn check_serials(printers: &[UsbPrinter]) -> Vec<SerialCheck> {
                 pid,
                 revision,
                 problems,
+                flag_would_help: group
+                    .iter()
+                    .any(|p| usb_serial_from_instance(&p.instance).is_some()),
             })
         })
         .collect()
 }
 
-/// Plain explanation of a [`SerialCheck`] for the person installing.
+/// Plain explanation of a [`SerialCheck`] for the person installing. It
+/// describes [`IGNORE_SERIAL_VALUE`] only where that would help.
 pub fn explain(check: &SerialCheck) -> String {
+    explain_with_flag(check, SerialFlag::NotSet)
+}
+
+/// [`explain`] for a known state of the flag.
+pub fn explain_with_flag(check: &SerialCheck, flag: SerialFlag) -> String {
     let mut out = format!(
         "The printers with USB ID {:04X}:{:04X} cannot all be told apart by serial number:\n",
         check.vid, check.pid
@@ -176,15 +197,28 @@ pub fn explain(check: &SerialCheck) -> String {
          so its print queue to the USB socket it is plugged into. A printer moved to \
          another socket is reached through the queue of that socket.\n",
     );
+    if flag == SerialFlag::Set {
+        out.push_str(&format!(
+            "Windows was told earlier to ignore the serial number of USB ID {:04X}:{:04X}, so \
+             this is the rule for every printer of this model. `wrongta-tool serial-flag remove` \
+             undoes it.\n",
+            check.vid, check.pid
+        ));
+        return out;
+    }
     if let Some(sub) = check
         .revision
+        .filter(|_| check.flag_would_help)
         .and_then(|rev| usbflags_subkey(check.vid, check.pid, rev))
     {
         out.push_str(&format!(
-            "To make this the rule for every printer of this model, Windows can be told to \
+            "This matters only if the printers share a serial number. Then only one of them can \
+             use it, and which one can change. To tie every printer of this model to its socket, \
+             Windows can be told to \
              ignore the serial number of USB ID {:04X}:{:04X} only (registry value \
              {IGNORE_SERIAL_VALUE} = 01 under HKLM\\{USBFLAGS_KEY}\\{sub}). No other device \
-             is affected. Afterwards unplug and replug these printers (or restart \
+             is affected. A printer with a serial number of its own is then tied to its socket \
+             too and may get another USB port. Afterwards unplug and replug these printers (or restart \
              Windows) and run install again. `wrongta-tool serial-flag remove` undoes it.\n",
             check.vid, check.pid
         ));
@@ -237,6 +271,41 @@ mod tests {
         let mut p = UsbPrinter::new(path, instance.to_string(), vid, pid, None);
         p.revision = Some(0x0100);
         p
+    }
+
+    #[test]
+    fn the_flag_is_explained_only_where_it_helps() {
+        // One printer without a serial number: already tied to its socket.
+        let alone = [printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E)];
+        let check = &check_serials(&alone)[0];
+        assert!(!check.flag_would_help);
+        assert!(!explain(check).contains(IGNORE_SERIAL_VALUE));
+        // One of two uses its serial number, which the other may share.
+        let mixed = [
+            printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E),
+            printer("GD100000000000001", 0x0FE6, 0x811E),
+        ];
+        let check = &check_serials(&mixed)[0];
+        assert!(check.flag_would_help);
+        let text = explain(check);
+        assert!(text.contains(IGNORE_SERIAL_VALUE), "{text}");
+        assert!(text.contains("only if the printers share a serial number"), "{text}");
+        assert!(text.contains("may get another USB port"), "{text}");
+        assert_eq!(text, explain_with_flag(check, SerialFlag::NotSet));
+    }
+
+    #[test]
+    fn a_flag_that_is_set_is_not_recommended_again() {
+        let printers = [
+            printer("5&2a5d1e1&0&2", 0x0FE6, 0x811E),
+            printer("GD100000000000001", 0x0FE6, 0x811E),
+        ];
+        for printers in [&printers[..1], &printers[..]] {
+            let text = explain_with_flag(&check_serials(printers)[0], SerialFlag::Set);
+            assert!(text.contains("was told earlier to ignore"), "{text}");
+            assert!(text.contains("serial-flag remove"), "{text}");
+            assert!(!text.contains("run install again"), "{text}");
+        }
     }
 
     #[test]

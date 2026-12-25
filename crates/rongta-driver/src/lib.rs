@@ -17,6 +17,7 @@ pub mod installed;
 pub mod models;
 pub mod published;
 pub mod queues;
+pub mod report;
 pub mod sids;
 pub mod spooler;
 pub mod wide;

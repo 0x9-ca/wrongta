@@ -837,10 +837,12 @@ impl CheckLine {
     }
 }
 
-/// The check-only report and whether it passed (no FAIL line).
-pub fn render_check_report(lines: &[CheckLine]) -> (String, bool) {
+/// The check-only report and whether it passed. `needed` are the checks an
+/// installation makes: it does not start when one fails or is skipped, so
+/// neither may pass here. A skipped line of `other` does not matter.
+pub fn render_check_report(needed: &[CheckLine], other: &[CheckLine]) -> (String, bool) {
     let mut out = String::new();
-    for line in lines {
+    for line in needed.iter().chain(other) {
         let verdict = match line.verdict {
             Verdict::Pass => "PASS",
             Verdict::Fail => "FAIL",
@@ -848,13 +850,16 @@ pub fn render_check_report(lines: &[CheckLine]) -> (String, bool) {
         };
         out.push_str(&format!("CHECK {}: {verdict} {}\n", line.name, line.detail));
     }
-    let failed = lines.iter().filter(|l| l.verdict == Verdict::Fail).count();
-    if failed == 0 {
-        out.push_str("CHECK-ONLY RESULT: PASS\n");
-    } else {
-        out.push_str(&format!("CHECK-ONLY RESULT: FAIL ({failed} failed)\n"));
-    }
-    (out, failed == 0)
+    let count = |lines: &[CheckLine], verdict| lines.iter().filter(|l| l.verdict == verdict).count();
+    let failed = count(needed, Verdict::Fail) + count(other, Verdict::Fail);
+    let skipped = count(needed, Verdict::Skipped);
+    let result = match (failed, skipped) {
+        (0, 0) => "PASS".to_string(),
+        (0, skipped) => format!("INCOMPLETE ({skipped} skipped, run as administrator)"),
+        (failed, _) => format!("FAIL ({failed} failed)"),
+    };
+    out.push_str(&format!("CHECK-ONLY RESULT: {result}\n"));
+    (out, failed == 0 && skipped == 0)
 }
 
 /// The FAIL and SKIPPED lines as one error text for the installer.
@@ -1354,15 +1359,23 @@ mod tests {
             CheckLine::pass("source UNIDRV.DLL", "C:\\x\\UNIDRV.DLL"),
             CheckLine::from_error("dacl x64", "cannot open: Access is denied. (os error 5)"),
         ];
-        let (text, ok) = render_check_report(&lines);
-        assert!(ok, "{text}");
+        let (text, ok) = render_check_report(&lines, &[]);
+        assert!(!ok, "{text}");
         assert!(text.starts_with("CHECK source UNIDRV.DLL: PASS C:\\x\\UNIDRV.DLL\n"), "{text}");
         assert!(text.contains("CHECK dacl x64: SKIPPED needs rights"), "{text}");
+        let incomplete = "CHECK-ONLY RESULT: INCOMPLETE (1 skipped, run as administrator)\n";
+        assert!(text.ends_with(incomplete), "{text}");
+        // A line that no installation depends on may be skipped.
+        let (text, ok) = render_check_report(&lines[..1], &lines[1..]);
+        assert!(ok, "{text}");
+        assert!(text.contains("CHECK dacl x64: SKIPPED needs rights"), "{text}");
         assert!(text.ends_with("CHECK-ONLY RESULT: PASS\n"), "{text}");
+        let (_, ok) = render_check_report(&[], &[CheckLine::fail("a", "b")]);
+        assert!(!ok);
         let mut lines = lines;
         lines.push(CheckLine::fail("a", "b"));
         lines.push(CheckLine::from_error("c", "not found"));
-        let (text, ok) = render_check_report(&lines);
+        let (text, ok) = render_check_report(&lines, &[]);
         assert!(!ok);
         assert!(text.ends_with("CHECK-ONLY RESULT: FAIL (2 failed)\n"), "{text}");
         assert_eq!(
@@ -1675,7 +1688,7 @@ mod tests {
     #[test]
     fn unreadable_old_store_is_advisory() {
         let line = CheckLine::skipped("old store", "The store could not be read.");
-        let (report, passed) = render_check_report(&[line]);
+        let (report, passed) = render_check_report(&[], &[line]);
         assert!(passed);
         assert!(report.contains("SKIPPED The store could not be read."));
     }

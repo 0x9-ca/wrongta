@@ -142,6 +142,7 @@ use crate::models::{
     DriverVariant, DRIVER_VARIANTS,
 };
 use crate::installer_lock::InstallerLock;
+use crate::serials::{explain_with_flag, SerialCheck, SerialFlag};
 use crate::queues::{
     check_queue_move, delete_refused_by_jobs, is_pending_deletion, is_redirected_queue,
     kept_queue_driver_warning, plan_usb_queue, unknown_model_warning, unmatched_usb_queues,
@@ -156,6 +157,7 @@ use crate::secure_fs::{
 use crate::wide::{multi_sz, string_in_buffer, to_wide, wide_eq};
 
 pub use crate::driver_files::{DriverAddOptions, DEFAULT_DRIVER_ADD};
+pub use crate::report::{InstallOptions, InstallReport};
 pub use crate::installed::{DriverOrigin, DriverReview, DriverState, InstalledDriver};
 pub use crate::secure_fs::FileRemoval;
 
@@ -480,46 +482,6 @@ fn enum_local_printers() -> Result<Vec<LocalPrinter>, String> {
         .collect())
 }
 
-// -- Report -----------------------------------------------------------------------
-
-/// Result of an installation run.
-#[derive(Debug, Default, Clone)]
-pub struct InstallReport {
-    pub drivers: Vec<String>,
-    pub kept_drivers: Vec<String>,
-    /// Queues created or (already present for the printer's port) kept.
-    pub queues: Vec<String>,
-    /// Things that worked, but differently than one might expect.
-    pub warnings: Vec<String>,
-    pub errors: Vec<String>,
-}
-
-impl InstallReport {
-    pub fn ok(&self) -> bool {
-        self.errors.is_empty()
-    }
-
-    pub fn summary(&self) -> String {
-        let mut out = String::new();
-        for driver in &self.drivers {
-            out.push_str(&format!("driver: {driver}\n"));
-        }
-        for driver in &self.kept_drivers {
-            out.push_str(&format!("Driver {driver} was already installed and was kept.\n"));
-        }
-        for queue in &self.queues {
-            out.push_str(&format!("queue: {queue}\n"));
-        }
-        for warning in &self.warnings {
-            out.push_str(&format!("warning: {warning}\n"));
-        }
-        for error in &self.errors {
-            out.push_str(&format!("error: {error}\n"));
-        }
-        out
-    }
-}
-
 // -- Port monitor --------------------------------------------------------------------
 
 /// Outcome of [`remove_monitor`].
@@ -669,6 +631,8 @@ pub struct DriverInstall {
 struct DriverOutcome {
     done: DriverInstall,
     error: Option<String>,
+    /// See [`InstallReport::driver_refused`].
+    refused: bool,
 }
 
 /// `ERROR_PRINTER_DRIVER_DOWNLOAD_NEEDED`. The spooler returns it when its
@@ -2061,7 +2025,7 @@ pub fn install_drivers_with(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
 ) -> Result<DriverInstall, String> {
-    let DriverOutcome { done, error } = install_drivers(variants, options, true);
+    let DriverOutcome { done, error, .. } = install_drivers(variants, options, true);
     match error {
         None => Ok(done),
         Some(error) => Err(std::iter::once(error).chain(done.warnings).collect::<Vec<_>>().join("; ")),
@@ -2080,11 +2044,13 @@ fn install_drivers(
         variants,
         options,
         printers_connected,
+        refused: false,
     };
     match run_plan(&mut steps, false, &mut lines) {
         RunOutcome::Applied(outcome) => outcome,
         RunOutcome::PlanFailed | RunOutcome::Checked => DriverOutcome {
             error: Some(failures_text(&lines)),
+            refused: steps.refused,
             ..DriverOutcome::default()
         },
     }
@@ -2110,9 +2076,13 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
         variants: &variants,
         options,
         printers_connected: !handled_printers(printers).is_empty(),
+        refused: false,
     };
     let outcome = run_plan(&mut steps, true, &mut lines);
     debug_assert!(matches!(outcome, RunOutcome::Checked));
+    program_file_lines(&mut lines);
+    // The installation does not depend on the lines from here on.
+    let needed = std::mem::take(&mut lines);
     // The settings store root, read only: the same trust verdict every
     // writer of the store applies, against the live key. Nothing is created.
     let store = format!(r"store HKLM\{}", rongta_monreg::STORE_KEY);
@@ -2149,7 +2119,7 @@ pub fn check_only(printers: &[UsbPrinter], options: DriverAddOptions) -> (String
         ),
         Err(e) => CheckLine::skipped(&monitor, &format!("The store could not be read ({e}).")),
     });
-    render_check_report(&lines)
+    render_check_report(&needed, &lines)
 }
 
 /// The printers with a USB ID this tool handles.
@@ -2172,6 +2142,8 @@ struct DriverSteps<'a> {
     options: DriverAddOptions,
     /// See [`plan_drivers`].
     printers_connected: bool,
+    /// The plan failed because of an installed driver.
+    refused: bool,
 }
 
 impl PlanApply for DriverSteps<'_> {
@@ -2179,7 +2151,13 @@ impl PlanApply for DriverSteps<'_> {
     type Applied = DriverOutcome;
 
     fn plan(&mut self, lines: &mut Vec<CheckLine>) -> Option<DriverPlan> {
-        plan_drivers(self.variants, self.options, self.printers_connected, lines)
+        plan_drivers(
+            self.variants,
+            self.options,
+            self.printers_connected,
+            &mut self.refused,
+            lines,
+        )
     }
 
     fn apply(&mut self, plan: DriverPlan) -> DriverOutcome {
@@ -2395,11 +2373,13 @@ pub fn installed_rongta_drivers() -> Result<Vec<InstalledDriver>, String> {
 ///
 /// Without a connected printer (`printers_connected` false) the variants are
 /// only a precaution, so an installed one that differs is left alone with a
-/// warning when no queue uses it.
+/// warning when no queue uses it. `refused` is set when an installed driver
+/// fails the plan.
 fn plan_drivers(
     variants: &[&'static DriverVariant],
     options: DriverAddOptions,
     printers_connected: bool,
+    refused: &mut bool,
     lines: &mut Vec<CheckLine>,
 ) -> Option<DriverPlan> {
     let machine = match check_architecture() {
@@ -2525,6 +2505,7 @@ fn plan_drivers(
             warnings.push(text);
             continue;
         }
+        *refused = true;
         lines.push(CheckLine::fail(
             variant.name,
             &review.refusal(queues.as_deref(), &repairs),
@@ -2715,10 +2696,47 @@ fn apply_drivers(plan: DriverPlan) -> DriverOutcome {
     DriverOutcome {
         done: install,
         error,
+        refused: false,
     }
 }
 
 // -- Program files ---------------------------------------------------------------------
+
+/// The programs an installation copies, and whether it fails without them.
+const PROGRAM_FILES: [(&str, bool); 3] =
+    [(GUI_EXE, true), (OEM_UI_DLL, true), (TOOL_EXE, false)];
+
+/// The checks that [`install_program_files`] makes before it copies a file,
+/// one line for each. Read-only.
+fn program_file_lines(lines: &mut Vec<CheckLine>) {
+    let folders = check_architecture()
+        .and_then(|machine| Ok((machine, exe_dir()?, install_dir()?)));
+    let (machine, source_dir, target_dir) = match folders {
+        Ok(folders) => folders,
+        Err(e) => {
+            lines.push(CheckLine::from_error("program files", &e));
+            return;
+        }
+    };
+    for (name, required) in PROGRAM_FILES {
+        let check = format!("program file {name}");
+        let source = source_dir.join(name);
+        lines.push(if source.is_file() {
+            let checked = open_payload(&source).and_then(|mut payload| {
+                check_pe_machine(&mut payload.file, machine)
+                    .map_err(|e| format!("{} cannot be installed: {e}", source.display()))
+            });
+            match checked {
+                Ok(_) => CheckLine::pass(&check, &source.display().to_string()),
+                Err(e) => CheckLine::from_error(&check, &e),
+            }
+        } else if !required || target_dir.join(name).is_file() {
+            CheckLine::pass(&check, "not in this package, an installed copy stays")
+        } else {
+            CheckLine::fail(&check, &format!("{} is missing", source.display()))
+        });
+    }
+}
 
 /// Copy the GUI, the OEM UI DLL and the tool into `%ProgramFiles%\Wrongta`.
 /// Nothing is written to the registry (the `ToolPath` value earlier
@@ -2735,11 +2753,7 @@ pub fn install_program_files(report: &mut InstallReport) {
         let source_dir = exe_dir()?;
         let target_dir = install_dir()?;
         ensure_secure_dir(&target_dir)?;
-        for (name, required) in [
-            (GUI_EXE, true),
-            (OEM_UI_DLL, true),
-            (TOOL_EXE, false),
-        ] {
+        for (name, required) in PROGRAM_FILES {
             let source = source_dir.join(name);
             if !source.is_file() {
                 // Not shipped next to the running program: an already
@@ -2785,6 +2799,8 @@ pub fn install_program_files(report: &mut InstallReport) {
 pub struct QueueResult {
     /// Name of the queue for the printer.
     pub name: String,
+    /// The queue was already there.
+    pub kept: bool,
     pub warnings: Vec<String>,
 }
 
@@ -2840,6 +2856,7 @@ pub fn create_queue(printer: &UsbPrinter) -> Result<QueueResult, String> {
                 .and_then(|q| kept_queue_driver_warning(&queue, &q.driver, printer)),
         );
         result.name = queue;
+        result.kept = true;
         return Ok(result);
     }
 
@@ -3244,13 +3261,59 @@ pub fn remove_all_queues() -> Result<Vec<String>, String> {
 ///
 /// No port monitor is installed: each queue prints to the port Windows'
 /// own USB port monitor gave the printer (see [`create_queue`]).
+///
+/// For a program that does not ask about the serial numbers itself: the report
+/// explains printers that Windows cannot tell apart.
 pub fn install_all(printers: &[UsbPrinter]) -> InstallReport {
-    install_all_with(printers, DEFAULT_DRIVER_ADD)
+    let mut report = install_all_with_options(printers, &InstallOptions::default());
+    if !report.queues.is_empty() {
+        report.warnings.extend(
+            crate::serials::check_serials(printers)
+                .iter()
+                .map(serial_warning),
+        );
+    }
+    report
 }
 
-/// [`install_all`] with explicit driver-add options
+/// Explain `check` to somebody who cannot answer a question about it.
+fn serial_warning(check: &SerialCheck) -> String {
+    let set = check.revision.is_some_and(|revision| {
+        crate::usbflags::ignore_serial_is_set(check.vid, check.pid, revision).unwrap_or(false)
+    });
+    if set {
+        return explain_with_flag(check, SerialFlag::Set);
+    }
+    let mut text = explain_with_flag(check, SerialFlag::NotSet);
+    if check.flag_would_help && check.revision.is_some() {
+        text.push_str("`wrongta-tool install`, run as administrator, offers to set it.\n");
+    }
+    text
+}
+
+/// [`install_all_with_options`] with the driver-add options only
 /// (`wrongta-tool install --ui-plugin` adds the UI plug-in to the driver).
 pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
+    let options = InstallOptions {
+        driver: options,
+        ..InstallOptions::default()
+    };
+    install_all_with_options(printers, &options)
+}
+
+/// [`install_all`] with explicit options. It does not mention serial numbers:
+/// the caller checks them before (see [`crate::serials::check_serials`]) and
+/// asks if it may ([`InstallOptions::may_ask`]).
+pub fn install_all_with_options(
+    printers: &[UsbPrinter],
+    options: &InstallOptions,
+) -> InstallReport {
+    let mut report = run_installation(printers, options.driver);
+    report.check_expected_printers(options);
+    report
+}
+
+fn run_installation(printers: &[UsbPrinter], options: DriverAddOptions) -> InstallReport {
     // Ending the process here could skip the restore of shared driver files
     // or leave the Print Spooler stopped.
     let _uninterrupted = crate::interrupt::Guard::new();
@@ -3308,8 +3371,12 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
     // Only the driver variants of the connected printers this tool handles,
     // so a failure names the driver that matters. With none connected, all.
     let variants = driver_variants_for(printers);
-    let DriverOutcome { done, error } =
-        install_drivers(&variants, options, !handled_printers(printers).is_empty());
+    let DriverOutcome {
+        done,
+        error,
+        refused,
+    } = install_drivers(&variants, options, !handled_printers(printers).is_empty());
+    report.driver_refused = refused;
     report.drivers = done.drivers;
     report.kept_drivers = done.kept_drivers;
     report.warnings.extend(done.warnings);
@@ -3341,9 +3408,7 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
     // opt-in list. Since nothing uses the Ports key, report any removal
     // failure and continue installing.
     report.warnings.extend(rongta_monreg::legacy::install_messages(registry::remove_legacy_ports()));
-    for check in crate::serials::check_serials(printers) {
-        report.warnings.push(crate::serials::explain(&check));
-    }
+    report.warnings.extend(crate::usb_opt_in::ignored_list_warning());
     let opted_in = rongta_usb::opted_in_usb_ids();
     for printer in printers {
         if !rongta_usb::usb_ids::is_handled(printer.vid, printer.pid, &opted_in) {
@@ -3364,6 +3429,9 @@ pub fn install_all_with(printers: &[UsbPrinter], options: DriverAddOptions) -> I
         }
         match create_queue(printer) {
             Ok(queue) => {
+                if queue.kept {
+                    report.kept_queues.push(queue.name.clone());
+                }
                 report.queues.push(queue.name);
                 report.warnings.extend(queue.warnings);
             }
