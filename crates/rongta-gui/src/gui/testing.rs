@@ -393,6 +393,16 @@ pub(super) fn on_usb_ports(gui: &mut RongtaGui) -> Vec<UsbPrinter> {
     printers
 }
 
+/// The demo printers without the second one. The third one has the same serial
+/// number, so it gets its name from that number only when it is alone.
+pub(super) fn without_twin(demo: &[UsbPrinter]) -> Vec<UsbPrinter> {
+    let mut alone = demo[2].clone();
+    alone.serial_conflict = false;
+    alone.id = alone.serial_id().unwrap();
+    alone.port_name = alone.id.port_name();
+    vec![demo[0].clone(), alone]
+}
+
 pub(super) fn logo_gui(tag: &str) -> (RongtaGui, String, PathBuf) {
     let mut gui = demo_gui(tag);
     gui.tab = Tab::Settings;
