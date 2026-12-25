@@ -262,6 +262,7 @@ impl RongtaGui {
         let current = self.text_size.unwrap_or(windows);
         if ui
             .add_enabled(current < TEXT_SIZE_MAX, egui::Button::new("+").small())
+            .accessible_name("Larger text")
             .on_hover_text("Larger text (Ctrl+plus)")
             .clicked()
         {
@@ -269,6 +270,7 @@ impl RongtaGui {
         }
         if ui
             .add_enabled(current > TEXT_SIZE_MIN, egui::Button::new("-").small())
+            .accessible_name("Smaller text")
             .on_hover_text("Smaller text (Ctrl+minus)")
             .clicked()
         {

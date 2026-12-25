@@ -250,6 +250,11 @@ impl RongtaGui {
     /// there is no room for that, the page scrolls as a whole.
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui, height: f32) {
         let top = ui.min_rect().top();
+        if self.searching() {
+            // Which printer the settings are for is not known yet: a change
+            // would belong to none and could not be saved.
+            ui.disable();
+        }
         ui.heading("Settings");
         self.settings_head(ui);
         ui.horizontal_wrapped(|ui| {

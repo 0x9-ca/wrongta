@@ -126,6 +126,21 @@ impl RongtaGui {
         }
     }
 
+    /// Dots across the paper of the selected printer. A model with another
+    /// number of dots than usual for its paper has its own.
+    pub(super) fn width_dots(&self) -> u32 {
+        let paper = self.app.settings.get_u32("paper_width");
+        self.app
+            .selected_printer()
+            .and_then(rongta_driver::models::identify_model)
+            .map(rongta_driver::models::DriverVariant::for_model)
+            .filter(|variant| variant.paper_width_mm == paper)
+            .map_or_else(
+                || rongta_image::logo::max_width_dots(paper),
+                |variant| variant.max_dots,
+            )
+    }
+
     /// Say in the banner when the saved settings could not be loaded whole.
     pub(super) fn report_profile_problem(&mut self) {
         let problem = self.app.profile_problem().and_then(|p| p.problem());
@@ -476,6 +491,28 @@ mod tests {
         let message = &gui.toast.as_ref().unwrap().message;
         assert!(message.contains("The earlier file is kept as"), "{message}");
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn images_are_as_wide_as_the_model_can_print() {
+        let mut gui = demo_gui("width_dots");
+        for (model, paper, dots) in [
+            (Some("RP80"), 80, 576),
+            (Some("RP58"), 58, 384),
+            // 180 dots per inch.
+            (Some("RP807"), 80, 512),
+            // Narrower paper than usual in a printer of 180 dpi: nothing is
+            // known about it.
+            (Some("RP807"), 58, 384),
+            (Some("RP80"), 58, 384),
+            (None, 80, 576),
+        ] {
+            gui.app.printers[0].model = model.map(str::to_string);
+            gui.app
+                .set_setting("paper_width", SettingValue::Number(paper))
+                .unwrap();
+            assert_eq!(gui.width_dots(), dots, "{model:?} with {paper} mm");
+        }
     }
 
     /// With two printers of one serial number a printer is named after its

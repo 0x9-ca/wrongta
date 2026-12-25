@@ -13,9 +13,11 @@ name = "wrongta-gui"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
+# accesskit: Narrator and other screen readers can read and use the window.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",

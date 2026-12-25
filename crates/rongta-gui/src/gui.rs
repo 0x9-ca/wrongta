@@ -16,6 +16,7 @@
 mod dashboard;
 mod demo;
 mod dialogs;
+mod fonts;
 mod frame;
 mod jobs;
 #[cfg(test)]
@@ -82,6 +83,8 @@ pub fn run(start: Start) -> Result<(), String> {
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
             .with_title(APP_TITLE),
+        // The fonts for other writing systems come from `fonts`.
+        system_font_fallback: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -194,6 +197,7 @@ pub struct RongtaGui {
     /// [`logos_unsafe`]).
     logos_blocked: bool,
     // Keep at most one more drop per printer while its files are being read.
+    /// Images that wait for an earlier read, with their width in dots.
     queued_drops: HashMap<String, (Vec<PathBuf>, u32)>,
     pending_logo: Option<LogoConfirmation>,
     /// A configuration group waiting for the user's confirmation.
@@ -310,6 +314,7 @@ impl RongtaGui {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         apply_style(&cc.egui_ctx);
+        fonts::add_system_fonts(&cc.egui_ctx);
         // The program handles Ctrl+plus, Ctrl+minus and Ctrl+0 itself (the
         // text size rule in docs/ui-readability.md).
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);

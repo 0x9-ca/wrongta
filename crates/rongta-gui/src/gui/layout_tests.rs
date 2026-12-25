@@ -27,7 +27,10 @@ const STEP: f32 = 60.0;
 /// One control as it was drawn.
 struct Control {
     id: egui::Id,
+    /// Its name, or else what it contains.
     name: String,
+    /// Whether a screen reader says what it is for.
+    named: bool,
     role: Role,
     rect: egui::Rect,
     /// The part of it that is not cut off.
@@ -59,6 +62,8 @@ fn controls(ctx: &egui::Context, update: egui::accesskit::TreeUpdate) -> Vec<Con
                     .filter_map(|id| nodes.get(id))
                     .map(text)
                     .collect();
+                let own = node.label().unwrap_or_default().chars();
+                let named = own.filter(|c| c.is_alphanumeric()).count() > 1 || !labels.is_empty();
                 let name = if labels.is_empty() {
                     text(node)
                 } else {
@@ -67,6 +72,7 @@ fn controls(ctx: &egui::Context, update: egui::accesskit::TreeUpdate) -> Vec<Con
                 Some(Control {
                     id: w.id,
                     name,
+                    named,
                     role: node.role(),
                     rect: w.rect,
                     seen: w.interact_rect,
@@ -278,6 +284,39 @@ fn every_button_of_a_dialog_can_be_reached() {
             gui.confirm = Some(confirm.clone());
         });
     }
+}
+
+/// What a screen reader says about a control: a button with only a sign on it,
+/// or a field with its content alone, tells nobody what it does.
+#[test]
+fn every_control_has_a_name() {
+    let mut nameless = std::collections::BTreeSet::new();
+    let mut look = |page: &str, gui: &mut RongtaGui, size: (f32, f32)| {
+        let shown = draw(gui, &egui::Context::default(), size.into(), (0.6, 0.5), 0.0);
+        assert!(!shown.is_empty());
+        for c in shown.iter().filter(|c| c.role != Role::Label && !c.named) {
+            nameless.insert(format!("{page}: {:?} {:?}", c.role, c.name));
+        }
+    };
+    let mut gui = full_gui("names");
+    gui.app.dirty = true;
+    for size in [(1180.0, 4000.0), (300.0, 187.0)] {
+        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Tools) {
+            gui.tab = tab;
+            look(tab.label(), &mut gui, size);
+        }
+        gui.tab = Tab::Settings;
+        for (section, part) in settings_tabs() {
+            gui.settings_section = section;
+            gui.settings_part = part;
+            look(super::settings_page::tab_key(section, part), &mut gui, size);
+        }
+        gui.settings_queue_tab = true;
+        gui.queue_panel.every_user = true;
+        look("queue settings", &mut gui, size);
+        gui.settings_queue_tab = false;
+    }
+    assert!(nameless.is_empty(), "{nameless:#?}");
 }
 
 /// The two forms of the frame show the same pages and printers.

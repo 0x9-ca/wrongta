@@ -334,7 +334,7 @@ impl RongtaGui {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{demo_gui, draw_once, queue_gui, sim, sized};
+    use super::super::testing::{demo_gui, queue_gui, sim, sized};
     use super::*;
     use rongta_app::LogKind;
 
@@ -532,11 +532,18 @@ mod tests {
         gui.app.selected = None;
         gui.searched = false;
         assert!(gui.searching());
-        draw_once(
-            &mut gui,
-            &eframe::egui::Context::default(),
-            sized(1180.0, 760.0),
-        );
+        // A change would belong to no printer and could not be saved.
+        gui.tab = super::super::Tab::Settings;
+        let ctx = eframe::egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(sized(1180.0, 760.0), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        let update = output.platform_output.accesskit_update.unwrap();
+        let mut nodes = update.nodes.iter().map(|(_, node)| node);
+        assert!(nodes
+            .find(|node| node.label() == Some("Defaults"))
+            .unwrap()
+            .is_disabled());
         gui.refresh();
         gui.poll_jobs();
         assert!(!gui.searching());

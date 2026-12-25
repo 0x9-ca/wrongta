@@ -15,6 +15,14 @@ pub(crate) fn documents() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// The fonts installed for every user.
+pub(crate) fn fonts() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return win::known(&windows_sys::Win32::UI::Shell::FOLDERID_Fonts);
+    #[cfg(not(windows))]
+    None
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsString;

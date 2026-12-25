@@ -7,7 +7,8 @@ use eframe::egui;
 use rongta_app::sim::{demo_printers, Sim};
 use rongta_app::StoredLogoError;
 use rongta_image::stored_logos;
-use rongta_image::stored_logos::LogoList;
+use rongta_image::stored_logos::{LogoList, OtherCopies};
+use rongta_image::ImageOptions;
 use rongta_settings::Section;
 use rongta_usb::UsbPrinter;
 
@@ -29,6 +30,9 @@ pub(super) struct LogoDraft {
     pub(super) file_error: Option<String>,
     pub(super) previews: Vec<LogoPreview>,
     pub(super) writing: Option<(JobKey, LogoAction)>,
+    /// Copies under the other name of this printer, when it has none under
+    /// its current one.
+    pub(super) other: Option<OtherCopies>,
 }
 
 impl LogoDraft {
@@ -107,6 +111,13 @@ fn preview_image(entry: &stored_logos::Entry) -> egui::ColorImage {
     )
 }
 
+/// What was pressed in the list of logos.
+enum RowAction {
+    Edited,
+    /// Print the logo in this slot of the printer.
+    Print(u32),
+}
+
 const LOGOS_BLOCKED: &str = "Wrongta is running as administrator, so it cannot upload or clear logos. The copies are kept in a folder that other programs of this user can change. Close Wrongta and start it normally to manage stored logos.";
 
 /// The logo copies are created, renamed and deleted in the user's profile.
@@ -161,7 +172,7 @@ impl RongtaGui {
 
     pub(super) fn read_logos(&mut self, port: String, paths: Vec<PathBuf>) {
         self.pending_logo = None;
-        let width = self.app.settings.get_u32("paper_width");
+        let width = self.width_dots();
         if self.jobs.is_running(&JobKey::LogoFiles(port.clone())) {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.queued_drops.entry(port) {
                 slot.insert((paths, width));
@@ -176,8 +187,12 @@ impl RongtaGui {
         self.start_logo_read(port, paths, width);
     }
 
+    /// Add the images `paths`, at most `width` dots wide, to the logos of
+    /// `port`. Without paths only the saved logos are loaded.
     pub(super) fn start_logo_read(&mut self, port: String, paths: Vec<PathBuf>, width: u32) {
         let dir = self.app.settings_dir.clone();
+        let printers = &self.app.printers;
+        let printer = printers.iter().find(|p| p.port_name == port).cloned();
         let previous = self.logo_drafts.get(&port).cloned();
         let uncertain = previous.as_ref().is_some_and(|draft| draft.uncertain);
         let previous = previous.filter(|draft| !paths.is_empty() || !draft.can_retry_load());
@@ -194,6 +209,9 @@ impl RongtaGui {
                 },
             });
             draft.uncertain = uncertain;
+            if draft.list.entries().is_empty() && draft.load_error.is_none() {
+                draft.other = printer.and_then(|p| stored_logos::other_identity_copies(&dir, &p));
+            }
             let mut errors = Vec::new();
             for path in paths.into_iter().take(DROP_LIMIT) {
                 if !path.is_file() {
@@ -207,7 +225,7 @@ impl RongtaGui {
                 let result = path
                     .to_str()
                     .ok_or_else(|| "The image path contains invalid text.".to_owned())
-                    .and_then(|path| draft.list.add(path, width));
+                    .and_then(|path| draft.list.add_with(path, &ImageOptions::for_dots(width)));
                 match result {
                     Ok(()) => draft.dirty = true,
                     Err(e) => errors.push(e),
@@ -277,6 +295,31 @@ impl RongtaGui {
         }
     }
 
+    /// Take over the copies of `other` for the printer `port`. Nobody knows
+    /// whether this printer holds them, so they count as not uploaded.
+    fn read_other_logos(&mut self, port: String, other: OtherCopies) {
+        let dir = self.app.settings_dir.clone();
+        let key = JobKey::LogoFiles(port.clone());
+        let result = self.jobs.start(key.clone(), "Reading logos", move || {
+            let mut draft = LogoDraft::default();
+            let mut errors = Vec::new();
+            match stored_logos::load(&dir, &other.port_name) {
+                Ok(list) => {
+                    draft.dirty = !list.entries().is_empty();
+                    draft.list = list;
+                }
+                Err(e) => {
+                    errors.push(format!("Wrongta could not load the saved logos. {e}"));
+                    draft.other = Some(other);
+                }
+            }
+            JobOutput::LogoFiles(port, draft, errors)
+        });
+        if let Err(e) = result {
+            self.job_failed(&key, e);
+        }
+    }
+
     fn confirm_logos(&mut self) {
         let Some(armed) = self.pending_logo.take() else {
             return;
@@ -313,7 +356,10 @@ impl RongtaGui {
         }
     }
 
-    fn logo_rows(ui: &mut egui::Ui, draft: &mut LogoDraft, enabled: bool) -> bool {
+    /// The logos of the list with their buttons.
+    fn logo_rows(ui: &mut egui::Ui, draft: &mut LogoDraft, enabled: bool) -> Option<RowAction> {
+        let uploaded = !draft.dirty && !draft.uncertain;
+        let mut print = None;
         let count = draft.list.entries().len();
         let mut edit = None;
         for (i, entry) in draft.list.entries().iter().enumerate() {
@@ -322,22 +368,39 @@ impl RongtaGui {
             }
             let preview = &draft.previews[i];
             let [w, h] = preview.size;
-            ui.label(format!("Slot {}   {}   {w} x {h} dots", i + 1, entry.name));
+            let slot = i + 1;
+            ui.label(format!("Slot {slot}   {}   {w} x {h} dots", entry.name));
             ui.horizontal_wrapped(|ui| {
                 if ui
+                    .add_enabled(enabled && uploaded, egui::Button::new("Print"))
+                    .accessible_name(format!("Print logo {slot}"))
+                    .on_hover_text("Prints this logo from the printer's memory, then cuts")
+                    .on_disabled_hover_text(if uploaded {
+                        "Wait until the printer is no longer busy"
+                    } else {
+                        "Upload the list first: this prints what the printer holds"
+                    })
+                    .clicked()
+                {
+                    print = Some(slot as u32);
+                }
+                if ui
                     .add_enabled(enabled && i > 0, egui::Button::new("Up"))
+                    .accessible_name(format!("Move logo {slot} up"))
                     .clicked()
                 {
                     edit = Some((i, LogoList::move_up as fn(&mut LogoList, usize)));
                 }
                 if ui
                     .add_enabled(enabled && i + 1 < count, egui::Button::new("Down"))
+                    .accessible_name(format!("Move logo {slot} down"))
                     .clicked()
                 {
                     edit = Some((i, LogoList::move_down));
                 }
                 if ui
                     .add_enabled(enabled, egui::Button::new("Remove"))
+                    .accessible_name(format!("Remove logo {slot}"))
                     .clicked()
                 {
                     edit = Some((i, LogoList::remove));
@@ -358,9 +421,9 @@ impl RongtaGui {
             apply(&mut draft.list, i);
             draft.previews.clear();
             draft.dirty = true;
-            return true;
+            return Some(RowAction::Edited);
         }
-        false
+        print.map(RowAction::Print)
     }
 
     pub(super) fn stored_logos_ui(&mut self, ui: &mut egui::Ui) {
@@ -417,6 +480,10 @@ impl RongtaGui {
                 paths.extend(typed_path(&self.tools.logo_path));
             }
         });
+        ui.label(format!(
+            "An image wider than the paper is made smaller, to {} dots.",
+            self.width_dots()
+        ));
         if !paths.is_empty() && !idle {
             self.toast("Select an idle printer before dropping image files.", false);
             paths.clear();
@@ -471,8 +538,31 @@ impl RongtaGui {
                 "This list was saved after an earlier upload. The printer may hold other logos if a later upload or clear did not finish, or if another program changed them.",
             );
         }
-        if Self::logo_rows(ui, draft, enabled) {
-            self.pending_logo = None;
+        if let Some(other) = draft
+            .other
+            .clone()
+            .filter(|_| !draft.has_own_content() && draft.list.entries().is_empty())
+        {
+            ui.label(format!(
+                "There are logos saved for this printer under its other name, in {}. They can \
+                 also belong to another printer with the same serial number.",
+                other.folder.display()
+            ));
+            if ui
+                .add_enabled(enabled, egui::Button::new("Show these logos"))
+                .clicked()
+            {
+                self.read_other_logos(port, other);
+                return;
+            }
+        }
+        match Self::logo_rows(ui, draft, enabled) {
+            Some(RowAction::Edited) => self.pending_logo = None,
+            Some(RowAction::Print(slot)) => {
+                self.start_device_op("Print stored logo", DeviceOp::PrintStoredLogo(slot));
+                return;
+            }
+            None => {}
         }
         let limits = draft.list.check_limits();
         if !loading {
@@ -669,6 +759,54 @@ mod tests {
             assert_eq!(gui.logo_drafts[&port].writing.is_none(), closing);
         }
         gui.poll_jobs();
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    /// Whether the button of the first logo with this name can be pressed.
+    fn row_button(gui: &mut RongtaGui, name: &str) -> bool {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(sized(1180.0, 4000.0), |ui| gui.draw(ui));
+        output.textures_delta.clear();
+        let update = output.platform_output.accesskit_update.unwrap();
+        let mut nodes = update.nodes.iter().map(|(_, node)| node);
+        let button = nodes.find(|node| node.label() == Some(name));
+        !button.expect("the button is there").is_disabled()
+    }
+
+    #[test]
+    fn a_logo_is_printed_from_its_row_only_when_the_printer_holds_it() {
+        let (mut gui, port, _) = logo_gui("logo_print_row");
+        assert!(!row_button(&mut gui, "Print logo 1"));
+        assert!(row_button(&mut gui, "Remove logo 1"));
+        gui.logo_drafts.get_mut(&port).unwrap().dirty = false;
+        assert!(row_button(&mut gui, "Print logo 1"));
+        gui.logo_drafts.get_mut(&port).unwrap().uncertain = true;
+        assert!(!row_button(&mut gui, "Print logo 1"));
+        std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
+    }
+
+    #[test]
+    fn logos_under_the_other_name_of_a_printer_are_offered() {
+        let (mut gui, first, _) = logo_gui("logo_other_name");
+        // The demo's second printer shares its serial number, so that it is
+        // named after its USB port.
+        let printer = gui.app.printers[1].clone();
+        let other = printer.serial_id().unwrap().port_name();
+        assert_ne!(other, printer.port_name);
+        let list = gui.logo_drafts[&first].list.clone();
+        stored_logos::save(&gui.app.settings_dir, &other, &list).unwrap();
+        gui.select_printer(1);
+        gui.read_logos(printer.port_name.clone(), Vec::new());
+        gui.poll_jobs();
+        let copies = gui.logo_drafts[&printer.port_name].other.clone().unwrap();
+        assert_eq!(copies.port_name, other);
+        assert!(row_button(&mut gui, "Show these logos"));
+        gui.read_other_logos(printer.port_name.clone(), copies);
+        gui.poll_jobs();
+        let draft = &gui.logo_drafts[&printer.port_name];
+        assert_eq!(draft.list.entries().len(), 1);
+        assert!(draft.dirty && draft.other.is_none());
         std::fs::remove_dir_all(gui.app.settings_dir).unwrap();
     }
 
