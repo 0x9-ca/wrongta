@@ -124,7 +124,7 @@ pub(super) fn export(profile: &Profile, file: &str, with_secrets: bool) -> Outco
     } else {
         settings.to_ini_without_secrets()
     };
-    crate::files::write(file, &text)?;
+    crate::files::write_to(file, text.as_bytes(), with_secrets)?;
     let left_out = left_out_secrets(settings, with_secrets);
     profile.document();
     output::document(object! { "file" => file, "left_out" => left_out });

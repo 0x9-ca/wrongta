@@ -17,7 +17,8 @@ use rongta_app::backup::{self, Addresses, Bundle, QueueBackup, QueuePlan, Settin
 use rongta_app::jobs::{self, Queue};
 use rongta_app::printer_props::{self, PrinterProps};
 use rongta_app::queue::{self, QueueSettings, Scope};
-use rongta_app::{net, user_files, App};
+use rongta_app::user_files::{self, Readers};
+use rongta_app::{net, App};
 use rongta_driver::DRIVER_VARIANTS;
 use rongta_settings::ConfigGroup;
 use rongta_usb::UsbPrinter;
@@ -288,7 +289,10 @@ impl CopySetup {
         }
         ui.add_space(4.0);
         ui.label("Or keep it in a file:");
-        let text = || bundle.to_text(with_secrets);
+        let text = || {
+            let readers = Readers::with_secret(with_secrets);
+            (bundle.to_text(with_secrets), readers)
+        };
         self.file
             .show(ui, env, "Save setup", complete, text, actions);
     }

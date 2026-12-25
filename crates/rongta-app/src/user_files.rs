@@ -8,7 +8,7 @@
 //! also keeps a copy of a file whose content would otherwise be lost, and
 //! lets one program at a time read, change and replace a profile.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -62,8 +62,51 @@ impl WriteError {
     }
 }
 
-pub fn write(dir: &Path, path: &Path, text: &str, mode: WriteMode) -> Result<(), WriteError> {
-    with_user_rights(|rights| rights.write(dir, path, text, mode)).map_err(WriteError::new)?
+/// Who may read a new file on Unix. On Windows the folder decides, and other
+/// users cannot read the folders of a user profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readers {
+    /// Everybody who could read the file that is replaced. For the first file
+    /// of its name the system decides.
+    Usual,
+    /// Only the user, also when others could read the file that is replaced.
+    User,
+}
+
+impl Readers {
+    /// For a file that has a password in it if `secret`.
+    pub fn with_secret(secret: bool) -> Self {
+        if secret {
+            Self::User
+        } else {
+            Self::Usual
+        }
+    }
+}
+
+/// Write `text` to `path` in `dir`, and create `dir` if it is missing.
+pub fn write(
+    dir: &Path,
+    path: &Path,
+    text: &str,
+    mode: WriteMode,
+    readers: Readers,
+) -> Result<(), WriteError> {
+    with_user_rights(|rights| rights.write(dir, path, text, mode, readers))
+        .map_err(WriteError::new)?
+}
+
+/// Options to create a file that must not exist yet.
+pub fn new_file(readers: Readers) -> OpenOptions {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if readers == Readers::User {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = readers;
+    options
 }
 
 /// Largest settings file that is read. A profile has less than 2 KB.
@@ -338,7 +381,7 @@ impl Folder {
         }
     }
 
-    fn replace(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+    fn replace(&self, path: &Path, contents: &[u8], readers: Readers) -> io::Result<()> {
         match self {
             Self::Ordinary => {
                 // A link stays a link: its target is replaced, as a direct
@@ -360,18 +403,27 @@ impl Folder {
                     ));
                 }
                 remove_left_over(target);
-                replace_file(target, contents, |name| create_like(name, old.as_ref()))
+                replace_file(target, contents, |name| create_file(name, readers, old.as_ref()))
             }
             #[cfg(windows)]
             Self::Reduced(folder) => folder.replace(path, contents),
         }
     }
 
-    /// Create `path` with `contents`, as readable as `original` is. Fails
-    /// when `path` exists.
-    fn create(&self, path: &Path, contents: &[u8], original: &Path) -> io::Result<()> {
+    /// Create `path` with `contents`. Fails when it exists. `original` is the
+    /// file that this one is a copy of.
+    fn create(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        readers: Readers,
+        original: Option<&Path>,
+    ) -> io::Result<()> {
         let mut file = match self {
-            Self::Ordinary => create_like(path, fs::metadata(original).ok().as_ref())?,
+            Self::Ordinary => {
+                let original = original.and_then(|original| fs::metadata(original).ok());
+                create_file(path, readers, original.as_ref())?
+            }
             #[cfg(windows)]
             Self::Reduced(folder) => folder.create_new(path)?,
         };
@@ -422,35 +474,33 @@ impl Folder {
             }
         }
         for slot in free {
-            match self.create(&slot, contents, path) {
+            match self.create(&slot, contents, Readers::Usual, Some(path)) {
                 // Another program took the number since the check.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 result => return result.map(|()| slot),
             }
         }
         let (_, slot) = oldest.ok_or_else(|| io::Error::other("no name is free for the copy"))?;
-        self.replace(&slot, contents)?;
+        self.replace(&slot, contents, Readers::Usual)?;
         Ok(slot)
     }
 }
 
-/// Create a new file with the access rights of an existing one. Elsewhere
-/// than on Unix the folder decides who may read it.
-fn create_like(path: &Path, like: Option<&fs::Metadata>) -> io::Result<File> {
-    let mut options = File::options();
-    options.write(true).create_new(true);
+/// Create a new file. With [`Readers::Usual`] it gets the access rights of
+/// `like`.
+fn create_file(path: &Path, readers: Readers, like: Option<&fs::Metadata>) -> io::Result<File> {
     #[cfg(unix)]
-    if let Some(like) = like {
+    if let Some(like) = like.filter(|_| readers == Readers::Usual) {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mode = like.permissions().mode() & 0o777;
-        let file = options.mode(mode).open(path)?;
+        let file = new_file(readers).mode(mode).open(path)?;
         // The process's file mode mask can have removed bits.
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         return Ok(file);
     }
     #[cfg(not(unix))]
     let _ = like;
-    options.open(path)
+    new_file(readers).open(path)
 }
 
 impl Rights {
@@ -469,12 +519,13 @@ impl Rights {
         path: &Path,
         text: &str,
         mode: WriteMode,
+        readers: Readers,
     ) -> Result<(), WriteError> {
         let contents = text.as_bytes();
         let folder = self.folder(dir)?;
         match mode {
-            WriteMode::Atomic => folder.replace(path, contents),
-            WriteMode::New => folder.create(path, contents, path),
+            WriteMode::Atomic => folder.replace(path, contents, readers),
+            WriteMode::New => folder.create(path, contents, readers, None),
         }
         .map_err(|e| WriteError::write(path, e))
     }
@@ -512,8 +563,11 @@ impl Rights {
             }
             _ => None,
         };
+        // A profile can hold the Wi-Fi key. The rights that the user gave an
+        // existing one stay.
+        let readers = Readers::with_secret(old.is_none());
         folder
-            .replace(path, new.text.as_bytes())
+            .replace(path, new.text.as_bytes(), readers)
             .map_err(|e| WriteError::write(path, e))?;
         Ok(copy)
     }
@@ -962,7 +1016,7 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::user_files::{with_user_rights, Replacement, WriteMode, LOCK_FILE};
+        use crate::user_files::{with_user_rights, Readers, Replacement, WriteMode, LOCK_FILE};
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::{symlink_dir, symlink_file};
         use std::process::Command;
@@ -1220,7 +1274,7 @@ mod win {
                     &folder_link,
                 ] {
                     let error = rights
-                        .write(dir, &dir.join("new"), "changed", WriteMode::Atomic)
+                        .write(dir, &dir.join("new"), "changed", WriteMode::Atomic, Readers::Usual)
                         .unwrap_err();
                     assert_eq!(error.source.to_string(), LOCAL_ONLY);
                     assert_eq!(contents(&protected.0), original);
@@ -1230,7 +1284,7 @@ mod win {
                 let subfolder = temp.0.join("subfolder").join("deeper");
                 let created = subfolder.join("created");
                 for (dir, path) in [(&subfolder, &created), (&temp.0, &replace)] {
-                    rights.write(dir, path, "new", WriteMode::Atomic).unwrap();
+                    rights.write(dir, path, "new", WriteMode::Atomic, Readers::Usual).unwrap();
                     assert_eq!(fs::read(path).unwrap(), b"new");
                     assert_user_owner(path);
                 }
@@ -1240,7 +1294,7 @@ mod win {
                 let atomic = temp.0.join("atomic");
                 let copy = temp.0.join("atomic.bak-1");
                 rights
-                    .write(&temp.0, &atomic, "first", WriteMode::Atomic)
+                    .write(&temp.0, &atomic, "first", WriteMode::Atomic, Readers::Usual)
                     .unwrap();
                 assert_user_owner(&atomic);
                 let kept = rights
@@ -1271,7 +1325,7 @@ mod win {
                         .unwrap_err();
                     assert_eq!(error.source.to_string(), "the file is a link");
                     let error = rights
-                        .write(&temp.0, link, "changed", WriteMode::Atomic)
+                        .write(&temp.0, link, "changed", WriteMode::Atomic, Readers::Usual)
                         .unwrap_err();
                     assert_eq!(error.source.to_string(), "the file is a link");
                     assert!(link.is_symlink());
@@ -1309,7 +1363,7 @@ mod win {
                 let source = temp.0.join("source");
                 let target = temp.0.join("target");
                 rights
-                    .write(&temp.0, &source, "new", WriteMode::Atomic)
+                    .write(&temp.0, &source, "new", WriteMode::Atomic, Readers::Usual)
                     .unwrap();
                 assert_user_owner(&source);
                 fs::write(&target, b"old").unwrap();
@@ -1462,7 +1516,7 @@ mod tests {
             let target = dir.join("target");
             for text in ["original", "new"] {
                 Rights::Ordinary
-                    .write(&dir, &target, text, WriteMode::Atomic)
+                    .write(&dir, &target, text, WriteMode::Atomic, Readers::Usual)
                     .unwrap();
                 assert_eq!(fs::read(&target).unwrap(), text.as_bytes());
                 assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -1471,7 +1525,7 @@ mod tests {
             fs::remove_file(&target).unwrap();
             fs::create_dir(&target).unwrap();
             let error = Rights::Ordinary
-                .write(&dir, &target, "new", WriteMode::Atomic)
+                .write(&dir, &target, "new", WriteMode::Atomic, Readers::Usual)
                 .unwrap_err();
             assert_eq!(
                 error.message,
@@ -1484,8 +1538,8 @@ mod tests {
     fn a_new_file_never_replaces_another() {
         let root = Directory::create("new");
         let path = root.0.join("report.txt");
-        write(&root.0, &path, "first", WriteMode::New).unwrap();
-        let error = write(&root.0, &path, "second", WriteMode::New).unwrap_err();
+        write(&root.0, &path, "first", WriteMode::New, Readers::Usual).unwrap();
+        let error = write(&root.0, &path, "second", WriteMode::New, Readers::Usual).unwrap_err();
         assert_eq!(error.source.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(read_text(&path).unwrap(), "first");
         assert_eq!(root.names(), ["report.txt"]);
@@ -1535,7 +1589,7 @@ mod tests {
         let target = dir.0.join("profile.ini");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("inside"), b"kept").unwrap();
-        write(&dir.0, &target, "new", WriteMode::Atomic).unwrap_err();
+        write(&dir.0, &target, "new", WriteMode::Atomic, Readers::Usual).unwrap_err();
         assert_eq!(dir.names(), ["profile.ini"]);
         assert_eq!(fs::read(target.join("inside")).unwrap(), b"kept");
     }
@@ -1562,7 +1616,7 @@ mod tests {
         let dir = Directory::create("reader");
         let target = dir.0.join("profile.ini");
         let texts = ["a".repeat(3000), "b".repeat(5000)];
-        write(&dir.0, &target, &texts[0], WriteMode::Atomic).unwrap();
+        write(&dir.0, &target, &texts[0], WriteMode::Atomic, Readers::Usual).unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1581,7 +1635,7 @@ mod tests {
                 let (dir, target, texts) = (&dir.0, &target, &texts);
                 scope.spawn(move || {
                     for i in 0..100 {
-                        write(dir, target, &texts[(i + n) % 2], WriteMode::Atomic).unwrap();
+                        write(dir, target, &texts[(i + n) % 2], WriteMode::Atomic, Readers::Usual).unwrap();
                     }
                 })
             });
@@ -1722,7 +1776,7 @@ mod tests {
         let mut read_only = writable.clone();
         read_only.set_readonly(true);
         fs::set_permissions(&target, read_only).unwrap();
-        let error = write(&dir.0, &target, "new", WriteMode::Atomic).unwrap_err();
+        let error = write(&dir.0, &target, "new", WriteMode::Atomic, Readers::Usual).unwrap_err();
         assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&target).unwrap(), b"old");
         fs::set_permissions(&target, writable).unwrap();
@@ -1745,5 +1799,28 @@ mod tests {
         for path in [&real, &copy] {
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_password_is_for_the_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Directory::create("private");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let new = dir.0.join("new");
+        write(&dir.0, &new, "key", WriteMode::New, Readers::User).unwrap();
+        assert_eq!(mode(&new), 0o600);
+        // Others could read the file that is replaced.
+        let shared = dir.0.join("shared");
+        fs::write(&shared, b"no key").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        write(&dir.0, &shared, "no key", WriteMode::Atomic, Readers::Usual).unwrap();
+        assert_eq!(mode(&shared), 0o644);
+        write(&dir.0, &shared, "key", WriteMode::Atomic, Readers::User).unwrap();
+        assert_eq!(mode(&shared), 0o600);
+        // A profile can get the Wi-Fi key later.
+        let profile = dir.0.join("profile");
+        dir.save(&profile, "settings").unwrap();
+        assert_eq!(mode(&profile), 0o600);
     }
 }

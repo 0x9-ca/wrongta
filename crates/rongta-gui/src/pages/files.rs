@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use rongta_app::user_files::{self, WriteMode};
+use rongta_app::user_files::{self, Readers, WriteMode};
 
 use super::{labelled, PageAction, PageEnv, Worker};
 
@@ -112,7 +112,7 @@ pub(crate) fn free_name(folder: &Path, stem: &str) -> PathBuf {
 }
 
 /// Save `text` as `path`, which must not exist yet.
-pub(crate) fn save_new(path: PathBuf, text: &str) -> Result<PathBuf, String> {
+pub(crate) fn save_new(path: PathBuf, text: &str, readers: Readers) -> Result<PathBuf, String> {
     // The write would create a missing folder, also one that is only a
     // typing error.
     let folder = path.parent().filter(|folder| folder.is_dir());
@@ -122,7 +122,7 @@ pub(crate) fn save_new(path: PathBuf, text: &str) -> Result<PathBuf, String> {
             path.display()
         )
     })?;
-    match user_files::write(folder, &path, text, WriteMode::New) {
+    match user_files::write(folder, &path, text, WriteMode::New, readers) {
         Ok(()) => Ok(path),
         Err(e) if e.source.kind() == io::ErrorKind::AlreadyExists => Err(format!(
             "{} exists already and was not changed. Choose another name.",
@@ -162,14 +162,15 @@ impl NewFile {
         self.path = path.to_owned();
     }
 
-    /// `enabled` says whether there is a text to save.
+    /// `enabled` says whether there is a text to save. `text` also says who
+    /// may read the file.
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         env: &PageEnv,
         button: &str,
         enabled: bool,
-        text: impl FnOnce() -> String,
+        text: impl FnOnce() -> (String, Readers),
         actions: &mut Vec<PageAction>,
     ) {
         if let (false, Some(folder)) = (self.suggested, env.files_dir) {
@@ -194,9 +195,10 @@ impl NewFile {
             self.saved = None;
             match full_path(&self.path, env.files_dir) {
                 Ok(path) => {
-                    let text = text();
-                    self.saving
-                        .start(ui.ctx(), env.synchronous, move || save_new(path, &text));
+                    let (text, readers) = text();
+                    self.saving.start(ui.ctx(), env.synchronous, move || {
+                        save_new(path, &text, readers)
+                    });
                 }
                 Err(e) => actions.push(PageAction::Error(e)),
             }
@@ -250,12 +252,12 @@ mod tests {
         let dir = TestDir::new("names");
         let first = free_name(dir.path(), "report");
         assert_eq!(first, dir.path().join("report.txt"));
-        save_new(first, "1").unwrap();
+        save_new(first, "1", Readers::Usual).unwrap();
         assert_eq!(
             free_name(dir.path(), "report"),
             dir.path().join("report-2.txt")
         );
-        let error = save_new(dir.path().join("typo").join("report.txt"), "2").unwrap_err();
+        let error = save_new(dir.path().join("typo").join("report.txt"), "2", Readers::Usual).unwrap_err();
         assert!(error.contains("folder does not exist"), "{error}");
         assert_eq!(dir.files(), 1);
     }

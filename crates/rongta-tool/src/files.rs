@@ -1,9 +1,10 @@
 //! Files that a command reads and writes where the user wants them.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rongta_app::user_files::{new_file, Readers};
 use rongta_image::files::Text;
 
 use crate::error::{Failure, Outcome};
@@ -33,11 +34,17 @@ pub(crate) fn check_binary(file: &str) -> Outcome {
 
 /// Write `data` to `file`, or to stdout for `-`.
 pub(crate) fn write(file: &str, data: impl AsRef<[u8]>) -> Outcome {
+    write_to(file, data.as_ref(), false)
+}
+
+/// [`write`] for data that may hold a password. If `secret`, only the user
+/// may read the file on Unix. On Windows the folder decides that.
+pub(crate) fn write_to(file: &str, data: &[u8], secret: bool) -> Outcome {
     if file == "-" {
-        output::raw(data.as_ref());
+        output::raw(data);
         return Ok(());
     }
-    replace(Path::new(file), data)?;
+    replace_with(Path::new(file), data, secret)?;
     note!("wrote {file}");
     Ok(())
 }
@@ -45,7 +52,10 @@ pub(crate) fn write(file: &str, data: impl AsRef<[u8]>) -> Outcome {
 /// Write a file in one step: until the new data is complete the old file
 /// stays, and a program that reads the file never sees a part of it.
 pub(crate) fn replace(path: &Path, data: impl AsRef<[u8]>) -> Outcome {
-    let data = data.as_ref();
+    replace_with(path, data.as_ref(), false)
+}
+
+fn replace_with(path: &Path, data: &[u8], secret: bool) -> Outcome {
     // A link stays, and the file it leads to is replaced.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let written = match fs::metadata(&target) {
@@ -54,18 +64,15 @@ pub(crate) fn replace(path: &Path, data: impl AsRef<[u8]>) -> Outcome {
         _ => {
             let mut name = target.clone().into_os_string();
             name.push(format!(".{}.tmp", std::process::id()));
-            replace_through(&PathBuf::from(name), &target, data)
+            replace_through(&PathBuf::from(name), &target, data, secret)
         }
     };
     written.map_err(|e| format!("cannot write {}: {e}", path.display()).into())
 }
 
-fn replace_through(temporary: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+fn replace_through(temporary: &Path, target: &Path, data: &[u8], secret: bool) -> io::Result<()> {
     // A file that somebody else put there is neither followed nor removed.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary)?;
+    let mut file = new_file(Readers::with_secret(secret)).open(temporary)?;
     let written = file
         .write_all(data)
         .and_then(|()| file.sync_all());
@@ -163,7 +170,7 @@ mod tests {
         // The temporary file of another program is left alone.
         let taken = dir.join("taken.tmp");
         fs::write(&taken, "other").unwrap();
-        assert!(replace_through(&taken, &file, b"third\n").is_err());
+        assert!(replace_through(&taken, &file, b"third\n", false).is_err());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "other");
         assert_eq!(fs::read_to_string(&file).unwrap(), "second\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);

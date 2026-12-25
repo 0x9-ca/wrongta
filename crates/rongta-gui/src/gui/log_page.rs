@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use eframe::egui;
 use egui::RichText;
 
+use rongta_app::user_files::Readers;
 use rongta_app::{LogEntry, LogKind};
 
 use super::style::{ACCENT, ERROR, SUCCESS, WEAK_TEXT};
@@ -91,7 +92,7 @@ impl RongtaGui {
             return;
         };
         let path = free_name(&folder, "wrongta-activity");
-        match save_new(path, &log_text(&self.app.log)) {
+        match save_new(path, &log_text(&self.app.log), Readers::Usual) {
             Ok(path) => {
                 self.report_success(format!("Saved the activity log as {}.", path.display()))
             }

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui;
-use rongta_app::user_files::{self, WriteMode};
+use rongta_app::user_files::{self, Readers, WriteMode};
 use rongta_escpos::receipt::{Data, Options, Receipt, Template, TemplateError};
 use rongta_escpos::render::{self, render};
 use rongta_escpos::Bitmap;
@@ -854,7 +854,7 @@ impl ReceiptPage {
                 return;
             }
         }
-        match user_files::write(&dir, &path, &self.text, WriteMode::Atomic) {
+        match user_files::write(&dir, &path, &self.text, WriteMode::Atomic, Readers::Usual) {
             Ok(()) => {
                 let message = format!("The design \"{name}\" is saved.");
                 actions.push(PageAction::Toast { message, ok: true });

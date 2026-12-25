@@ -22,6 +22,7 @@ use crate::drawing;
 use crate::error::Outcome;
 use crate::files;
 use crate::json::object;
+use crate::listing::holds_password;
 use crate::output::{self, detail, note, warning};
 use crate::target::Target;
 
@@ -32,7 +33,7 @@ const MAX_TEXT: u64 = 1 << 20;
 pub(super) fn print(cli: &Cli, target: &Target, paper: &PaperOptions, data: &[u8]) -> Outcome {
     if let Some(file) = &paper.preview {
         let page = drawing::draw(data, paper.width_dots())?;
-        files::write(file, drawing::png(&page)?)?;
+        files::write_to(file, &drawing::png(&page)?, holds_password(data))?;
         if !paper.send.diverts() {
             output::document(object! { "bytes" => data.len(), "bytes_sent" => 0u8 });
             if file != "-" {

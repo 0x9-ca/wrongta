@@ -5,7 +5,7 @@ use crate::drawing::{draw, png};
 use crate::error::{Failure, Outcome};
 use crate::files;
 use crate::json::object;
-use crate::listing::{self, Passwords};
+use crate::listing::{self, holds_password, Passwords};
 use crate::output::{self, out};
 use crate::safety::mention;
 
@@ -26,7 +26,8 @@ pub(crate) fn render(args: &RenderArgs) -> Outcome {
         }
         files::check_binary(file)?;
     }
-    let page = draw(&read(&args.source)?, args.paper.width_dots())?;
+    let data = read(&args.source)?;
+    let page = draw(&data, args.paper.width_dots())?;
     output::document(object! {
         "width_dots" => page.bitmap().width(),
         "height_dots" => page.bitmap().height(),
@@ -39,7 +40,7 @@ pub(crate) fn render(args: &RenderArgs) -> Outcome {
         }
     }
     if let Some(file) = &form.output {
-        files::write(file, png(&page)?)?;
+        files::write_to(file, &png(&page)?, holds_password(&data))?;
     }
     Ok(())
 }

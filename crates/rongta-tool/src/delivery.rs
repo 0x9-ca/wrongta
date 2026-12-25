@@ -48,7 +48,7 @@ pub(crate) fn divert(
     }
     check(data)?;
     if let Some(file) = &options.output {
-        files::write(file, data)?;
+        files::write_to(file, data, holds_password(data))?;
     }
     output::document(object! { "bytes_sent" => 0u8 });
     // `-` leaves stdout to the bytes.

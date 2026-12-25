@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use rongta_app::backup::SettingChange;
-use rongta_app::user_files::{self, WriteMode};
+use rongta_app::user_files::{self, Readers, WriteMode};
 use rongta_app::LogEntry;
 use rongta_settings::{PrinterSettings, SettingValue};
 
@@ -231,7 +231,8 @@ impl RongtaGui {
         } else {
             WriteMode::New
         };
-        match user_files::write(folder, path, &text, mode) {
+        let readers = Readers::with_secret(self.export_secrets);
+        match user_files::write(folder, path, &text, mode, readers) {
             Ok(()) => self.report_success(format!("Exported the settings to {}.", path.display())),
             Err(e) if !replace && e.source.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.confirm = Some(Confirm::ReplaceExport(path.to_path_buf()));
@@ -465,6 +466,12 @@ mod tests {
             gui.export_ini();
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text.contains("espresso1"), secrets, "{text}");
+            #[cfg(unix)]
+            if secrets {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
         }
         std::fs::remove_dir_all(&gui.app.settings_dir).unwrap();
     }
