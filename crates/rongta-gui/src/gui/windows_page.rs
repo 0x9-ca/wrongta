@@ -15,7 +15,7 @@ use super::jobs::WindowsOutcome;
 use super::jobs::{JobKey, JobOutput};
 use super::style::warning_ui;
 #[cfg(windows)]
-use super::style::{SUCCESS, WARNING};
+use super::style::WARNING;
 use super::RongtaGui;
 #[cfg(any(windows, test))]
 use crate::pages::counted;
@@ -75,36 +75,30 @@ impl RongtaGui {
             self.check_monitor();
         }
         let busy = self.jobs.is_running(&JobKey::Windows);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Port monitor:");
-            match &self.monitor_state {
-                None => {
-                    ui.label(RichText::new("checking...").weak());
-                }
-                // Queues print through Windows' own USB port monitor
-                // (USB001, ...). Only an old wrongta monitor still
-                // registered is worth a note.
-                Some(Ok(false)) => {
-                    ui.colored_label(SUCCESS, "No port monitor needed (Windows USB port)");
-                }
-                Some(Ok(true)) => {
-                    warning_ui(
-                        ui,
-                        "an old wrongta port monitor is still registered",
-                        "wrongta-tool monitor uninstall removes it",
-                    );
-                }
-                Some(Err(e)) => {
-                    warning_ui(ui, "unknown", &e.to_string());
-                }
-            }
-            if ui.add_enabled(!busy, egui::Button::new("Check")).clicked() {
+        // Queues print through Windows' own USB port monitor (USB001, ...), so
+        // only what an old version left behind is worth a line.
+        let left_over = match &self.monitor_state {
+            None | Some(Ok(false)) => None,
+            Some(Ok(true)) => Some((
+                "The port monitor of an old Wrongta version is still installed.",
+                "It is not needed any more. This command removes it: wrongta-tool monitor \
+                 uninstall"
+                    .to_string(),
+            )),
+            Some(Err(e)) => Some((
+                "Cannot see whether an old Wrongta version left its port monitor behind.",
+                e.clone(),
+            )),
+        };
+        if let Some((title, detail)) = left_over {
+            warning_ui(ui, title, &detail);
+            if ui
+                .add_enabled(!busy, egui::Button::new("Check again"))
+                .clicked()
+            {
                 self.check_monitor();
             }
-            if busy {
-                ui.spinner();
-            }
-        });
+        }
         let install_dir = rongta_driver::install::install_dir();
         let source_dir = std::env::current_exe()
             .ok()
@@ -158,6 +152,9 @@ impl RongtaGui {
                 .clicked()
             {
                 self.confirm = Some(Confirm::RemoveQueues);
+            }
+            if busy {
+                ui.spinner();
             }
         });
         ui.separator();
