@@ -129,7 +129,8 @@ fn doctor_explains_what_to_do() {
         "--id",
         "serial:DEMO0001",
     ]);
-    let command = "wrongta-tool status --port \"RongtaUSB PORT:SN-DEMO0001\"";
+    let command =
+        "wrongta-tool status --port \"RongtaUSB PORT:SN-DEMO0001\" --simulate paper-out\n";
     assert!(chosen.contains(command), "{chosen}");
     let gone = tool.ok(&["doctor", "--simulate", "ok", "--port", "nope"]);
     assert!(

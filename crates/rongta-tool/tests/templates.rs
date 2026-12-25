@@ -125,6 +125,9 @@ fn values_come_from_a_file_stdin_or_the_command_line() {
     let missing = tool.fails(&["print", &template, "--dry-run"], 1, "the list items");
     assert!(missing.err.contains("{price}"), "{missing:?}");
     tool.ok(&["print", &template, "--allow-missing", "--dry-run"]);
+    let list = write(&tool, "list.json", r#"{"name": "x", "price": [1], "items": []}"#);
+    let args = ["print", &template, "--data", &list, "--dry-run"];
+    tool.fails(&args, 1, "{price}, which is a list");
     let run = tool.run(&[
         "print",
         &template,

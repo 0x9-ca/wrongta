@@ -108,6 +108,9 @@ impl Record {
                 // The rows of the list have to have it. If one does not, the
                 // template says which.
                 None if field.list.is_some() => {}
+                None if find(&self.lists, field.name).is_some() => {
+                    missing.push(format!("{{{0}}}, which is a list for `@each {0}`", field.name));
+                }
                 None => missing.push(format!("{{{}}}", field.name)),
             }
         }

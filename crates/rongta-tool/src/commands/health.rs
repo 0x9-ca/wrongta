@@ -307,11 +307,15 @@ fn advice_json(advice: &Advice, which: &str) -> Json {
 /// The option that chooses the printer of `facts` again, with a space in
 /// front. Empty when a command finds the printer without it.
 fn choice(target: &Target, facts: &Facts, several: bool) -> String {
+    let port = || format!(" --port \"{}\"", facts.printer);
+    let several = several || target.selector().is_explicit();
     match target {
         Target::Host(address) => format!(" --host {address}"),
-        _ if several || target.selector().is_explicit() => {
-            format!(" --port \"{}\"", facts.printer)
+        Target::Simulated(state, _) => {
+            let port = several.then(port).unwrap_or_default();
+            format!("{port} --simulate {}", state.name())
         }
+        _ if several => port(),
         _ => String::new(),
     }
 }

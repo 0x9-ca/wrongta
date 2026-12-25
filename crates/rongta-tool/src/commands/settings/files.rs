@@ -78,7 +78,7 @@ pub(super) fn import(profile: &mut Profile, file: &SettingsFile) -> Outcome {
     let path = &file.path;
     let Content::Settings(loaded) = &file.content else {
         return Err(format!(
-            "{path} is a backup. Use `wrongta-tool restore {path:?}`, which also restores the \
+            "{path} is a backup. Use `wrongta-tool restore \"{path}\"`, which also restores the \
              settings of the print queue"
         )
         .into());
@@ -108,8 +108,8 @@ pub(super) fn import(profile: &mut Profile, file: &SettingsFile) -> Outcome {
         .collect();
     if !missing.is_empty() {
         note!(
-            "{} settings are not in the file and kept their value. Run `settings reset` before the \
-             import to start from the defaults",
+            "Settings that are not in the file kept their value ({}). Run `settings reset` before \
+             the import to start from the defaults",
             missing.len()
         );
     }
@@ -154,7 +154,7 @@ pub(crate) fn read_backup(path: &str) -> Outcome<Bundle> {
         Content::Backup(bundle) => Ok(*bundle),
         Content::Settings(_) => Err(format!(
             "{path} is a settings file and not a backup. Use `wrongta-tool settings import --file \
-             {path:?}`"
+             \"{path}\"`"
         )
         .into()),
     }

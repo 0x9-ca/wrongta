@@ -269,10 +269,12 @@ fn path_below(folder: &Path, name: &str) -> Result<PathBuf, String> {
             .map_err(|e| format!("cannot open {}: {e}", path.display()))
     };
     // A link inside the folder can lead out of it.
-    let (folder, file) = (resolve(folder)?, resolve(&folder.join(path))?);
-    if !file.starts_with(&folder) {
+    let file = folder.join(path);
+    if !resolve(&file)?.starts_with(resolve(folder)?) {
         return Err(outside().into());
     }
+    // Not the resolved path: Windows writes it as `\\?\C:\...`, which nobody
+    // knows from a message.
     Ok(file)
 }
 
@@ -307,7 +309,7 @@ mod tests {
         for file in ["secret.png", "templates/logo.png", "templates/logos/a.png"] {
             std::fs::write(dir.join(file), "x").unwrap();
         }
-        assert!(path_below(&folder, "logo.png").is_ok());
+        assert_eq!(path_below(&folder, "logo.png"), Ok(folder.join("logo.png")));
         assert!(path_below(&folder, "logos/a.png").is_ok());
         let absolute = dir.join("secret.png");
         for name in [
