@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use rongta_escpos::codepage::{self, TextEncoder};
 use rongta_escpos::{
     is_status_byte, nv_logo_define, rp332::nv_logo_clear, CutMode, ErrorStatus, EscPos, NvLogo,
     OfflineStatus, PaperStatus, PrinterStatus, StatusReport,
@@ -489,27 +490,31 @@ impl Default for TestPage {
 }
 
 impl TestPage {
-    /// Refuse text that would not print as written. [`TestPage::encode`]
-    /// sends the bytes of the text, and the printer reads everything but
-    /// ASCII in its own code page.
+    /// Refuse text with characters that are in none of the printer's code
+    /// pages, such as Chinese ones or control codes.
     pub fn check(&self) -> Result<(), String> {
-        let text = [&self.title, &self.subtitle, &self.body];
-        let printable = |c: &char| matches!(c, ' '..='~' | '\t' | '\r' | '\n');
-        match text.iter().flat_map(|t| t.chars()).find(|c| !printable(c)) {
-            None => Ok(()),
-            Some(c) if c.is_control() => Err(format!(
-                "The test page cannot print the control character U+{:04X}. Remove it from the \
-                 text.",
-                u32::from(c)
-            )),
-            Some(c) => Err(format!(
-                "The test page can only print plain ASCII characters, so {c:?} would come out as \
-                 something else. Replace it in the text."
-            )),
-        }
+        [&self.title, &self.subtitle, &self.body]
+            .into_iter()
+            .try_for_each(|text| codepage::encode_text(text).map(drop))
+            .map_err(|e| format!("The test page was not printed because {e}. Replace it in the text."))
     }
 
+    /// The bytes of the page. ASCII text gives the same bytes as in version
+    /// 0.4.0. Other text is printed in the code pages of Rongta's command set
+    /// (see [`codepage`]), which was not tested on the RP332, and the page
+    /// then ends with `ESC @`, so that the next receipt finds neither another
+    /// code page nor Chinese mode switched off. A character that
+    /// [`TestPage::check`] refuses becomes `?`.
     pub fn encode(&self) -> Vec<u8> {
+        let mut pages = TextEncoder::default();
+        let mut plain = true;
+        let mut encoded = |text: &str| {
+            let mut bytes = Vec::with_capacity(text.len());
+            pages.push(&mut bytes, text);
+            plain &= bytes.is_ascii();
+            bytes.push(b'\n');
+            bytes
+        };
         let mut esc = EscPos::new();
         esc.init();
         esc.align(if self.align_center {
@@ -519,16 +524,19 @@ impl TestPage {
         });
         esc.bold(self.bold)
             .size(self.width, self.height)
-            .line(&self.title);
-        esc.size(1, 1).bold(false).line(&self.subtitle);
+            .raw(&encoded(&self.title));
+        esc.size(1, 1).bold(false).raw(&encoded(&self.subtitle));
         esc.line("========================")
             .align(rongta_escpos::Align::Left);
         for line in self.body.lines() {
-            esc.line(line);
+            esc.raw(&encoded(line));
         }
         esc.feed(self.feed);
         if self.cut {
             esc.cut(CutMode::Partial);
+        }
+        if !plain {
+            esc.init();
         }
         esc.into_bytes()
     }
@@ -3884,18 +3892,59 @@ mod tests {
         assert_eq!(backend.opened, 0);
     }
 
+    /// Written out from the code of version 0.4.0.
     #[test]
-    fn the_test_page_refuses_text_it_would_garble() {
+    fn an_ascii_test_page_has_the_bytes_of_version_0_4_0() {
+        let (mut app, mut backend) = app_with_one("test-page-ascii");
+        app.print_test(&mut backend).unwrap();
+        let mut expected = b"\x1B@\x1Ba\x01\x1BE\x01\x1D!\x00RONGTA\n".to_vec();
+        expected.extend(b"\x1D!\x00\x1BE\x00Printer test\n========================\n\x1Ba\x00");
+        expected.extend(b"1234567890 ABCDEFGHIJ\nESC/POS test page\n\n\n\x1DV\x01");
+        assert_eq!(backend.written(), expected);
+
+        app.test_page = TestPage {
+            title: "a\tb ~".into(),
+            subtitle: String::new(),
+            body: "one\r\ntwo\n\nthree".into(),
+            bold: false,
+            align_center: false,
+            width: 2,
+            height: 2,
+            cut: false,
+            feed: 0,
+        };
+        backend.device.borrow_mut().written.clear();
+        app.print_test(&mut backend).unwrap();
+        let mut expected = b"\x1B@\x1Ba\x00\x1BE\x00\x1D!\x11a\tb ~\n".to_vec();
+        expected.extend(b"\x1D!\x00\x1BE\x00\n========================\n\x1Ba\x00");
+        expected.extend(b"one\ntwo\n\nthree\n");
+        assert_eq!(backend.written(), expected);
+    }
+
+    #[test]
+    fn the_test_page_prints_accented_text_through_code_pages() {
         let (mut app, mut backend) = app_with_one("test-page");
-        for (text, named) in [("Caf\u{e9}", "'\u{e9}'"), ("5 \u{20ac}", "'\u{20ac}'"), ("\x1F\x77", "U+001F")] {
+        app.test_page = TestPage {
+            title: "Caf\u{e9}".into(),
+            body: "5 \u{20ac}\nplain".into(),
+            ..TestPage::default()
+        };
+        app.print_test(&mut backend).unwrap();
+        let written = backend.written();
+        let has = |part: &[u8]| written.windows(part.len()).any(|w| w == part);
+        // Leave Chinese mode, select PC437, and the same for the euro sign.
+        assert!(has(b"Caf\x1C.\x1Bt\x00\x82\n"), "{written:02X?}");
+        assert!(has(b"5 \x1C.\x1Bt\x13\xD5\nplain\n"), "{written:02X?}");
+        assert!(written.ends_with(b"\x1DV\x01\x1B@"), "{written:02X?}");
+
+        backend.device.borrow_mut().written.clear();
+        for (text, named) in [("\u{6f22}", "U+6F22"), ("\x1F\x77", "U+001F")] {
             app.test_page.body = text.into();
             let err = app.print_test(&mut backend).unwrap_err();
             assert!(err.contains(named), "{err}");
+            assert!(app.test_page.encode().windows(2).any(|w| w == b"\x00?"));
         }
-        assert_eq!(backend.opened, 0);
-        app.test_page = TestPage::default();
-        app.print_test(&mut backend).unwrap();
-        assert_eq!(backend.written(), TestPage::default().encode());
+        assert!(backend.written().is_empty());
     }
 
     #[test]
