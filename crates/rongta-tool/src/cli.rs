@@ -281,6 +281,22 @@ pub(crate) enum Command {
     /// Run commands that save settings of the same printer one after the
     /// other, not at the same moment.
     Settings(SettingsArgs),
+    /// Save the setup of a printer in one file: its saved settings and those
+    /// of its Windows print queue.
+    ///
+    /// Not in the file: paper size, sharing and permissions of the queue,
+    /// logos stored in the printer, and whatever else the printer itself
+    /// remembers. `settings validate` checks a file.
+    Backup(BackupArgs),
+    /// Restore the setup of a printer from a file, after showing the changes
+    /// and asking.
+    ///
+    /// The file may come from another printer, for example one that broke.
+    /// The printer itself is not changed: `settings send-group` writes the
+    /// values that it keeps, and the command lists the groups to send.
+    ///
+    /// The exit status is 0 only if everything in the file was restored.
+    Restore(RestoreArgs),
     /// Show the documents in the Rongta print queues, or cancel, pause,
     /// resume or restart one of them (Windows).
     Jobs {
@@ -374,11 +390,71 @@ pub(crate) struct QueueSettingsArgs {
     /// offers). Repeatable.
     #[arg(long = "set", value_name = "SETTING=OPTION")]
     pub(crate) set: Vec<String>,
-    /// The queue's default for every user instead of your own settings:
-    /// without --set it shows that default (no elevation needed), with --set
-    /// it changes it (run elevated).
+    /// Save the settings of one queue to a file (overwritten), or to stdout
+    /// for `-`.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["set", "import"])]
+    pub(crate) export: Option<String>,
+    /// Take the queue settings from a file that --export or `backup` made.
+    /// Only differences are written, and a queue that lacks one of the
+    /// options is not changed.
+    #[arg(long, value_name = "FILE", conflicts_with = "set")]
+    pub(crate) import: Option<String>,
+    /// The queue's default for every user instead of your own settings.
+    /// Showing and exporting it needs no elevation, changing it does.
     #[arg(long)]
     pub(crate) all_users: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct BackupArgs {
+    /// File to write (overwritten), or `-` for stdout.
+    pub(crate) file: String,
+    /// Also write the Wi-Fi key, in plain text. Everybody who can read the
+    /// file can then use the network.
+    #[arg(long)]
+    pub(crate) with_secrets: bool,
+    #[command(flatten)]
+    pub(crate) queue: PrinterQueue,
+    /// The queue's default for every user instead of your own settings.
+    #[arg(long)]
+    pub(crate) all_users: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct RestoreArgs {
+    /// A file that `backup` or `queue-settings --export` made.
+    pub(crate) file: String,
+    /// Show what would change, and change nothing.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Restore without asking first.
+    #[arg(long)]
+    pub(crate) yes: bool,
+    /// Also take the network addresses (IP, mask, gateway, MAC) from the
+    /// backup of another printer. Right when this printer replaces that one,
+    /// because two printers with the same address disturb each other.
+    #[arg(long)]
+    pub(crate) with_addresses: bool,
+    #[command(flatten)]
+    pub(crate) queue: PrinterQueue,
+    /// Change the queue's default for every user instead of your own
+    /// settings (run elevated). The cash drawer and the panel buttons can
+    /// only be restored this way.
+    #[arg(long)]
+    pub(crate) all_users: bool,
+}
+
+/// The print queue that belongs to the chosen printer.
+#[derive(Args)]
+#[group(multiple = false)]
+pub(crate) struct PrinterQueue {
+    /// Name of the print queue. Only needed when the port of the printer has
+    /// several Rongta queues, or for a network printer.
+    #[arg(long, value_name = "QUEUE")]
+    pub(crate) print_queue: Option<String>,
+    /// Leave the settings of the print queue out.
+    #[arg(long)]
+    pub(crate) no_queue: bool,
 }
 
 /// Which print queues a command works on.
@@ -397,6 +473,10 @@ pub(crate) struct QueueChoice {
 }
 
 impl QueueChoice {
+    pub(crate) fn is_all(&self) -> bool {
+        self.all_queues
+    }
+
     /// The names of the chosen queues as Windows writes them.
     pub(crate) fn names(&self, queues: &[QueueInfo]) -> Outcome<Vec<String>> {
         if let Some(name) = &self.queue {
@@ -422,7 +502,11 @@ impl Command {
             Command::Info | Command::Id => Accepts::PRINTER,
             Command::Gui { .. } | Command::SupportReport { .. } => Accepts::USB,
             Command::Settings(args) => args.action.accepts(),
-            Command::Status | Command::Check(_) | Command::Doctor => Accepts::ANSWERS,
+            Command::Status
+            | Command::Check(_)
+            | Command::Doctor
+            | Command::Backup(_)
+            | Command::Restore(_) => Accepts::ANSWERS,
             Command::Test | Command::Init | Command::Cut { .. } | Command::Send { .. } => {
                 Accepts::DATA
             }

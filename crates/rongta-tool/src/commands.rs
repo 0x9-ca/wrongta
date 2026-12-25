@@ -52,6 +52,8 @@ fn dispatch(cli: &Cli, target: &Target) -> Outcome {
         Command::Uninstall { monitor, yes } => uninstall::uninstall(*monitor, *yes),
         Command::Queues => queue_settings::queues(),
         Command::QueueSettings(args) => queue_settings::queue_settings(args),
+        Command::Backup(args) => settings::backup(cli, target, args),
+        Command::Restore(args) => settings::restore(cli, target, args),
         Command::Jobs { action } => jobs::jobs(action.as_ref()),
         Command::Check(_) => unreachable!("run() handles it, because its exit status differs"),
         Command::Doctor => health::doctor(cli, target),

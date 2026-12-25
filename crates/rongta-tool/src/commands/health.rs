@@ -14,6 +14,7 @@ use rongta_usb::UsbPrinter;
 use super::device::status_json;
 use crate::cli::{CheckArgs, CheckFormat, Cli};
 use crate::error::{Failure, Kind, Outcome};
+use crate::files;
 use crate::json::{object, Json};
 use crate::output::{self, detail, note, out, warning};
 use crate::select::Selector;
@@ -197,24 +198,10 @@ fn report_check(
         CheckFormat::Prometheus => monitor::prometheus(verdicts, jobs::now()),
     };
     match &args.output {
-        Some(path) => replace_file(Path::new(path), &text)?,
+        Some(path) => files::replace(Path::new(path), &text)?,
         None => output::raw(text.as_bytes()),
     }
     Ok(())
-}
-
-/// Write a file that another program reads at any time: it sees the old text
-/// or the new one, never a part.
-fn replace_file(path: &Path, text: &str) -> Outcome {
-    let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = Path::new(&temporary);
-    std::fs::write(temporary, text)
-        .and_then(|()| std::fs::rename(temporary, path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(temporary);
-            format!("cannot write {}: {e}", path.display()).into()
-        })
 }
 
 fn verdict_json(verdict: &Verdict) -> Json {
@@ -334,6 +321,7 @@ fn fix_command(fix: &Fix) -> Option<String> {
 
 /// Print or save a report without private data.
 pub(crate) fn support_report(cli: &Cli, target: &Target, file: Option<&str>) -> Outcome {
+    file.map_or(Ok(()), files::check)?;
     let mut app = App::new(default_settings_dir());
     app.timeout = cli.timeout();
     let mut backend = target.backend()?;
@@ -362,8 +350,8 @@ pub(crate) fn support_report(cli: &Cli, target: &Target, file: Option<&str>) -> 
     let text = report::build(&inputs);
     match file {
         Some(path) => {
-            std::fs::write(path, &text).map_err(|e| format!("cannot write {path}: {e}"))?;
-            note!("wrote {path}. Please read it before you share it");
+            files::write(path, &text)?;
+            note!("Please read the report before you share it");
             output::document(object! { "file" => path });
         }
         None => {
@@ -434,16 +422,5 @@ mod tests {
         let facts = simulated_facts(printer, StatusFact::NotAsked);
         let verdict = monitor::evaluate(&facts, &Limits::default());
         assert_eq!(verdict.health, Health::Ok, "{verdict:?}");
-        // The file is replaced as a whole and leaves nothing behind.
-        let dir = std::env::temp_dir().join(format!("wrongta-tool-check-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("printer.prom");
-        for text in ["first\n", "second\n"] {
-            replace_file(&file, text).unwrap();
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-        }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(replace_file(&file, "text").is_err());
     }
 }

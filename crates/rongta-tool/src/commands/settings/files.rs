@@ -124,30 +124,40 @@ pub(super) fn export(profile: &Profile, file: &str, with_secrets: bool) -> Outco
     } else {
         settings.to_ini_without_secrets()
     };
-    if file == "-" {
-        output::raw(text.as_bytes());
-    } else {
-        std::fs::write(file, text).map_err(|e| format!("cannot write {file}: {e}"))?;
-        note!("wrote {file}");
-    }
+    crate::files::write(file, &text)?;
+    let left_out = left_out_secrets(settings, with_secrets);
+    profile.document();
+    output::document(object! { "file" => file, "left_out" => left_out });
+    Ok(())
+}
+
+/// The secrets that a file is written without. The user is told, because the
+/// file does not hold everything.
+pub(super) fn left_out_secrets(settings: &PrinterSettings, with_secrets: bool) -> Vec<&'static str> {
     let secret = |def: &&rongta_settings::SettingDef| {
-        def.is_secret() && !settings.get_str(def.id).is_empty()
+        !with_secrets && def.is_secret() && !settings.get_str(def.id).is_empty()
     };
-    let left_out: Vec<&str> = rongta_settings::SETTING_DEFS
-        .iter()
-        .filter(secret)
-        .map(|def| def.id)
-        .filter(|_| !with_secrets)
-        .collect();
+    let defs = rongta_settings::SETTING_DEFS.iter().filter(secret);
+    let left_out: Vec<&str> = defs.map(|def| def.id).collect();
     if !left_out.is_empty() {
         warning!(
             "{} was left out. Add --with-secrets to write it in plain text",
             left_out.join(", ")
         );
     }
-    profile.document();
-    output::document(object! { "file" => file, "left_out" => left_out });
-    Ok(())
+    left_out
+}
+
+/// Read a backup, whole and checked.
+pub(crate) fn read_backup(path: &str) -> Outcome<Bundle> {
+    match SettingsFile::read(path)?.content {
+        Content::Backup(bundle) => Ok(*bundle),
+        Content::Settings(_) => Err(format!(
+            "{path} is a settings file and not a backup. Use `wrongta-tool settings import --file \
+             {path:?}`"
+        )
+        .into()),
+    }
 }
 
 /// Check a file without using it. Needs no printer.

@@ -50,6 +50,7 @@ mod ask;
 mod cli;
 mod commands;
 mod error;
+mod files;
 mod json;
 mod output;
 mod queues;

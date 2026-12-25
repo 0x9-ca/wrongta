@@ -346,6 +346,23 @@ impl Bundle {
         }
     }
 
+    /// The settings of a queue alone, without those of a printer.
+    pub fn from_queue(queue: QueueBackup) -> Self {
+        Bundle {
+            program: env!("CARGO_PKG_VERSION").into(),
+            printer: String::new(),
+            model: String::new(),
+            settings: PrinterSettings::default(),
+            present: BTreeSet::new(),
+            queue: Some(queue),
+        }
+    }
+
+    /// False for a backup that holds only queue settings.
+    pub fn has_profile(&self) -> bool {
+        !self.present.is_empty()
+    }
+
     /// True when [`Bundle::to_text`] with secrets would write one.
     pub fn has_secrets(&self) -> bool {
         self.present
@@ -849,6 +866,20 @@ mod tests {
         assert_eq!(read.queue.unwrap().ticket.len(), 1);
         let err = Bundle::from_text(&head).unwrap_err();
         assert_eq!(err, ini::NO_SETTINGS);
+    }
+
+    #[test]
+    fn queue_settings_are_saved_without_a_profile() {
+        let bundle = Bundle::from_queue(queue_backup());
+        assert!(!bundle.has_profile());
+        let text = bundle.to_text(true);
+        assert!(!text.contains("paper_width"), "{text}");
+        assert_eq!(Bundle::from_text(&text).unwrap(), bundle);
+        // The settings of a printer that gets the file stay as they are.
+        let mut target = PrinterSettings::default();
+        target.set_bool("paper_save_top", true).unwrap();
+        assert_eq!(bundle.merged_into(&target, Addresses::Restore), target);
+        assert!(Bundle::from_app(&app()).has_profile());
     }
 
     #[test]

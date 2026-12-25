@@ -1,13 +1,18 @@
 //! `queues` and `queue-settings`.
 
+use rongta_app::backup::{self, Bundle, QueueBackup, QueueChange, QueuePlan};
+use rongta_app::jobs;
 use rongta_app::printer_props::{self, PrinterProps};
 use rongta_app::queue::{self, QueueSettings, Scope};
 
 use crate::cli::QueueSettingsArgs;
-use crate::error::{admin_hint, Outcome};
+use crate::error::{admin_hint, Failure, Outcome};
+use crate::files;
 use crate::json::{object, Json};
-use crate::output::{self, detail, out, warning};
+use crate::output::{self, detail, note, out, warning};
 use crate::queues::rongta_queues;
+
+use super::settings::read_backup;
 
 /// List the Rongta queues of this PC.
 pub(crate) fn queues() -> Outcome {
@@ -29,14 +34,13 @@ pub(crate) fn queues() -> Outcome {
 /// Show or change the settings of the chosen queues. Every queue is tried,
 /// also after one has failed.
 pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
-    let wanted = parse_queue_sets(&args.set, args.all_users)?;
+    let task = Task::new(args)?;
     let queues = rongta_queues()?;
     let names = args.choice.names(&queues)?;
-    let scope = if args.all_users {
-        Scope::AllUsers
-    } else {
-        Scope::CurrentUser
-    };
+    let scope = scope(args.all_users);
+    if let Task::Export(file) = task {
+        return export(&names, scope, file);
+    }
     let mut list = Vec::new();
     let mut failed = Vec::new();
     for name in &names {
@@ -44,7 +48,7 @@ pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
             out!("queue {name:?}:");
         }
         let mut result = OneQueue::default();
-        let outcome = one_queue(name, &wanted, scope, &mut result);
+        let outcome = one_queue(name, &task, scope, &mut result);
         list.push(result.json(name, outcome.as_ref().err()));
         if let Err(e) = outcome {
             failed.push(if names.len() > 1 { format!("{name:?}: {e}") } else { e });
@@ -53,16 +57,149 @@ pub(crate) fn queue_settings(args: &QueueSettingsArgs) -> Outcome {
     output::document(object! { "all_users" => args.all_users, "queues" => list });
     if failed.is_empty() {
         Ok(())
-    } else if args.all_users && !args.set.is_empty() {
+    } else if args.all_users && !matches!(task, Task::Show) {
         Err(admin_hint(failed.join("\n").into()))
     } else {
         Err(failed.join("\n").into())
     }
 }
 
+pub(super) fn scope(all_users: bool) -> Scope {
+    if all_users {
+        Scope::AllUsers
+    } else {
+        Scope::CurrentUser
+    }
+}
+
+/// What to do with every chosen queue.
+enum Task<'a> {
+    Show,
+    Set(QueueSets<'a>),
+    Import(QueueBackup),
+    Export(&'a str),
+}
+
+impl<'a> Task<'a> {
+    /// Checks the whole command line, and the file, before a queue is
+    /// touched.
+    fn new(args: &'a QueueSettingsArgs) -> Outcome<Self> {
+        if let Some(file) = &args.export {
+            files::check(file)?;
+            if args.choice.is_all() {
+                return Err(Failure::usage(
+                    "--export cannot be used with --all-queues: a file holds the settings of one \
+                     queue. Nothing was done",
+                ));
+            }
+            return Ok(Task::Export(file));
+        }
+        if let Some(file) = &args.import {
+            return match read_backup(file)?.queue {
+                Some(queue) => Ok(Task::Import(queue)),
+                None => Err(format!("{file} has no queue settings. Nothing was changed").into()),
+            };
+        }
+        if args.set.is_empty() {
+            return Ok(Task::Show);
+        }
+        Ok(Task::Set(parse_queue_sets(&args.set, args.all_users)?))
+    }
+}
+
+/// Save the settings of the only queue in `names` to a file that
+/// `--import` and `restore` read.
+fn export(names: &[String], scope: Scope, file: &str) -> Outcome {
+    let queues = jobs::queues()?;
+    let [name] = names else {
+        return Err("choose one queue".into());
+    };
+    let queue = queues
+        .iter()
+        .find(|queue| queue.name == *name)
+        .ok_or_else(|| format!("the print queue {name:?} was removed at this moment"))?;
+    let bundle = Bundle::from_queue(QueueBackup::read(queue, scope)?);
+    files::write(file, &bundle.to_text(false))?;
+    output::document(object! { "file" => file, "queue" => name });
+    Ok(())
+}
+
+/// What has to change in the queue `name` to match `saved`. Nothing is
+/// written.
+pub(super) fn read_plan(name: &str, saved: &QueueBackup, scope: Scope) -> Result<QueuePlan, String> {
+    let settings = queue::read_scope(name, scope)?;
+    let props = printer_props::read(name)
+        .map_err(|e| format!("the printer properties could not be read: {e}"))?;
+    saved.plan(&settings, &props, scope)
+}
+
+pub(super) fn print_plan(plan: &QueuePlan) {
+    let written = plan.ticket.iter().chain(&plan.properties);
+    for change in written {
+        out!("  {:<28} {} -> {}", change.id, change.before, change.after);
+    }
+    for change in &plan.for_all_users_only {
+        out!(
+            "  {:<28} {} -> {} (only with --all-users)",
+            change.id,
+            change.before,
+            change.after
+        );
+    }
+    if plan.is_empty() && plan.for_all_users_only.is_empty() {
+        note!("no differences");
+    }
+}
+
+pub(super) fn plan_json(name: &str, plan: &QueuePlan) -> Json {
+    let changes = |list: &[QueueChange]| -> Vec<Json> {
+        list.iter()
+            .map(|change| {
+                object! {
+                    "id" => change.id,
+                    "label" => &change.label,
+                    "before" => &change.before,
+                    "after" => &change.after,
+                    "option" => &change.option,
+                }
+            })
+            .collect()
+    };
+    object! {
+        "name" => name,
+        "settings" => changes(&plan.ticket),
+        "printer_properties" => changes(&plan.properties),
+        "only_with_all_users" => changes(&plan.for_all_users_only),
+    }
+}
+
+/// Write a plan. An error also says what was left out.
+pub(super) fn apply_plan(name: &str, plan: &QueuePlan, result: &mut OneQueue) -> Result<(), String> {
+    if !plan.is_empty() {
+        let done = backup::restore_queue(name, plan)?;
+        if let Some(report) = done.properties {
+            result.wrote(report.also_changed, report.not_taken);
+            result.props = Some(report.after);
+        }
+        if let Some(report) = done.ticket {
+            result.wrote(report.also_changed, report.not_taken);
+            result.ticket = Some(report.after);
+        }
+    }
+    if !plan.for_all_users_only.is_empty() {
+        let labels: Vec<&str> = plan.for_all_users_only.iter().map(|c| c.label.as_str()).collect();
+        return Err(format!(
+            "left out: {}. They apply to every user, so they need --all-users and administrator \
+             rights",
+            labels.join(", ")
+        ));
+    }
+    result.all_taken()
+}
+
 /// What is known about one queue after a command, as far as it came.
 #[derive(Default)]
-struct OneQueue {
+pub(super) struct OneQueue {
     ticket: Option<QueueSettings>,
     props: Option<PrinterProps>,
     /// (id, before, after) of settings that Windows changed on its own.
@@ -75,20 +212,28 @@ type Change = (String, String, String);
 
 fn one_queue(
     name: &str,
-    wanted: &QueueSets<'_>,
+    task: &Task<'_>,
     scope: Scope,
     result: &mut OneQueue,
 ) -> Result<(), String> {
-    if wanted.ticket.is_empty() && wanted.props.is_empty() {
-        let settings = queue::read_scope(name, scope)?;
-        print_queue_settings(&settings, scope);
-        result.ticket = Some(settings);
-        let props = printer_props::read(name)
-            .map_err(|e| format!("the printer properties could not be read: {e}"))?;
-        print_printer_props(&props);
-        result.props = Some(props);
-        return Ok(());
-    }
+    let wanted = match task {
+        Task::Set(wanted) => wanted,
+        Task::Import(saved) => {
+            let plan = read_plan(name, saved, scope)?;
+            print_plan(&plan);
+            return apply_plan(name, &plan, result);
+        }
+        Task::Show | Task::Export(_) => {
+            let settings = queue::read_scope(name, scope)?;
+            print_queue_settings(&settings, scope);
+            result.ticket = Some(settings);
+            let props = printer_props::read(name)
+                .map_err(|e| format!("the printer properties could not be read: {e}"))?;
+            print_printer_props(&props);
+            result.props = Some(props);
+            return Ok(());
+        }
+    };
     if !wanted.props.is_empty() {
         // Read before anything is written, so that a queue without these
         // properties is not changed by half.
@@ -115,14 +260,18 @@ fn one_queue(
         result.wrote(report.also_changed, report.not_taken);
         result.props = Some(report.after);
     }
-    if result.not_taken.is_empty() {
-        Ok(())
-    } else {
-        Err("some settings did not take".into())
-    }
+    result.all_taken()
 }
 
 impl OneQueue {
+    fn all_taken(&self) -> Result<(), String> {
+        if self.not_taken.is_empty() {
+            Ok(())
+        } else {
+            Err("some settings did not take".into())
+        }
+    }
+
     /// Keep and print what a write reported.
     fn wrote(&mut self, also_changed: Vec<Change>, not_taken: Vec<Change>) {
         for (id, was, now) in &also_changed {
@@ -330,6 +479,35 @@ mod tests {
             Command::QueueSettings(args) if args.all_users && args.set.is_empty()
         ));
         assert!(parse_queue_sets(&[], true).unwrap().ticket.is_empty());
+    }
+
+    /// Settings that are left out make the result an error, although nothing
+    /// went wrong in Windows.
+    #[test]
+    fn a_plan_that_is_not_written_whole_is_an_error() {
+        let change = QueueChange {
+            id: "drawer_kick",
+            label: "Cash drawer".into(),
+            before: "Off".into(),
+            after: "On".into(),
+            option: "V1".into(),
+        };
+        let mut plan = QueuePlan {
+            scope: Scope::CurrentUser,
+            ticket: Vec::new(),
+            properties: Vec::new(),
+            for_all_users_only: vec![change],
+        };
+        let mut result = OneQueue::default();
+        let error = apply_plan("Till", &plan, &mut result).unwrap_err();
+        assert!(error.contains("Cash drawer") && error.contains("--all-users"), "{error}");
+        let json = plan_json("Till", &plan).to_string();
+        assert!(json.contains("\"only_with_all_users\":[{\"id\":\"drawer_kick\""), "{json}");
+
+        plan.for_all_users_only.clear();
+        assert_eq!(apply_plan("Till", &plan, &mut result), Ok(()));
+        result.not_taken.push(("buzzer".into(), "V1".into(), "V0".into()));
+        assert!(apply_plan("Till", &plan, &mut result).is_err());
     }
 
     #[test]

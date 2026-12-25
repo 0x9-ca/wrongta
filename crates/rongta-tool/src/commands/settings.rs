@@ -6,7 +6,11 @@
 mod change;
 mod files;
 mod group;
+mod setup;
 mod show;
+
+pub(super) use files::read_backup;
+pub(super) use setup::{backup, restore};
 
 use rongta_app::backup::SettingChange;
 use rongta_app::{default_settings_dir, App, ProfileState, SavedProfile};
@@ -70,11 +74,7 @@ pub(crate) fn settings(cli: &Cli, target: &Target, args: &SettingsArgs) -> Outco
             files::import(&mut Profile::open(cli, target, whose)?, &new)
         }
         SettingsAction::Export { file, with_secrets } => {
-            if file == "-" && output::json() {
-                return Err(Failure::usage(
-                    "--json cannot be used with `--file -`: both write to stdout",
-                ));
-            }
+            crate::files::check(file)?;
             files::export(&Profile::open(cli, target, whose)?, file, *with_secrets)
         }
         SettingsAction::Copy { to } => files::copy(&Profile::open(cli, target, whose)?, target, to),
